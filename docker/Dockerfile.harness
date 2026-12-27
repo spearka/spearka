@@ -16,22 +16,39 @@
 
 # The harness's programs, compiled from the repository. Only bin/ leaves this
 # stage: the compilers and the -dev packages stay behind.
+#
+# The base image and the dev packages the programs are compiled and linked
+# against are declared here and nowhere else, so one override moves the whole
+# build and the two references stay reviewable. They are names, not digests:
+# the reproducibility this build has is the checked-out sources plus the
+# package set below, on the distribution the base names -- nothing here
+# claims a digest-locked snapshot.
+#
+# SPEARKA_BUILD_TESTS=ON registers every test of the suite. The RUN below
+# then runs the ones that need nothing this stage does not have: the shell
+# and python tests, and the standalone maintenance component, which links
+# only the standard C++ library. The other C++ tests link the libraries the
+# runtime image carries and run on a build host that has them;
+# --no-tests=error makes an empty selection fail the build, never pass it.
 
-FROM ubuntu:24.04 AS build
+ARG SPEARKA_BUILD_BASE=ubuntu:24.04
+ARG SPEARKA_BUILD_DEPS=build-essential cmake pkg-config ca-certificates libcurl4-openssl-dev libpcre2-dev libsqlite3-dev libxml2-dev libssl-dev libgc-dev
+
+FROM ${SPEARKA_BUILD_BASE} AS build
 
 ENV DEBIAN_FRONTEND=noninteractive
 RUN apt-get update && apt-get install -y --no-install-recommends \
-        build-essential cmake pkg-config ca-certificates \
-        libcurl4-openssl-dev libpcre2-dev libsqlite3-dev libxml2-dev \
-        libssl-dev libgc-dev \
+        $SPEARKA_BUILD_DEPS \
     && rm -rf /var/lib/apt/lists/*
 
 COPY --from=repo CMakeLists.txt /src/
 COPY --from=repo cmake/ /src/cmake/
 COPY --from=repo src/ /src/src/
 RUN cmake -S /src -B /build -DCMAKE_BUILD_TYPE=Release \
-        -DSPEARKA_BUILD_TESTS=OFF -DSPEARKA_WERROR=OFF \
+        -DSPEARKA_BUILD_TESTS=ON -DSPEARKA_WERROR=OFF \
     && cmake --build /build -j"$(nproc)" \
+    && ctest --test-dir /build --output-on-failure --no-tests=error \
+        -R '^(shell_|checkout_migration|client_maintenance|node_)' \
     && mkdir -p /out/opt/spearka \
     && cp -a /src/bin /out/opt/spearka/bin
 

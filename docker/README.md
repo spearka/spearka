@@ -148,6 +148,30 @@ content images already built, and a pull fetches that one small layer instead
 of the whole image. Content tools (Claude Code through `add-claude.sh`, say)
 go on the `-content` image, followed by `build code`.
 
+## The build stage
+
+The harness's programs are compiled in the `build` stage of
+`docker/Dockerfile.harness`, on `ubuntu:24.04`, against the dev packages that
+stage declares — `build-essential`, `cmake`, `pkg-config` and the six
+libraries the root `CMakeLists.txt` links (`libcurl4-openssl-dev`,
+`libpcre2-dev`, `libsqlite3-dev`, `libxml2-dev`, `libssl-dev`, `libgc-dev`).
+The base image and the package list are `ARG`s of that stage
+(`SPEARKA_BUILD_BASE`, `SPEARKA_BUILD_DEPS`), declared in one place; a
+machine whose package set differs states them in `local.conf` and
+`build-tiered.sh` carries them through as `--build-arg`. They are names, not
+digests: what the build reproduces is the checked-out sources plus that
+package set on the named distribution, and nothing here claims a
+digest-locked snapshot.
+
+The stage registers the whole test suite (`SPEARKA_BUILD_TESTS=ON`) and runs
+the tests a build stage can run — the shell and python ones, the VS Code
+extension's where node is new enough, and the standalone maintenance
+component, which links only the standard C++ library — with
+`--no-tests=error`, so an empty selection fails the build. The C++ tests
+link the libraries above and run on a build host that has them;
+`src/client/tests/test_build_contract.sh` checks this contract, and
+`scripts/validate-maintenance.sh` the component, on a host without them.
+
 ## Managing images
 
 From the repository root, once per shell:

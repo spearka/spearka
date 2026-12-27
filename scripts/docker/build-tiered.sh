@@ -61,6 +61,20 @@ die() { echo "build-tiered: $*" >&2; exit 1; }
 
 ATTEST=(--provenance=false --sbom=false)
 
+# The build stage of Dockerfile.harness: its base image and its dev packages
+# are ARGs of that Dockerfile, declared there. A machine whose package set
+# differs states it in local.conf (SPEARKA_BUILD_BASE, SPEARKA_BUILD_DEPS);
+# unset, the Dockerfile's own defaults build it. The two travel together as
+# --build-arg pairs, so the plan of a build reads the same everywhere.
+
+BUILD_ARGS=()
+if [ -n "${SPEARKA_BUILD_BASE:-}" ]; then
+    BUILD_ARGS+=(--build-arg "SPEARKA_BUILD_BASE=$SPEARKA_BUILD_BASE")
+fi
+if [ -n "${SPEARKA_BUILD_DEPS:-}" ]; then
+    BUILD_ARGS+=(--build-arg "SPEARKA_BUILD_DEPS=$SPEARKA_BUILD_DEPS")
+fi
+
 TIER="${1:-}"; shift || true
 case "$TIER" in
     harness|code|base|project) ;;
@@ -209,6 +223,7 @@ build_harness() {
         echo "== building $tag ($target) =="
         docker build -f "$REPO/docker/Dockerfile.harness" --target "$target" \
             "${ATTEST[@]}" \
+            "${BUILD_ARGS[@]}" \
             --build-context "repo=$REPO" \
             --label "$LABEL.profile=harness" \
             --label "$LABEL.built=$(date -Iseconds)" \

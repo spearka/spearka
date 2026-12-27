@@ -77,6 +77,14 @@ if(SPEARKA_BUILD_TESTS)
   add_test(NAME shell_validate_maintenance
     COMMAND bash ${CMAKE_CURRENT_SOURCE_DIR}/src/client/tests/test_validate_maintenance.sh)
 
+  # The reproducible build contract: the build stage's declared base and
+  # dev packages, the tests it runs, and the plan build-tiered.sh makes of
+  # them, on a fake docker and with the real script.
+
+  add_test(NAME shell_build_contract
+    COMMAND bash ${CMAKE_CURRENT_SOURCE_DIR}/src/client/tests/test_build_contract.sh
+            ${CMAKE_CURRENT_SOURCE_DIR})
+
   # The VS Code extension, where this machine has a Node recent enough.
 
   find_program(NODE_PROGRAM node)
