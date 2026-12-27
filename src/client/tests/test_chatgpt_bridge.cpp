@@ -19,6 +19,9 @@ static void test_clean_and_page(void)
 	SP_EXPECT_STR(chatgpt_bridge_clean("\x1b[1mhi\x1b[0m there\r\nline1\rline2\n"
 					   "\x1b]0;title\x07ok\x01\x02"),
 		      "hi there\nline2\nok");
+	SP_EXPECT_STR(chatgpt_bridge_clean("a\x1b[?25lb\x1b[1 qc\x1b]0;t\nu\x1b\\d\x1b[1"), "abcd\x1b[1");
+	SP_EXPECT_STR(chatgpt_bridge_clean("\x1b[\x1b[0mé\x1b]open\x1b[2Kz\x1b"),
+		      "\x1b[é\x1b]openz\x1b");
 	SP_EXPECT_STR(chatgpt_bridge_page("héllo wörld", spv_str("3"), 4, &end, &more), "lo w");
 	SP_EXPECT(end == 7 && more);
 	SP_EXPECT_STR(chatgpt_bridge_page("abc", NULL, 10, &end, &more), "abc");

@@ -34,13 +34,6 @@
 
 SP_EXC_DEFINE(chatgpt_bridge_ToolError, Exception);
 
-/*
- * Console escapes a reader never sees: CSI sequences, OSC strings, and the
- * markers that bracket the invisible part of a prompt.
- */
-
-#define ANSI_PATTERN                                                                   \
-	"\\x1b\\[[0-?]*[ -/]*[@-~]|\\x1b\\][^\\x07\\x1b]*(?:\\x07|\\x1b\\\\)|[\\x01\\x02]"
 #define ID_PATTERN "^[A-Za-z0-9_.-]{1,128}$"
 
 /**
@@ -342,19 +335,48 @@ static int arg_int(const sp_val *arguments, const char *key, int64_t dflt, int64
 }
 
 /**
- * @brief Gives the pattern of the console escapes clean() removes.
+ * @brief Measures the console escape a text begins with.
  *
- * @return The compiled pattern.
+ * What a reader never sees: CSI sequences, OSC strings, and the markers that
+ * bracket the invisible part of a prompt. By hand and not by a regular
+ * expression: PCRE2 checks all the text left at each match, which takes a
+ * long session's console tens of seconds.
+ *
+ * @param p  The text.
+ * @return Its length in bytes; 0 when there is no whole escape there.
  */
 
-static const Re *ansi(void)
+static size_t escape_length(const char *p)
 {
-	static const Re *pattern;
+	const char *at = p + 2;
 
-	if (!pattern)
-		pattern = Re::compile(ANSI_PATTERN, 0);
+	if (*p == '\x01' || *p == '\x02')
+		return 1;
 
-	return pattern;
+	if (*p != '\x1b')
+		return 0;
+
+	if (p[1] == '[') {
+		while (*at >= '0' && *at <= '?')
+			at++;
+
+		while (*at >= ' ' && *at <= '/')
+			at++;
+
+		return *at >= '@' && *at <= '~' ? (size_t)(at + 1 - p) : 0;
+	}
+
+	if (p[1] == ']') {
+		at += strcspn(at, "\x07\x1b");
+
+		if (*at == '\x07')
+			return (size_t)(at + 1 - p);
+
+		if (at[0] == '\x1b' && at[1] == '\\')
+			return (size_t)(at + 2 - p);
+	}
+
+	return 0;
 }
 
 /**
@@ -385,8 +407,24 @@ static const Re *id_pattern(void)
 
 char *chatgpt_bridge_clean(const char *raw)
 {
-	char *text = ansi()->sub("", sp_replace(raw, "\r\n", "\n"), 0);
-	Strv *lines = sp_split(text, "\n");
+	const char *p = sp_replace(raw, "\r\n", "\n");
+	Buf *text = Buf::create();
+	Strv *lines;
+
+	while (*p) {
+		size_t plain = strcspn(p, "\x1b\x01\x02"), escape;
+
+		text->addn(p, plain);
+		p += plain;
+		escape = escape_length(p);
+
+		if (!escape && *p)
+			text->addc(*p++);
+
+		p += escape;
+	}
+
+	lines = sp_split(text->str(), "\n");
 
 	/* A status line redrawn with \r leaves only its last state. */
 
@@ -2035,7 +2073,6 @@ Bridge *Bridge::create(const char *launcher, const Strv *roots,
 	chatgpt_bridge_takes_value();
 	TurnRecording::known_reasons();
 	id_pattern();
-	ansi();
 
 	if (self->event_service)
 		self->event_service->attach(group_of_session, self);
