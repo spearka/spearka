@@ -40,6 +40,17 @@ class ToolGuardrailDecision;
 #define TOOL_GUARDRAILS_STALL_GUARD_IDENTICAL_CALL_THRESHOLD 3
 
 /**
+ * @brief Identical read_file windows in a row that block further reads.
+ *
+ * Same path, same offset, same limit, unchanged file (mtime and size), and
+ * the same successful result. A new window, a changed file or a different
+ * path resets the count. Read once from SPEARKA_READ_REPEAT_LIMIT; 5 when
+ * the variable is unset, and at least 2.
+ */
+
+#define TOOL_GUARDRAILS_READ_BLOCK_AFTER_DEFAULT 5
+
+/**
  * @brief Smallest result, in characters, a reference stub may replace.
  *
  * Below it the stub saves nothing worth the lost locality.
@@ -141,6 +152,9 @@ class IdenticalCallObservation {
 public:
 	const char *notice; /**< Loop notice to append after the result; NULL for none. */
 	const char *stub;   /**< Reference that replaces a duplicate result; NULL for none. */
+	bool blocked;       /**< true when a read_file call was blocked, never a success. */
+	sp_val *observation; /**< Structured next_offset/next_action of a blocked or advised read;
+			      *  NULL for none. */
 
 	/**
 	 * @brief Creates an observation with neither notice nor stub.
@@ -263,6 +277,19 @@ public:
 	const char *identical_streak_result_hash;
 	int64_t identical_streak_count;
 	const char *identical_streak_first_call_id; /**< Call that carries the full result. */
+
+	/*
+	 * The read_file window streak: the resolved path, offset and limit of the
+	 * window being repeated, the identity of the file it was read from, and
+	 * how many identical windows have come back in a row.
+	 */
+
+	char *read_window_path;
+	int64_t read_window_offset;
+	int64_t read_window_limit;
+	char *read_window_identity; /**< mtime and size of the file, or its own signature. */
+	int64_t read_window_count;
+	const char *read_window_result_hash; /**< Result hash of the window being repeated. */
 	int64_t turn_web_search_count;
 	int64_t turn_subagent_count;
 
@@ -350,6 +377,33 @@ public:
 					       bool failed);
 
 	/**
+	 * @brief Tracks the consecutive identical read_file windows: block when they repeat.
+	 *
+	 * A read_file window is (path, offset, limit, file identity). The identity is the
+	 * mtime and size of the resolved path when known, and the file's own signature
+	 * otherwise; an unknown identity never counts toward the block, so a read whose
+	 * stat failed is always allowed. The first repeat of an identical window advises
+	 * with the structured next_offset when the result was truncated; from
+	 * tool_guardrails_read_block_after() the call is blocked with a structured
+	 * observation that distinguishes the block from a success. Any change of window,
+	 * file or result resets the count; a failed or refused read never counts.
+	 *
+	 * @param tool_name  Name of the tool that ran; only "read_file" is tracked.
+	 * @param args       Its parsed arguments; anything but a dict reads as {}.
+	 * @param result     Its result text; NULL (a result that is not a plain
+	 *                   string) never forms a streak.
+	 * @param resolved   The resolved path the read used; NULL when refused.
+	 * @param ok         Whether the call succeeded and was not refused.
+	 * @param block_after  Identical windows in a row that block the read.
+	 * @return The observation, never NULL; its blocked flag is true only for a
+	 *         blocked read_file call.
+	 */
+
+	IdenticalCallObservation *observe_read(const char *tool_name, const sp_val *args,
+					       const char *result, const char *resolved, bool ok,
+					       int64_t block_after);
+
+	/**
 	 * @brief Creates a controller, ready for a turn.
 	 *
 	 * @param config  Thresholds; NULL takes the defaults.
@@ -358,6 +412,17 @@ public:
 
 	static ToolCallGuardrailController *create(ToolCallGuardrailConfig *config);
 };
+
+/**
+ * @brief Identical successful read_file windows in a row that block the read.
+ *
+ * Read once from SPEARKA_READ_REPEAT_LIMIT; TOOL_GUARDRAILS_READ_BLOCK_AFTER_DEFAULT
+ * when the variable is unset, and at least 2.
+ *
+ * @return The limit.
+ */
+
+int64_t tool_guardrails_read_block_after();
 
 /**
  * @brief Parses JSON without failing.

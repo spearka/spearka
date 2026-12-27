@@ -18,6 +18,7 @@
 #include <client/agent/hermes/tool_guardrails.h>
 
 #include <client/agent/hermes/tool_result_classification.h>
+#include <common/sp_fs.h>
 #include <common/sp_hash.h>
 
 /* Characters of the canonical arguments a reference stub carries. */
@@ -791,6 +792,18 @@ void ToolCallGuardrailController::reset_for_turn()
 	this->identical_streak_result_hash = "";
 	this->identical_streak_count = 0;
 	this->identical_streak_first_call_id = "";
+
+	/*
+	 * The read_file window streak: a new window, a changed file or a
+	 * changed result restarts it.
+	 */
+
+	this->read_window_path = NULL;
+	this->read_window_offset = 0;
+	this->read_window_limit = 0;
+	this->read_window_identity = NULL;
+	this->read_window_count = 0;
+	this->read_window_result_hash = "";
 	this->turn_web_search_count = 0;
 	this->turn_subagent_count = 0;
 }
@@ -1028,6 +1041,176 @@ ToolGuardrailDecision *ToolCallGuardrailController::after_call(const char *tool_
 			tool_name, repeat_count, signature);
 
 	return allow_decision(tool_name, repeat_count, signature);
+}
+
+/**
+ * @brief Identical successful read_file windows in a row that block the read.
+ *
+ * Read once from SPEARKA_READ_REPEAT_LIMIT; TOOL_GUARDRAILS_READ_BLOCK_AFTER_DEFAULT
+ * when the variable is unset, and at least 2.
+ *
+ * @return The limit.
+ */
+
+int64_t tool_guardrails_read_block_after()
+{
+	static int64_t cached;
+	static bool known;
+	const char *value;
+	int64_t parsed;
+
+	if (known)
+		return cached;
+
+	value = sp_env_get("SPEARKA_READ_REPEAT_LIMIT", NULL);
+	parsed = value ? spv_as_int(sp_json_loads(value),
+				    TOOL_GUARDRAILS_READ_BLOCK_AFTER_DEFAULT)
+		       : TOOL_GUARDRAILS_READ_BLOCK_AFTER_DEFAULT;
+	if (sp_err())
+		sp_err_clear();
+
+	cached = parsed >= 2 ? parsed : 2;
+	known = true;
+
+	return cached;
+}
+
+/**
+ * @brief Tracks the consecutive identical read_file windows.
+ *
+ * The window is (resolved path, offset, limit) plus the identity of the file
+ * (mtime and size when known). The first repeat of an identical window that
+ * returned the same successful result advises with the structured
+ * next_offset when the result was truncated; from block_after on, the call
+ * is blocked with a structured observation that marks it as a block, never a
+ * success. Any change of window, file identity or result resets the count; a
+ * failed or refused read never counts and resets the count.
+ *
+ * @param tool_name  Name of the tool that ran; only "read_file" is tracked.
+ * @param args       Its parsed arguments; anything but a dict reads as {}.
+ * @param result     Its result text; NULL never forms a streak.
+ * @param resolved   The resolved path the read used; NULL when refused.
+ * @param ok         Whether the call succeeded and was not refused.
+ * @param block_after  Identical windows in a row that block the read.
+ * @return The observation, never NULL.
+ */
+
+IdenticalCallObservation *ToolCallGuardrailController::observe_read(const char *tool_name,
+								    const sp_val *args,
+								    const char *result,
+								    const char *resolved, bool ok,
+								    int64_t block_after)
+{
+	IdenticalCallObservation *obs = IdenticalCallObservation::create();
+	char *identity;
+	const char *hash;
+	int64_t offset, limit;
+	sp_val *parsed;
+
+	obs->blocked = false;
+	obs->observation = NULL;
+
+	if (!sp_streq(tool_name, "read_file") || !result || !resolved || !ok) {
+		this->read_window_path = NULL;
+		this->read_window_count = 0;
+
+		return obs;
+	}
+
+	parsed = spv_is_dict(args) ? spv_dict() : spv_dict();
+	if (spv_is_dict(args)) {
+		parsed = spv_dict();
+		spv_set(parsed, "path", spv_get(args, "path"));
+		spv_set(parsed, "offset", spv_get(args, "offset"));
+		spv_set(parsed, "limit", spv_get(args, "limit"));
+	}
+
+	offset = spv_get_int(parsed, "offset", 1);
+	limit = spv_get_int(parsed, "limit", 500);
+
+	/*
+	 * A pending error from an earlier call would make result_hash() fall
+	 * back to the raw text and hash a different string for the same result;
+	 * the window must be compared by the canonical form alone.
+	 */
+
+	sp_err_clear();
+	hash = result_hash(result);
+
+	identity = sp_fmt("%.6f:%lld", sp_fs_getmtime(resolved),
+			  (long long)sp_fs_getsize(resolved));
+
+	if (this->read_window_path && sp_streq(this->read_window_path, resolved) &&
+	    this->read_window_offset == offset && this->read_window_limit == limit &&
+	    this->read_window_identity && sp_streq(this->read_window_identity, identity) &&
+	    sp_streq(this->read_window_result_hash, hash)) {
+		this->read_window_count++;
+	} else {
+		this->read_window_path = sp_strdup(resolved);
+		this->read_window_offset = offset;
+		this->read_window_limit = limit;
+		this->read_window_identity = identity;
+		this->read_window_count = 1;
+		this->read_window_result_hash = hash;
+
+		return obs;
+	}
+
+	/*
+	 * An identical window came back. The read is sterile: advise the first
+	 * time with the next window when the result was truncated, block from
+	 * block_after on.
+	 */
+
+	sp_err_clear();
+	sp_val *result_json = sp_json_loads(result);
+	bool truncated = result_json && spv_is_dict(result_json) && spv_get_bool(result_json, "truncated");
+	int64_t next_offset = truncated ? spv_get_int(result_json, "next_offset", offset + limit)
+					: offset + limit;
+	int64_t total_lines = truncated ? spv_get_int(result_json, "total_lines", 0) : 0;
+
+	if (this->read_window_count >= block_after) {
+		obs->blocked = true;
+		obs->observation = spv_dict_of(
+			"status", spv_str("blocked"),
+			"reason", spv_str("identical_read_window"),
+			"path", spv_str(resolved),
+			"offset", spv_int(offset),
+			"limit", spv_int(limit),
+			"count", spv_int(this->read_window_count),
+			"next_offset", spv_int(next_offset),
+			"total_lines", spv_int(total_lines),
+			"next_action", spv_str(truncated ? "advance_offset_or_use_existing_evidence"
+							 : "use_existing_evidence"),
+			NULL);
+		obs->notice = sp_fmt(
+			"[read loop guard: this is the %lldth identical read of %s (offset %lld, "
+			"limit %lld) with an unchanged file and the same result. It adds no new "
+			"evidence. Use the result already provided%s, or change strategy.]",
+			(long long)this->read_window_count, resolved, (long long)offset,
+			(long long)limit, truncated ? sp_fmt(" or read offset %lld onward",
+							    (long long)next_offset)
+						    : "");
+	} else {
+		obs->observation = spv_dict_of(
+			"status", spv_str("advisory"),
+			"reason", spv_str("identical_read_window"),
+			"path", spv_str(resolved),
+			"offset", spv_int(offset),
+			"limit", spv_int(limit),
+			"count", spv_int(this->read_window_count),
+			"next_offset", spv_int(next_offset),
+			"total_lines", spv_int(total_lines),
+			"next_action", spv_str("advance_offset_or_change_strategy"),
+			NULL);
+		obs->notice = sp_fmt(
+			"[read loop guard: identical read of %s (offset %lld, limit %lld) "
+			"returned the same result. The file is unchanged; read a different "
+			"window (offset %lld onward) or proceed.]",
+			resolved, (long long)offset, (long long)limit, (long long)next_offset);
+	}
+
+	return obs;
 }
 
 /**

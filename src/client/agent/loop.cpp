@@ -177,6 +177,36 @@ static const char *guardrails(ToolCallGuardrailController *guard, const char *na
 	failed = tool_guardrails_classify_tool_failure(name, result, NULL);
 	decision = guard->after_call(name, arguments, result, spv_bool(failed));
 	observation = guard->observe_call(name, arguments, result, call_id, failed);
+
+	/*
+	 * A read_file window that repeats with an unchanged file is advised
+	 * and then blocked; the block is a structured observation, never a
+	 * success, and carries the next window when the read was truncated.
+	 */
+
+	if (sp_streq(name, "read_file") && !failed) {
+		IdenticalCallObservation *read_obs =
+			guard->observe_read(name, arguments, result,
+					    spv_get_str(arguments, "path"), true,
+					    tool_guardrails_read_block_after());
+
+		if (read_obs->blocked) {
+			ToolGuardrailDecision *block = ToolGuardrailDecision::create();
+
+			block->action = "block";
+			block->code = "identical_read_window";
+			block->message = read_obs->notice ? read_obs->notice : "";
+			block->tool_name = name;
+			*halt = block;
+			result = tool_guardrails_toolguard_synthetic_result(block);
+
+			return result;
+		}
+
+		if (read_obs->notice)
+			result = sp_cat(result ? result : "", "\n\n", read_obs->notice, NULL);
+	}
+
 	*halt = NULL;
 
 	if (observation->stub)
