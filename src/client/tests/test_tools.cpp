@@ -133,6 +133,17 @@ static void test_terminal_answers(void)
 						  &timed_out),
 		      "{\"output\": \"\", \"exit_code\": -1, \"error\": \"refused\", "
 		      "\"status\": \"blocked\"}");
+
+	/* A command run without the session script has its own exit code, and leaves the session. */
+
+	o = CommandOutcome::create("ok", "up 3 days\n", spv_int(3), "");
+	o->direct = true;
+	session = spv_dict_of("cwd", spv_str("/w"), NULL);
+	SP_EXPECT_STR(tools_terminal_from_outcome("ssh a@b uptime", o, session, "/", 5, NULL, &code,
+						  &timed_out),
+		      "{\"output\": \"up 3 days\", \"exit_code\": 3, \"error\": null}");
+	SP_EXPECT_INT(code, 3);
+	SP_EXPECT_STR(spv_get_str(session, "cwd"), "/w");
 	SP_EXPECT_STR(tools_terminal_blocked("no"),
 		      "{\"output\": \"\", \"exit_code\": -1, \"error\": \"no\", "
 		      "\"status\": \"blocked\"}");

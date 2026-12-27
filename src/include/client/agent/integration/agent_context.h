@@ -313,6 +313,7 @@ public:
 	void *coding_host_ctx;
 	const char *coding_context;
 	const char *coding_retrieval;
+	const char *remote_hosts; /**< What the model is told of ssh; NULL for nothing. */
 
 	/** Optional local observational memory, injected by the live client only. */
 

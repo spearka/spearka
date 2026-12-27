@@ -131,6 +131,7 @@ AgentContext *AgentContext::create()
 	self->execution_core = "legacy";
 	self->coding_context = "";
 	self->coding_retrieval = "";
+	self->remote_hosts = NULL;
 	self->trajectory_learning_note = "";
 	self->core_source_changed = Strv::create();
 	self->failed_effects = Strv::create();

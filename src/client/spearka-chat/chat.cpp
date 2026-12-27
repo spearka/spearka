@@ -2850,6 +2850,7 @@ static int model_turn(struct session *s, const char *user_input, sp_val *turn_bu
 	agent_context->coding_host = coding_host;
 	agent_context->coding_context = spv_get_str(chosen, "coding_context");
 	agent_context->coding_retrieval = spv_get_str(chosen, "retrieval");
+	agent_context->remote_hosts = session_workspace_remote_hosts_note();
 
 	if (s->pending_strategy || !sp_streq(sp_env_get("SPEARKA_TRAJECTORY_LEARNING", "1"), "0")) {
 		agent_context->trajectory_learning_store = learning_episode_store();

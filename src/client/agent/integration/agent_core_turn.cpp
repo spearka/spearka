@@ -1970,6 +1970,7 @@ static char *core_system(struct core_turn *t, const Strv *names,
 	opts.project_rules = sp_cat(sp_or(context->coding_context, ""), focus_note, NULL);
 	opts.retrieved_context = sp_or(context->coding_retrieval, "");
 	opts.reasoning_guidance = sp_join("\n\n", guidance);
+	opts.remote_hosts = context->remote_hosts;
 	system = prompt_build(cwd, names, model, &opts);
 
 	if (!sp_empty(t->objective))

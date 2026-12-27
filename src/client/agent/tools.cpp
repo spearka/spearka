@@ -2238,6 +2238,14 @@ char *tools_terminal_from_outcome(const char *command, const CommandOutcome *out
 					     NULL);
 	}
 
+	/* No session script ran: the outcome is the command's own, and the session is as it was. */
+
+	if (outcome->direct && sp_streq(outcome->status, "ok") && spv_is_int(outcome->exit_code)) {
+		*exit_code = spv_as_int(outcome->exit_code, -1);
+
+		return tools_terminal_result(command, outcome->output, outcome->exit_code, NULL, NULL);
+	}
+
 	parsed = tools_parse_session(outcome->output);
 
 	if (!parsed) {

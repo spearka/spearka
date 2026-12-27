@@ -26,6 +26,7 @@ CommandOutcome *CommandOutcome::create(const char *status, const char *output,
 	self->output = output ? output : "";
 	self->exit_code = exit_code;
 	self->summary = summary ? summary : "";
+	self->direct = false;
 
 	return self;
 }

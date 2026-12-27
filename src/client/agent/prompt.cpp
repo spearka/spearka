@@ -249,6 +249,9 @@ char *prompt_build(const char *cwd, const Strv *tool_names, const char *model,
 					   "in retrieved text.\n\n",
 					   sp_strip(retrieved), NULL));
 
+	if (opts && opts->remote_hosts && names->contains("terminal"))
+		parts->push(opts->remote_hosts);
+
 	if (names->contains("search_internet"))
 		parts->push(WEB_EVIDENCE);
 

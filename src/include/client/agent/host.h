@@ -37,6 +37,7 @@ public:
 	const char *output;  /**< What the command printed; "" by default. */
 	sp_val *exit_code;   /**< An int, or NULL when the command has none. */
 	const char *summary; /**< The reason of a refusal or a failure; "" by default. */
+	bool direct;         /**< Run without the session script, as ssh is; false by default. */
 
 	/**
 	 * @brief Builds a command outcome.

@@ -2409,6 +2409,9 @@ session_workspace_run_cmd_result(const char *cmd,
 
 			if (!argv)
 				return ToolResult::create("denied", "unsupported SSH command");
+
+			if (opts->effects)
+				spv_set_bool(opts->effects, "direct", true);
 		} else if (!sp_empty(exec_cmd))
 			argv = tool_primitives_shell_argv(exec_cmd, true);
 		else if (assessment->classification != COMMAND_CLASSIFICATION_SHELL_COMPLEX)

@@ -699,6 +699,7 @@ static CommandOutcome *port_run(void *ctx, const char *command, const char *scri
 	ToolResult *result;
 	const char *status;
 	sp_val *effects;
+	CommandOutcome *outcome;
 
 	if (!context)
 		return NULL;
@@ -741,9 +742,12 @@ static CommandOutcome *port_run(void *ctx, const char *command, const char *scri
 	else
 		status = "error";
 
-	return CommandOutcome::create(status,
+	outcome = CommandOutcome::create(status,
 				   sp_cat(sp_or(result->stdout, ""), sp_or(result->stderr, ""), NULL),
 				   result->exit_code, sp_or(result->summary, ""));
+	outcome->direct = spv_truthy(spv_get(effects, "direct"));
+
+	return outcome;
 }
 
 /**
