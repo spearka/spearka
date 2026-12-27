@@ -62,6 +62,17 @@ char *operator_input_auto_detect_and_run(const char *user_msg, const Vec *collec
 bool operator_input_local_operator_terminal(void);
 
 /**
+ * @brief Parses timeout options for a remote operator shell command.
+ *
+ * @param arg      Arguments after the bang command.
+ * @param command  Receives the command without its timeout option.
+ * @param timeout  Receives seconds (default 600; explicit range 1 through 86400).
+ * @return True for valid arguments; false for an invalid timeout or empty command.
+ */
+
+bool operator_input_run_options(const char *arg, const char **command, int64_t *timeout);
+
+/**
  * @brief Dispatches an explicit operator command; the default route is agent policy.
  *
  * @param cmd_line     The line, its leading `!` included.

@@ -696,18 +696,59 @@ static char *handle_github_command(const char *arg)
 /**
  * @brief Runs a command through agent policy and audit, and prints its output.
  *
- * @param cmd  The command.
+ * @param cmd      The command.
+ * @param timeout  Seconds; zero retains the runner's default.
  * @return The output; NULL with a pending error.
  */
 
-static char *authorized(const char *cmd)
+static char *authorized(const char *cmd, int64_t timeout = 0)
 {
-	char *result = session_workspace_run_cmd(cmd, false);
+	struct session_workspace_run_cmd_result_opts opts = { .timeout = timeout };
+	ToolResult *outcome = session_workspace_run_cmd_result(cmd, &opts);
+	char *result;
+
+	if (!outcome)
+		return NULL;
+
+	result = session_workspace_command_result_text(outcome);
 
 	if (result)
 		printf("%s\n", result);
 
 	return result;
+}
+
+/**
+ * @brief Parses the remote operator's timeout without changing the command text.
+ *
+ * @param arg      Arguments after the bang command.
+ * @param command  Receives the command.
+ * @param timeout  Receives its deadline in seconds, defaulting to ten minutes.
+ * @return True for a nonempty command with a valid timeout.
+ */
+
+bool operator_input_run_options(const char *arg, const char **command, int64_t *timeout)
+{
+	Strv *parts = sp_split_n(arg, NULL, 2);
+	int64_t seconds;
+
+	if (!parts || !parts->len)
+		return false;
+
+	*command = arg;
+	*timeout = 600;
+
+	if (!sp_streq(parts->items[0], "--timeout"))
+		return true;
+
+	if (parts->len != 3 || !sp_parse_int(parts->items[1], &seconds) ||
+	    seconds < 1 || seconds > 86400 || !*sp_strip(parts->items[2]))
+		return false;
+
+	*command = parts->items[2];
+	*timeout = seconds;
+
+	return true;
 }
 
 /**
@@ -859,16 +900,20 @@ char *operator_input_handle_bang_command(const char *cmd_line, bool local_shell_
 	}
 
 	if (sp_streq(cmd, "!run") || sp_streq(cmd, "!sh") || sp_streq(cmd, "!exec")) {
-		if (!*arg) {
-			printf(C_ERR "Usage: %s <command>" C_RST "\n", cmd);
+		const char *command;
+		int64_t timeout;
+
+		if (local && *arg)
+			return local_shell(arg);
+
+		if (!operator_input_run_options(arg, &command, &timeout)) {
+			printf(C_ERR "Usage: %s [--timeout <1..86400 seconds>] <command>"
+			       C_RST "\n", cmd);
 
 			return NULL;
 		}
 
-		if (local)
-			return local_shell(arg);
-
-		return authorized(arg);
+		return authorized(command, timeout);
 	}
 
 	/* Other !commands are shell syntax on a local terminal only, kept exactly as typed. */

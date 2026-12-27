@@ -47,6 +47,12 @@ static void test_classify(void)
 	check(p->classify("ls -la"), "read_only",
 	      "",
 	      "filesystem:read");
+	check(p->classify("claude agents --json"), "read_only", "", "filesystem:read");
+	check(p->classify_script("claude agents --json"), "read_only", "", "filesystem:read");
+	SP_EXPECT_STR(command_classification_str(
+		p->classify("claude agents --json --extra")->classification), "dangerous");
+	SP_EXPECT_STR(command_classification_str(
+		p->classify("claude agents --json; rm -rf x")->classification), "dangerous");
 	check(p->classify("rm -rf x"), "dangerous",
 	      "unapproved executable: 'rm' — no tool can delete or rename a"
 	      " file. Nothing here can do it: say which file should go and "

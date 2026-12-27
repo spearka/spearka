@@ -3562,6 +3562,15 @@ static CommandAssessment *classify_argv(const CommandPolicy *self,
 {
 	const char *binary = sp_path_name(argv->items[0]);
 
+	/*
+	 * The agent inventory is an observation, not permission to start or control agents.
+	 */
+
+	if (argv->len == 3 && sp_streq(argv->items[0], "claude") &&
+	    sp_streq(argv->items[1], "agents") && sp_streq(argv->items[2], "--json"))
+		return assessment(command, argv, COMMAND_CLASSIFICATION_READ_ONLY, "",
+				  Set::of(CAP(FILESYSTEM_READ), NULL), NULL);
+
 	if (is_module_test_run(argv))
 		return assessment(command, argv, COMMAND_CLASSIFICATION_WORKSPACE_MUTATING, "",
 				  simple_capabilities(self, argv, false), NULL);

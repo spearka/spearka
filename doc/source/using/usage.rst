@@ -128,6 +128,13 @@ literal bang commands use this local route. Existing specialised commands
 (``!read``, ``!ls``, ``!grep``, ``!find``, ``!edit``, ``!web``,
 ``!gitlab``, ``!github``) retain their tool semantics.
 
+Remote operator commands retain classification and audit. ``!run``,
+``!sh`` and ``!exec`` default to a 600-second deadline, rather than the
+45-second default for ordinary tool calls. Use ``!run --timeout 1800
+<command>`` for longer work (1 to 86400 seconds). The deadline does not
+change the command's authorisation. ``!run claude agents --json`` queries
+the local Claude agent inventory without granting other Claude operations.
+
 ``!gitlab`` reaches the whole GitLab API with the operator's token
 (``client/GITLAB.md``): ``!gitlab pages``, ``!gitlab pipeline [ref]`` and
 ``!gitlab log <job-id>`` are reports, ``!gitlab GET|POST|PUT|PATCH|DELETE
