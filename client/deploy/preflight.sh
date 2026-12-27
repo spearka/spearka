@@ -97,6 +97,6 @@ fi
 echo
 echo "== already deployed? =="
 APP_NAME="$(basename "$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)")"
-for D in "$HOME/spear" /opt/llm/spear; do
+for D in "$HOME/spearka" /opt/llm/spearka "$HOME/spear" /opt/llm/spear; do
     [ -d "$D/$APP_NAME" ] && warn "$D already exists" || true
 done

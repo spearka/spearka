@@ -26,8 +26,17 @@ DIR="$HOME/spearka/registry" HOST="" PORT=5000 USER_NAME=spearka NAME=spearka-re
 # A registry set up before 0.7 keeps its files in ~/spear/registry, its
 # account and its container under the former names.
 
-if [ ! -e "$DIR" ] && [ -d "$HOME/spear/registry" ]; then
-	DIR="$HOME/spear/registry" USER_NAME=spear NAME=spear-registry
+if [ -d "$HOME/spear/registry" ]; then
+	if [ ! -e "$DIR" ]; then
+		DIR="$HOME/spear/registry"
+	fi
+
+	# A temporary former-path symlink now resolves to the renamed directory.
+	# Moving data must never change the existing account or container identity.
+
+	if [ "$HOME/spear/registry" -ef "$DIR" ]; then
+		USER_NAME=spear NAME=spear-registry
+	fi
 fi
 
 SANS=()

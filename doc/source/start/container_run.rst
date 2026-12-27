@@ -234,7 +234,7 @@ container reaches it through an SSH tunnel you open on your machine.
 
    ``spearka-connect``
       When the container has the SPEARKA checkout bound (``SPEARKA_SOURCE``,
-      ``/opt/llm/spear`` by default), opening a shell also starts the
+      ``/opt/llm/spearka`` by default), opening a shell also starts the
       ChatGPT session bridge and tunnel quietly in the background
       (:doc:`/using/supervision`); the container's own PID-1 shell stops them on exit; an additional shell does not own their lifecycle.  The command
       itself gives ``start``, ``status``, ``stop``, ``restart``, ``logs``,

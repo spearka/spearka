@@ -3,7 +3,7 @@ if(CMAKE_SOURCE_DIR STREQUAL CMAKE_CURRENT_SOURCE_DIR)
   project(snr VERSION 0.1.0 LANGUAGES C CXX)
   set(SNR_STANDALONE_BIN_DIR "${CMAKE_CURRENT_BINARY_DIR}")
 else()
-  # The parent SPEARKA project uses C++11 and normally needs no C compiler.
+  # The parent SPEARKA project normally needs no C compiler.
   enable_language(C)
 endif()
 

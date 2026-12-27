@@ -1992,7 +1992,13 @@ static char *core_system(struct core_turn *t, const Strv *names,
 			t->objective, NULL);
 
 	if (self_improvement) {
-		char *source = sp_path_realpath(sp_env_get("SPEARKA_SOURCE", "/opt/llm/spear"));
+		const char *default_source = "/opt/llm/spearka";
+		char *source;
+
+		if (!sp_fs_is_dir(default_source) && sp_fs_is_dir("/opt/llm/spear"))
+			default_source = "/opt/llm/spear";
+
+		source = sp_path_realpath(sp_env_get("SPEARKA_SOURCE", default_source));
 
 		if (!source)
 			return NULL;

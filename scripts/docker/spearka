@@ -88,7 +88,7 @@
 # the file.
 #
 # The checkout of SPEARKA this script belongs to (or SPEARKA_SOURCE in the file)
-# is bound read-write at /opt/llm/spear, whatever the current directory:
+# is bound read-write at /opt/llm/spearka, whatever the current directory:
 # spearka-connect serves it to ChatGPT, and SPEARKA may change its own harness
 # there. SPEARKA_SOURCE=none binds nothing.
 #
@@ -705,22 +705,23 @@ esac
 # from it, and none of them may run against an empty SOURCE.
 
 SOURCE="${SPEARKA_SOURCE:-}"
-SOURCE_AT=/opt/llm/spear
+SOURCE_AT=/opt/llm/spearka
 
 if [ -z "$SOURCE" ]; then
     own="$(cd "$(dirname "$(readlink -f "$0")")/../.." && pwd)"
-    [ -d "$own/.git" ] && [ -f "$own/src/include/client/bridge/chatgpt_bridge.h" ] && SOURCE="$own"
+    [ -e "$own/.git" ] && [ -f "$own/src/include/client/bridge/chatgpt_bridge.h" ] && SOURCE="$own"
     # A copied launcher in ~/.local/bin is no longer beside its checkout.
     # Keep self-evolution available from other projects on a workstation
     # with the conventional SPEARKA checkout; an explicit setting wins.
-    if [ -z "$SOURCE" ] && [ -d /opt/llm/spear/.git ] \
-            && [ -f /opt/llm/spear/src/include/client/bridge/chatgpt_bridge.h ]; then
-        SOURCE=/opt/llm/spear
+    candidate="$(spearka_user_dir /opt/llm)"
+    if [ -z "$SOURCE" ] && [ -e "$candidate/.git" ] \
+            && [ -f "$candidate/src/include/client/bridge/chatgpt_bridge.h" ]; then
+        SOURCE="$candidate"
     fi
 fi
 
 [ "$SOURCE" = none ] && SOURCE=""
-[ -z "$SOURCE" ] || [ -d "$SOURCE/.git" ] || die "SPEARKA_SOURCE is not a git checkout: '$SOURCE'"
+[ -z "$SOURCE" ] || [ -e "$SOURCE/.git" ] || die "SPEARKA_SOURCE is not a git checkout: '$SOURCE'"
 [ -n "$SOURCE" ] && SOURCE="$(readlink -f "$SOURCE")"
 
 # A freshly built local image works before publication. Pulling explicitly
@@ -1383,6 +1384,11 @@ elif [ ${#ARGS[@]} -eq 0 ]; then
 else
     backend || die "$WHY"
     [ -n "$PROVIDER" ] && ARGS=(--provider "$PROVIDER" ${MODEL:+--model "$MODEL"} "${ARGS[@]}")
+fi
+
+# Retain the former mount point only for images that predate the project rename.
+if former_image "$IMAGE"; then
+    SOURCE_AT=/opt/llm/spear
 fi
 
 # Your own checkouts over the baked trees, at the baked paths.

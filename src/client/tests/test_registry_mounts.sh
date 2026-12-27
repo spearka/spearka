@@ -56,7 +56,7 @@ cat > "$CONFIG_DIR/projects.json" <<EOF
  "home": {"path": "$HOME"}, "conf": {"path": "$CONFIG_DIR"}, "state": {"path": "$STATE/sub"},
  "missing": {"path": "$HOME/nowhere"}, "rel": {"path": "rel"}}
 EOF
-BINDS=(-v "$HOME/proj:$HOME/proj" -v "$tmp/srcroot:/opt/llm/spear")
+BINDS=(-v "$HOME/proj:$HOME/proj" -v "$tmp/srcroot:/opt/llm/spearka")
 HOST_TREES=()
 SPEARKA_CORPUS_ROOT="$tmp/srcroot"
 err="$(registry_binds 2>&1 >/dev/null)"

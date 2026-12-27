@@ -154,7 +154,7 @@ content.  It is the code side of the image/content split:
 * the **code** — the programs of the checkout's build (``bin/``, or
   ``SPEARKA_SOURCE_BIN``) and the data files beside the sources of the
   ``agent``, ``cli``, ``context``, ``harness``, ``runtime``… directories — is
-  *copied* from the checkout (``SPEARKA_SOURCE``, ``/opt/llm/spear`` by
+  *copied* from the checkout (``SPEARKA_SOURCE``, ``/opt/llm/spearka`` by
   default) into one snapshot directory per state of the code, named by the hash of what it holds and renamed into place whole, so
   sessions started together share it and none sees one half written.  A change
   SPEARKA makes to its own harness is in the next session once the checkout is

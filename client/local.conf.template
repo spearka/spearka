@@ -199,16 +199,16 @@ export SPEARKA_STATE_DIR="${XDG_STATE_HOME:-$HOME/.local/state}/spearka"
 # The whole local.conf of a machine that builds REDS images, indexes its
 # corpora on /opt and talks to the REDS inference host through a tunnel.
 #
-#export SPEARKA_STATE_DIR=/opt/llm/spear-state
+#export SPEARKA_STATE_DIR=/opt/llm/spearka-state
 #
-#[ ! -r /opt/llm/spear-private/local.conf ] || . /opt/llm/spear-private/local.conf
+#[ ! -r /opt/llm/spearka-private/local.conf ] || . /opt/llm/spearka-private/local.conf
 #
 #export SPEARKA_STANDARD_EMBED_MODEL=BAAI/bge-m3
 #export SPEARKA_STANDARD_EMBED_REVISION=5617a9f61b028005a4858fdac845db406aefb181
 #export SPEARKA_STANDARD_EMBED_REMOTE=redsroot@reds-ml-2.reds-heig-vd.in
 #
 #export SPEARKA_EVAL_COLLECTION=edgem1_verdin
-#export SPEARKA_EVAL_QUESTIONS=/opt/llm/spear-private/edgem1/retrieval.json
+#export SPEARKA_EVAL_QUESTIONS=/opt/llm/spearka-private/edgem1/retrieval.json
 #
 #export SPEARKA_ENTITY=reds
 #export SPEARKA_BASE_CORPORA=infrabase,ib_so3,ib_u-boot,ib_avz,so3,so3-doc,u-boot,qemu,avz,atf,musl-headers,posix-api,lvgl,lvgl-so3,micropython-so3,soo-ng-linux

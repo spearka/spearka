@@ -13,3 +13,4 @@ test suites, and where every file lives.
    operations
    testing
    directory_layout
+   checkout_migration

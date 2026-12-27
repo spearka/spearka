@@ -63,6 +63,14 @@ if(SPEARKA_BUILD_TESTS)
     COMMAND bash ${CMAKE_CURRENT_SOURCE_DIR}/src/client/tests/test_former_names.sh
             ${CMAKE_CURRENT_SOURCE_DIR})
 
+  # The operator's offline checkout rename, exercised only on temporary Git
+  # repositories and a fake Docker CLI.
+  find_program(PYTHON3_PROGRAM python3)
+  if(PYTHON3_PROGRAM)
+    add_test(NAME checkout_migration
+      COMMAND ${PYTHON3_PROGRAM} ${CMAKE_CURRENT_SOURCE_DIR}/src/client/tests/test_checkout_migration.py)
+  endif()
+
   # The VS Code extension, where this machine has a Node recent enough.
 
   find_program(NODE_PROGRAM node)

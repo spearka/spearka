@@ -361,7 +361,7 @@ Web search and source-backed sessions
        command argument or project document.
    * - ``SPEARKA_SOURCE``
      - Source checkout for the source-backed launcher (default
-       ``/opt/llm/spear`` in the container); changes apply to new snapshots.
+       ``/opt/llm/spearka`` in the container); changes apply to new snapshots.
 
 See :doc:`/harness/exploration`, :doc:`/using/web_research` and
 :doc:`/using/supervision` for the behavior and its limitations.

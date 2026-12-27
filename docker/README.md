@@ -311,7 +311,7 @@ at the next start and moved to `<state>/migrated-from-client/`.
 ChatGPT reaches SPEARKA through the MCP bridge (`src/client/bridge/chatgpt_bridge.cpp`, `spearka-chat bridge serve`)
 and OpenAI's Secure MCP Tunnel. The image carries the tunnel's `tunnel-client`,
 pinned by version and checksum in `Dockerfile.harness`. The launcher binds the
-SPEARKA checkout it belongs to, read-write, at `/opt/llm/spear`, so the bridge
+SPEARKA checkout it belongs to, read-write, at `/opt/llm/spearka`, so the bridge
 serves the checkout as it is on the host, with its git state:
 
 ```sh
@@ -387,7 +387,7 @@ audit instead, and an answer given mid-turn does not appear.
 so the checkout's `docker/spearka-connect` has it before any image rebuild:
 
 ```sh
-docker exec -it <container> /opt/llm/spear/docker/spearka-connect watch
+docker exec -it <container> /opt/llm/spearka/docker/spearka-connect watch
 ```
 
 The `spearka-connect` installed in the image (`/usr/local/bin`) gains `watch`
@@ -398,7 +398,7 @@ session, one shot, and exits — `watch` as a summary. From the container,
 before the command is wired into the image's `spearka-connect`:
 
 ```sh
-docker exec -it <container> /opt/llm/spear/bin/spearka-chat bridge stats [SESSION_ID] \
+docker exec -it <container> /opt/llm/spearka/bin/spearka-chat bridge stats [SESSION_ID] \
     --state-dir "$SPEARKA_STATE_DIR" --url http://127.0.0.1:8765/mcp
 ```
 

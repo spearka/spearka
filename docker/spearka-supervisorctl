@@ -37,7 +37,10 @@
 
 set -e
 
-SRC="${SPEARKA_SOURCE:-/opt/llm/spear}"
+SRC="${SPEARKA_SOURCE:-/opt/llm/spearka}"
+if [ -z "${SPEARKA_SOURCE:-}" ] && [ ! -e "$SRC" ] && [ -d /opt/llm/spear ]; then
+    SRC=/opt/llm/spear
+fi
 IMAGE_BIN="${SPEARKA_IMAGE_BIN:-/opt/spearka/bin}"
 SRC_BIN="${SPEARKA_SOURCE_BIN:-$SRC/bin}"
 STATE="${SPEARKA_STATE_DIR:-/state}"

@@ -11,7 +11,7 @@
 #     spearka-chat-source [spearka-chat options]     a session
 #     spearka-chat-source --snapshot               only print the snapshot's path
 #
-# SPEARKA_SOURCE names the checkout, /opt/llm/spear by default; its programs
+# SPEARKA_SOURCE names the checkout, /opt/llm/spearka by default; its programs
 # are in bin/ unless SPEARKA_SOURCE_BIN names another directory.
 #
 # The code is copied, not linked: the harness finds its registry and content
@@ -20,7 +20,10 @@
 
 set -e
 
-SRC="${SPEARKA_SOURCE:-/opt/llm/spear}"
+SRC="${SPEARKA_SOURCE:-/opt/llm/spearka}"
+if [ -z "${SPEARKA_SOURCE:-}" ] && [ ! -e "$SRC" ] && [ -d /opt/llm/spear ]; then
+    SRC=/opt/llm/spear
+fi
 IMAGE_APP="${SPEARKA_IMAGE_APP:-/opt/spearka/client}"
 SNAPSHOTS="${SPEARKA_SNAPSHOTS:-/tmp/spearka-app}"
 SRC_BIN="${SPEARKA_SOURCE_BIN:-$SRC/bin}"

@@ -60,7 +60,10 @@
 
 set -e
 
-SRC="${SPEARKA_SOURCE:-/opt/llm/spear}"
+SRC="${SPEARKA_SOURCE:-/opt/llm/spearka}"
+if [ -z "${SPEARKA_SOURCE:-}" ] && [ ! -e "$SRC" ] && [ -d /opt/llm/spear ]; then
+    SRC=/opt/llm/spear
+fi
 STATE="${SPEARKA_STATE_DIR:-/state}"
 CONF="$STATE/connect"
 LOGS="$CONF/logs"

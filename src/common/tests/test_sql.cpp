@@ -6,6 +6,7 @@
  */
 
 #include <common/sp_sql.h>
+#include <common/sp_fs.h>
 #include <common/sp_test.h>
 
 #include <stdlib.h>
@@ -42,7 +43,13 @@ static const char *reference_interpreter(void)
 {
 	const char *env = getenv("SP_REFERENCE_INTERPRETER");
 
-	return env && *env ? env : "/opt/llm/spear/client/bin/" "pyt" "hon";
+	if (env && *env)
+		return env;
+
+	if (sp_fs_is_file("/opt/llm/spearka/client/bin/" "pyt" "hon"))
+		return "/opt/llm/spearka/client/bin/" "pyt" "hon";
+
+	return "/opt/llm/spear/client/bin/" "pyt" "hon";
 }
 
 /**

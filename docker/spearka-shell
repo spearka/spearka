@@ -41,7 +41,11 @@ echo
 echo "Commands:"
 echo "  ${BOLD}spearka-chat${OFF}   SPEARKA on this tree (--ask, --safe, --auto)"
 
-if [ -f "${SPEARKA_SOURCE:-/opt/llm/spear}/src/include/client/bridge/chatgpt_bridge.h" ]; then
+SRC="${SPEARKA_SOURCE:-/opt/llm/spearka}"
+if [ -z "${SPEARKA_SOURCE:-}" ] && [ ! -e "$SRC" ] && [ -d /opt/llm/spear ]; then
+    SRC=/opt/llm/spear
+fi
+if [ -f "$SRC/src/include/client/bridge/chatgpt_bridge.h" ]; then
     echo "  ${BOLD}spearka-connect${OFF} SPEARKA's checkout to ChatGPT (status, stop, restart, logs)"
 
     # What a normal launch suffices for: the connect watcher runs from
