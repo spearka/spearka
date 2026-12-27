@@ -3370,6 +3370,11 @@ CommandAssessment *CommandPolicy::classify(const char *command) const
 		return assessment(command, NULL, COMMAND_CLASSIFICATION_DANGEROUS, override, NULL,
 				  NULL);
 
+	assessed = this->classify_direct_ssh(command);
+
+	if (assessed)
+		return assessed;
+
 	command = CommandPolicy::strip_heredoc_bodies(command);
 
 	if (re_search(SHELL_SYNTAX, command)) {
@@ -3679,10 +3684,95 @@ Set *CommandPolicy::available_capabilities(enum execution_mode mode) const
 }
 
 /**
+ * @brief Splits an ssh command that asks nothing of the local shell.
+ *
+ * It is run without that shell. What the shell would act on is therefore
+ * refused, except between single quotes, where it is the remote shell's.
+ *
+ * @param command  The command as written.
+ * @return Its words; NULL for any other command.
+ */
+
+static Strv *direct_ssh_words(const char *command)
+{
+	const char *p;
+	char quote = 0;
+	Strv *words;
+
+	if (!sp_startswith(sp_lstrip(command), "ssh "))
+		return NULL;
+
+	for (p = command; *p; p++) {
+		if (quote == '\'') {
+			if (*p == '\'')
+				quote = 0;
+		} else if (quote) {
+			if (*p == '"')
+				quote = 0;
+			else if (strchr("$`\\!", *p))
+				return NULL;
+		} else if (*p == '\'' || *p == '"') {
+			quote = *p;
+		} else if (strchr("|&;<>()$`\\*?[]{}~#!\n", *p)) {
+			return NULL;
+		}
+	}
+
+	if (quote)
+		return NULL;
+
+	words = sp_shlex_split(command);
+	sp_err_clear();
+
+	return words;
+}
+
+/**
+ * @brief Judges a direct ssh command to a destination the operator granted.
+ *
+ * @param command  The command as written.
+ * @return The assessment; NULL for any other command.
+ */
+
+CommandAssessment *CommandPolicy::classify_direct_ssh(const char *command) const
+{
+	const Strv *targets = this->capability_policy->ssh_targets;
+	Strv *words;
+
+	if (!targets || !targets->len)
+		return NULL;
+
+	words = direct_ssh_words(command);
+
+	if (!words || words->len < 3 || !targets->contains(words->items[1]))
+		return NULL;
+
+	return assessment(command, words, COMMAND_CLASSIFICATION_READ_ONLY, "",
+			  Set::of(CAP(SSH), CAP(NETWORK), CAP(REMOTE_WRITE), NULL), NULL);
+}
+
+/**
+ * @brief Tells how a remote command is written, and where one may go.
+ *
+ * @return The sentence.
+ */
+
+char *CommandPolicy::ssh_usage() const
+{
+	const Strv *targets = this->capability_policy->ssh_targets;
+
+	return sp_fmt("a remote command is written ssh USER@HOST 'COMMAND', alone and without any ssh "
+		      "option: pipes, redirections, ; and $ go between the single quotes, and are "
+		      "the remote shell's. The destinations the operator granted: %s",
+		      targets && targets->len ? sp_join(", ", targets) : "none");
+}
+
+/**
  * @brief Constructs a direct, noninteractive SSH command.
  *
  * No user-supplied SSH options, connection sharing, forwarding, config,
- * shell wrappers or interactive login. Remote words are quoted individually.
+ * shell wrappers or interactive login. Several remote words are quoted
+ * individually; a single one is sent as it is, a script of the remote shell.
  * Authorization and operator confirmation are still required.
  *
  * @param assessment_in  Classified command.
@@ -3700,11 +3790,18 @@ Strv *CommandPolicy::ssh_execution_argv(const CommandAssessment *assessment_in) 
 	    !Set::has(assessment_in->required_capabilities, CAP(NETWORK)) ||
 	    !Set::has(assessment_in->required_capabilities, CAP(REMOTE_WRITE)) ||
 	    !words || words->len < 3 || !sp_streq(words->items[0], "ssh") ||
-	    !targets || !targets->contains(words->items[1]) ||
+	    !targets || !targets->contains(words->items[1]) || sp_empty(words->items[2]) ||
+	    sp_startswith(words->items[2], "-"))
+		return NULL;
+
+	/* One word is a script for the remote shell, several are a program and its arguments. */
+
+	remote = from(words, 2);
+
+	if (remote->len > 1 &&
 	    !Re::fullmatch_p("[A-Za-z0-9_./][A-Za-z0-9_./+-]*", 0, words->items[2]))
 		return NULL;
 
-	remote = from(words, 2);
 	argv = Strv::of("/usr/bin/ssh", "-F", "/dev/null", "-n", "-T",
 		       "-o", "BatchMode=yes", "-o", "StrictHostKeyChecking=yes",
 		       "-o", "ConnectTimeout=10", "-o", "ForwardAgent=no",
@@ -3721,7 +3818,7 @@ Strv *CommandPolicy::ssh_execution_argv(const CommandAssessment *assessment_in) 
 
 	argv->push("--");
 	argv->push(words->items[1]);
-	argv->push(sp_shlex_join(remote));
+	argv->push(remote->len > 1 ? sp_shlex_join(remote) : remote->items[0]);
 
 	return argv;
 }
@@ -3786,8 +3883,7 @@ AuthorizationResult *CommandPolicy::authorize(const CommandAssessment *assessmen
 
 	if (ssh && (mode == EXECUTION_MODE_SAFE || !this->ssh_execution_argv(assessment_in)))
 		return AuthorizationResult::create(ToolResult::create("denied",
-			"SSH requires a direct ssh user@hostname command to an operator-configured destination"),
-			NULL);
+			this->ssh_usage()), NULL);
 
 	/* The operator named this destination as one that is not asked about. */
 

@@ -358,6 +358,23 @@ public:
 	Strv *ssh_execution_argv(const CommandAssessment *assessment) const;
 
 	/**
+	 * @brief Judges a direct ssh command to a destination the operator granted.
+	 *
+	 * @param command  The command as written.
+	 * @return The assessment; NULL for any other command.
+	 */
+
+	CommandAssessment *classify_direct_ssh(const char *command) const;
+
+	/**
+	 * @brief Tells how a remote command is written, and where one may go.
+	 *
+	 * @return The sentence.
+	 */
+
+	char *ssh_usage() const;
+
+	/**
 	 * @brief Grants a classified command its capabilities, or refuses it.
 	 *
 	 * ASK confirms whatever is not read-only or needs a sensitive capability.

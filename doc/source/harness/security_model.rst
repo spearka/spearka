@@ -378,11 +378,13 @@ AUTO reaches without a question; ASK still confirms each command. One that is
 not in ``SPEARKA_SSH_TARGETS`` voids the list. Nothing then stands between
 the model, or a text it was misled by, and that account.
 
-The accepted form is ``ssh user@hostname command argument ...``, with an
-explicit remote command. The harness runs the fixed system OpenSSH client
+The accepted form is ``ssh user@hostname command argument ...`` or ``ssh
+user@hostname 'script'``, with an explicit remote command. The script is one
+word between quotes, sent as it is: its pipes, redirections and variables are
+the remote shell's. The model is told of the destinations and of this form. The harness runs the fixed system OpenSSH client
 directly, with batch mode, strict known-host verification, no forwarding,
 no interactive login, no SSH configuration files and no user-supplied client
-options. Remote arguments are shell-quoted individually. Local pipes,
+options. Several remote arguments are shell-quoted individually. Local pipes,
 redirections, substitutions, SCP and SFTP are not part of this capability.
 The container uses the operator's existing read-only known-hosts mount
 when present. The operator must provision the correct host key and agent

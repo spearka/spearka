@@ -530,6 +530,9 @@ static void test_ssh_operator_policy(void)
 		"ssh svc@other.example hostname", "ssh root@host.example hostname",
 		"ssh -J other svc@host.example hostname", "ssh svc@host.example",
 		"ssh svc@host.example -oProxyCommand=test", "ssh svc@host.example hostname | cat",
+		"ssh svc@host.example 'a' > f", "ssh svc@host.example \"echo $(id)\"",
+		"ssh svc@host.example 'a'; id", "ssh svc@host.example 'a", "ssh svc@host.example ''",
+		"ssh svc@host.example '-oProxyCommand=id'", "ssh svc@host.example a\nid",
 		"scp file svc@host.example:file", "sftp svc@host.example", NULL
 	};
 
@@ -566,6 +569,39 @@ static void test_ssh_operator_policy(void)
 	for (size_t i = 0; denied[i]; i++)
 		SP_EXPECT(!p->authorize(p->classify(denied[i]), EXECUTION_MODE_AUTO,
 					accept, NULL)->allowed());
+}
+
+/**
+ * @brief Between single quotes a remote command is the remote shell's, whole.
+ */
+
+static void test_ssh_remote_script(void)
+{
+	CommandPolicy *p = CommandPolicy::create(
+		tool_primitives_default_capability_policy()->with_ssh_targets(
+			Strv::of("svc@host.example", NULL)), NULL);
+	static const char *const accepted[][2] = {
+		{ "ssh svc@host.example 'uptime; free -h | head -2'", "uptime; free -h | head -2" },
+		{ "ssh svc@host.example 'echo $HOME > /tmp/f'", "echo $HOME > /tmp/f" },
+		{ "ssh svc@host.example \"ps aux | grep x\"", "ps aux | grep x" },
+		{ "ssh svc@host.example sh -c 'a && b'", "sh -c 'a && b'" },
+		{ "ssh svc@host.example 'a\nb'", "a\nb" },
+	};
+
+	for (size_t i = 0; i < SP_ARRAY_LEN(accepted); i++) {
+		CommandAssessment *a = p->classify_script(accepted[i][0]);
+		Strv *argv = p->ssh_execution_argv(a);
+
+		SP_EXPECT(p->authorize(a, EXECUTION_MODE_ASK, accept, NULL)->allowed());
+		SP_EXPECT(!p->authorize(a, EXECUTION_MODE_ASK, NULL, NULL)->allowed());
+		SP_EXPECT_STR(argv ? Strv::at(argv, -1) : NULL, accepted[i][1]);
+	}
+
+	/* A refusal says what would do. */
+
+	SP_EXPECT(sp_contains(p->authorize(p->classify("ssh -v svc@host.example id"),
+					   EXECUTION_MODE_AUTO, accept, NULL)->result->summary,
+			      "svc@host.example"));
 }
 
 /**
@@ -646,6 +682,7 @@ int main(void)
 	SP_RUN(test_git_table);
 	SP_RUN(test_authorize);
 	SP_RUN(test_ssh_operator_policy);
+	SP_RUN(test_ssh_remote_script);
 	SP_RUN(test_ssh_unattended);
 	SP_RUN(test_browser_policy);
 	SP_RUN(test_image_login);

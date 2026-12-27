@@ -446,6 +446,29 @@ sp_val *session_workspace_project_spec(void)
 }
 
 /**
+ * @brief What the model is told of the hosts it may run commands on.
+ *
+ * @return The note; "" when the session grants no remote command.
+ */
+
+char *session_workspace_remote_hosts_note(void)
+{
+	ensure_init();
+
+	if (!st.command_policy ||
+	    !Set::has(st.command_policy->available_capabilities(st.execution_mode),
+		      cap(TOOL_PRIMITIVES_CAPABILITY_SSH)))
+		return sp_strdup("");
+
+	return sp_fmt("\n\n# Remote hosts\n\nThe terminal tool reaches them over ssh: %s. Keys and host "
+		      "keys are set up: do not look for them. A name or a machine the operator "
+		      "mentions is the destination whose host name matches it. Another account, "
+		      "scp and sftp are refused: write a small remote file with "
+		      "ssh USER@HOST 'printf ... > FILE'.\n",
+		      st.command_policy->ssh_usage());
+}
+
+/**
  * @brief Name of the bound project.
  *
  * @return The name.

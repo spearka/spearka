@@ -114,6 +114,14 @@ sp_val *session_workspace_project_spec(void);
 const char *session_workspace_project(void);
 
 /**
+ * @brief What the model is told of the hosts it may run commands on.
+ *
+ * @return The note; "" when the session grants no remote command.
+ */
+
+char *session_workspace_remote_hosts_note(void);
+
+/**
  * @brief Where the tools run: the directory the session was launched in.
  *
  * @return Its real path.
