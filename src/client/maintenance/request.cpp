@@ -33,7 +33,7 @@ std::string format_request(const Request &request)
 {
     if (!valid_commit(request.commit))
         return "";
-    return "SPEARKA-MAINTENANCE/1\noperation=rename-redeploy\ncommit=" +
+    return "SPEARKA-MAINTENANCE/1\noperation=redeploy\ncommit=" +
         request.commit + "\ninclude_data=" + (request.include_data ? "1\n" : "0\n");
 }
 
@@ -47,7 +47,7 @@ std::string format_request(const Request &request)
 
 bool parse_request(const std::string &text, Request &request)
 {
-    const std::string prefix = "SPEARKA-MAINTENANCE/1\noperation=rename-redeploy\ncommit=";
+    const std::string prefix = "SPEARKA-MAINTENANCE/1\noperation=redeploy\ncommit=";
     if (text.size() > 256 || !text.starts_with(prefix))
         return false;
     auto end = text.find('\n', prefix.size());

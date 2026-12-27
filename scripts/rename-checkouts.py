@@ -108,8 +108,11 @@ def restore(old, new):
 def rename(old, new):
     move_no_clobber(old, new)
     try:
-        old.symlink_to(new.name, target_is_directory=True)
+        # Before the link: through it git finds the worktrees sound, and leaves
+        # them on the former name.
+
         repair(new)
+        old.symlink_to(new.name, target_is_directory=True)
     except Exception:
         restore(old, new)
         raise

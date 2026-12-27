@@ -77,6 +77,10 @@ class MigrationTest(unittest.TestCase):
         self.assertEqual((self.parent / "spearka-state" / "marker").read_text(), "spear-state")
         gitdir = Path(self.git(self.worktree, "rev-parse", "--git-common-dir"))
         self.assertEqual(gitdir.resolve(), (canonical / ".git").resolve())
+        # The worktrees outlive the links at the former names.
+        self.old.unlink()
+        self.git(self.worktree, "status")
+        self.old.symlink_to("spearka")
         self.assertIn("0 directories", self.invoke("--apply", "--offline", "--include-data"))
         self.invoke("--rollback", "--offline", "--include-data")
         self.assertFalse(self.old.is_symlink())

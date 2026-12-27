@@ -22,7 +22,8 @@ cat > "$tmp/bin/docker" <<'SH'
 #!/bin/bash
 case "$1" in
     ps) [ -e "$HOME/no-container" ] || echo cafe ;;
-    run) echo "$@" >> "$HOME/runs"; rm -f "$HOME/no-container" ;;
+    run) echo "$@" >> "$HOME/runs"
+        case "$*" in *"--label spearka.editor="*) rm -f "$HOME/no-container" ;; esac ;;
     exec)
         case "$*" in
             *"cat /opt/spearka/vscode/spearka.vsix") echo vsix; exit ;;
@@ -67,6 +68,20 @@ out="$(SPEARKA_API_BASE=http://127.0.0.1:9/v1 "$tmp/lib/spearka" --chat </dev/nu
 # Elsewhere: the host's own program, untouched.
 
 cd "$tmp/other"
+
+# A command runs in a background container of the directory, started when there
+# is none; the host's Claude Code conversations are not put in it.
+
+rm -f "$HOME/runs"
+touch "$HOME/no-container"
+out="$(SPEARKA_API_BASE=http://127.0.0.1:9/v1 SPEARKA_IMAGE=spearka:t SPEARKA_SOURCE=none \
+    "$tmp/lib/spearka" --attach spearka-connect start </dev/null 2>/dev/null)" || fail "--attach outside a project"
+case "$out" in *"<cafe><spearka-connect><start>"*) ;; *) fail "command outside a project: $out" ;; esac
+grep -q -- "--label spearka.editor=$tmp/other " "$HOME/runs" || fail "no container of the directory"
+! grep -q "\.claude/projects" "$HOME/runs" || fail "the host's conversations are bound outside a project"
+: > "$HOME/stopped"
+"$tmp/lib/spearka" --stop >/dev/null
+grep -q cafe "$HOME/stopped" || fail "--stop outside a project"
 [ "$("$tmp/lib/spearka" --claude "$tmp/bundled" -p 'a b')" = "host claude: -p a b" ] || fail "outside a project"
 
 # The settings keep their comments and other keys, and a second run adds nothing.

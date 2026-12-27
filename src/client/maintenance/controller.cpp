@@ -288,7 +288,7 @@ static bool check_containers(const Plan &p, Runner &r, const std::string &select
                 for (const auto &name : {"spear", "spearka"})
                     if (overlap(from, fs::path(p.parent) / (name + suffix)))
                         affected = true;
-            if (from == fs::path(p.parent) / "spear" &&
+            if (from == data_path(p, "") &&
                 (to == "/opt/llm/spear" || to == "/opt/llm/spearka")) {
                 source = true;
                 if (source_dest)
@@ -321,6 +321,18 @@ static bool check_containers(const Plan &p, Runner &r, const std::string &select
 }
 
 /**
+ * @brief Tells whether a directory still holds the former names.
+ *
+ * @param parent  The directory of the checkouts.
+ * @return true when the checkout is under its former name, or there is none.
+ */
+
+bool needs_rename(const std::string &parent)
+{
+    return !real_directory(parent + "/spearka");
+}
+
+/**
  * @brief Checks that a plan may be applied, without changing anything.
  *
  * @param p         The plan.
@@ -336,10 +348,18 @@ bool preflight(const Plan &p, Runner &r, std::string &previous, std::string &why
         why = "invalid plan";
         return false;
     }
-    const std::string old = p.parent + "/spear";
+    const std::string old = data_path(p, "");
     std::error_code ec;
-    if (present(p.parent + "/spearka")) {
-        why = p.parent + "/spearka exists already";
+    if (p.rename != needs_rename(p.parent)) {
+        why = "the directories were renamed since";
+        return false;
+    }
+    if (p.rename && present(p.parent + "/spearka")) {
+        why = p.parent + "/spearka exists and is not a directory";
+        return false;
+    }
+    if (!p.rename && p.request.include_data) {
+        why = "--include-data goes with the renaming, which is done";
         return false;
     }
     if (fs::canonical(old, ec) != old || ec) {
@@ -448,7 +468,7 @@ static bool copy_source(Context &c)
     fs::remove_all(c.source(), ec);
     return !ec &&
         c.r.run({git, "clone", "--quiet", "--no-local", "--no-checkout",
-                 c.p().parent + "/spear", c.source()}) &&
+                 c.checkout(), c.source()}) &&
 
         // A worktree may be on a commit no branch holds.
 
@@ -486,7 +506,7 @@ static bool migration(Context &c, const std::vector<std::string> &options)
 
 static bool migration_plan(Context &c)
 {
-    return migration(c, {});
+    return !c.p().rename || migration(c, {});
 }
 
 /**
@@ -596,7 +616,7 @@ static bool verify_offline(Context &c)
 
 static bool rename_directories(Context &c)
 {
-    return migration(c, {"--apply", "--offline"});
+    return !c.p().rename || migration(c, {"--apply", "--offline"});
 }
 
 /**
@@ -627,7 +647,9 @@ static bool fast_forward(Context &c)
 
 static bool build_checkout(Context &c)
 {
-    return build(c, c.checkout(), c.built());
+    // A backup from an earlier redeployment is not this one's.
+
+    return set_aside(c.backup()) && build(c, c.checkout(), c.built());
 }
 
 /**
@@ -649,7 +671,7 @@ static bool publish(Context &c)
     if (!real_directory(fresh))
         return false;
     if (present(bin)) {
-        if (!real_directory(bin) || !set_aside(c.backup()))
+        if (!real_directory(bin) || present(c.backup()))
             return false;
         fs::rename(bin, c.backup(), ec);
         if (ec)
@@ -660,7 +682,10 @@ static bool publish(Context &c)
 }
 
 /**
- * @brief Runs the launcher of the checkout, on that checkout.
+ * @brief Runs the launcher on the checkout, in the background container.
+ *
+ * It is the launcher of the copy, also to start the former version again: the
+ * commit reviewed is the one known to drive that container.
  *
  * @param c        The run.
  * @param command  Its arguments.
@@ -670,7 +695,7 @@ static bool publish(Context &c)
 static bool launcher(Context &c, const std::vector<std::string> &command)
 {
     std::vector<std::string> args{env, "SPEARKA_SOURCE=" + c.checkout(),
-                                  c.checkout() + "/scripts/docker/spearka"};
+                                  c.source() + "/scripts/docker/spearka"};
     args.insert(args.end(), command.begin(), command.end());
     return c.r.run(args);
 }
@@ -766,9 +791,10 @@ static size_t step_of(const std::string &name)
 static bool restore_binaries(Context &c)
 {
     const std::string bin = c.checkout() + "/bin", fresh = c.built() + "/bin";
-    const bool published = step_of(c.j.step) >= step_of("publish binaries") &&
-        present(c.built()) && !present(fresh);
     std::error_code ec;
+    if (step_of(c.j.step) < step_of("publish binaries"))
+        return true;
+    const bool published = present(c.built()) && !present(fresh);
     if (published && present(bin)) {
         fs::rename(bin, fresh, ec);
         if (ec)
@@ -813,7 +839,7 @@ static bool restore_main(Context &c)
 static bool roll_back(Context &c)
 {
     bool started = step_of(c.j.step) >= step_of("start");
-    if (started && present(c.p().parent + "/spearka") && !launcher(c, {"--stop"})) {
+    if (started && !launcher(c, {"--stop"})) {
         c.why = "the new container does not stop";
         return false;
     }
@@ -827,7 +853,7 @@ static bool roll_back(Context &c)
             return false;
         }
         std::error_code ec;
-        if (fs::is_symlink(c.p().parent + "/spear", ec) &&
+        if (c.p().rename && fs::is_symlink(c.p().parent + "/spear", ec) &&
             !migration(c, {"--rollback", "--offline"})) {
             c.why = "the directories do not have their former names back";
             return false;

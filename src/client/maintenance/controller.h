@@ -13,6 +13,10 @@ struct Plan {
     std::string container;
     Request request;
 
+    // The directories still have their former names.
+
+    bool rename = false;
+
     // Private to the host operator: no container may see these paths.
 
     std::string work;
@@ -70,6 +74,15 @@ bool path_ok(const std::string &path);
  */
 
 bool validate_plan(const Plan &plan);
+
+/**
+ * @brief Tells whether a directory still holds the former names.
+ *
+ * @param parent  The directory of the checkouts.
+ * @return true when the checkout is under its former name, or there is none.
+ */
+
+bool needs_rename(const std::string &parent);
 
 /**
  * @brief Checks that a plan may be applied, without changing anything.

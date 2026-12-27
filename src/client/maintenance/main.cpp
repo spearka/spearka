@@ -389,18 +389,20 @@ int main(int argc, char **argv)
     }
     HostRunner runner;
     std::string previous, why;
+    plan.rename = needs_rename(plan.parent);
     if (chdir(plan.parent.c_str()) != 0 || !preflight(plan, runner, previous, why)) {
         std::fprintf(stderr, "Preflight refused: %s.\n", why.c_str());
         return 1;
     }
-    std::fprintf(stderr, "Plan: %s/spear -> %s/spearka\n"
+    std::fprintf(stderr, "Plan: %s %s\n"
         "  candidate: %s\n  previous:  %s\n  approved:  %s\n"
         "  data directories: %s\n  container: %s\n"
-        "  copy; build/test; suspend sessions; stop; rename; fast-forward; build/test;\n"
+        "  copy; build/test; suspend sessions; stop; %sfast-forward; build/test;\n"
         "  publish; start/status; resume sessions. A failure after the stop is rolled back.\n",
-        plan.parent.c_str(), plan.parent.c_str(), plan.candidate.c_str(), previous.c_str(),
-        plan.request.commit.c_str(), plan.request.include_data ? "included" : "not renamed",
-        plan.container.empty() ? "already offline" : plan.container.c_str());
+        plan.rename ? "rename and redeploy" : "redeploy", plan.parent.c_str(), plan.candidate.c_str(), previous.c_str(),
+        plan.request.commit.c_str(), plan.request.include_data ? "renamed too" : "left as they are",
+        plan.container.empty() ? "already offline" : plan.container.c_str(),
+        plan.rename ? "rename; " : "");
     if (action == "plan")
         return 0;
     if (!private_directory(plan.work)) {

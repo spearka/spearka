@@ -63,7 +63,8 @@
 #               terminals then work in a container of the project the folder
 #               belongs to. Run it once, again to update
 #   --attach [CMD...]  run CMD (default: the shell) in that container, started
-#               in the background when there is none
+#               in the background when there is none. Outside a project, CMD
+#               runs in a background container of the current directory
 #   --stop      end that container
 #   --install   copy this script to ~/.local/bin and, when there is none yet,
 #               write the configuration file with the image named by --image;
@@ -665,10 +666,16 @@ case "$EDITOR_MODE" in
         fi ;;
     attach)
         if [ -z "$PROJECT_PRIVATE" ]; then
-            notice "this folder is in no project with a spearka-private: a container of its own"
-            EDITOR_MODE=""
+            SPEARKA_PROJECT_ROOT="$(pwd -P)"
+            if [ ${#EDITOR_CMD[@]} = 0 ] && [ -z "$(editor_container 2>/dev/null)" ]; then
+                notice "this folder is in no project with a spearka-private: a container of its own"
+                EDITOR_MODE=""
+                unset SPEARKA_PROJECT_ROOT
+            fi
         fi ;;
-    background|stop|chat)
+    background|stop)
+        [ -n "$PROJECT_PRIVATE" ] || SPEARKA_PROJECT_ROOT="$(pwd -P)" ;;
+    chat)
         [ -n "$PROJECT_PRIVATE" ] || die "--$EDITOR_MODE works in a project with a spearka-private" ;;
 esac
 
@@ -1540,9 +1547,10 @@ fi
 # VS Code names files by their path on the host, so the project is bound there
 # too; and it lists Claude Code's past conversations from the host's home, so
 # the container keeps this project's there. The memory beside them is not
-# shared: in the container Claude Code knows what SPEARKA gives it.
+# shared: in the container Claude Code knows what SPEARKA gives it. Only for a
+# project: any other directory keeps the host's conversations to itself.
 
-if [ "$EDITOR_MODE" = background ]; then
+if [ "$EDITOR_MODE" = background ] && [ -n "$PROJECT_PRIVATE" ]; then
     if ! printf '%s\n' "${BINDS[@]}" | grep -qE "(^[^=]*:|target=)$(printf '%s' "$SPEARKA_PROJECT_ROOT" | sed 's/[.[\*^$+?(){}|]/\\&/g')(:ro|:rw|,.*)?\$"; then
         BINDS+=(-v "$SPEARKA_PROJECT_ROOT:$SPEARKA_PROJECT_ROOT")
     fi

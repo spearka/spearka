@@ -4,9 +4,10 @@ Maintenance Controller
 ======================
 
 The Maintenance Controller redeploys SPEARKA from outside the container it
-runs in: it renames the ``spear*`` directories, updates ``main`` to one
-reviewed commit, rebuilds, restarts the container with its bridge and tunnel,
-and lets the sessions continue. It is a host program in C++20, under
+runs in: it updates ``main`` to one reviewed commit, rebuilds, restarts the
+container with its bridge and tunnel, and lets the sessions continue. Where
+the directories still have their ``spear*`` names, it renames them on the way;
+where they are renamed, that step is left out. It is a host program in C++20, under
 ``src/client/maintenance``. It is not a privileged helper, a network service,
 a shell or a remote-execution tool.
 
@@ -50,7 +51,8 @@ Back up the directories, then read the plan, which changes nothing::
 ``docker ps --no-trunc`` gives the identifier. The container must bind the
 checkout and the state directory of the parent; no other running container may
 use the directories. Without ``--container``, all of them must be stopped
-already. ``--include-data`` renames the state and image directories too.
+already. ``--include-data`` renames the state and image directories too, and
+goes with the renaming only.
 
 ``apply`` with the same options asks for one confirmation, then runs to the
 end. To run without a question or a terminal, authorize the plan beforehand::
@@ -77,8 +79,10 @@ What it does
 #. Rename with ``scripts/rename-checkouts.py`` (see
    :ref:`checkout_migration`), fast-forward ``main``, build and test, publish
    the binaries.
-#. Start the project's background container with its bridge and tunnel, and
-   check their status.
+#. Start a background container of the parent directory with its bridge and
+   tunnel (``spearka --attach spearka-connect start``), and check their status.
+   The launcher used is the one of the commit, also for a rollback.
+   ``spearka --attach`` joins that container, ``spearka --stop`` ends it.
 #. Resume the sessions: each is started again in its directory with its own
    flags, and the interrupted request is sent back with a note to look at the
    present state first.

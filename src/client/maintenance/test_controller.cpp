@@ -57,10 +57,15 @@ public:
         std::string line;
         for (const auto &arg : a)
             line += (line.empty() ? "" : " ") + arg;
-        if (!fail.empty() && line.find(fail) != std::string::npos)
+
+        // The former version starts whatever happens to the new one.
+
+        const bool former = a[0] == "/usr/bin/env" && head == old_commit;
+        if (!former && !fail.empty() && line.find(fail) != std::string::npos)
             return false;
         bool ok = act(a, line, out);
-        if (!kill.empty() && line.find(kill) != std::string::npos) {
+        if (kill == "RESTART" ? former && restarted :
+            !kill.empty() && line.find(kill) != std::string::npos) {
             kill.clear();
             throw Killed{};
         }
@@ -164,7 +169,7 @@ private:
         }
         if (a[0] == "/usr/bin/env") {
             require(a[1] == "SPEARKA_SOURCE=" + checkout() &&
-                a[2] == checkout() + "/scripts/docker/spearka", "launcher of the checkout");
+                a[2] == p.work + "/source/scripts/docker/spearka", "launcher of the copy, on the checkout");
             if (has("--stop"))
                 restarted = false;
             else if (has("start"))
@@ -199,7 +204,7 @@ struct Fixture {
      * @brief Makes a machine that runs the former version.
      */
 
-    Fixture()
+    explicit Fixture(bool renamed = false)
     {
         char tmp[] = "/tmp/spearka-maintenance-test-XXXXXX";
         require(mkdtemp(tmp) != nullptr, "create fixture");
@@ -209,8 +214,12 @@ struct Fixture {
                                 "/llm/candidate", "/work"})
             fs::create_directory(top + dir);
         std::ofstream(parent + "/spear/bin/spearka-chat") << "old";
-        m.p = {parent, parent + "/candidate", id, {new_commit, false}, top + "/work", ""};
-        m.mounts = parent + "/spear|/opt/llm/spear\n" + parent + "|/opt/llm\n" +
+        if (renamed) {
+            fs::rename(parent + "/spear", parent + "/spearka");
+            fs::create_directory_symlink("spearka", parent + "/spear");
+        }
+        m.p = {parent, parent + "/candidate", id, {new_commit, false}, !renamed, top + "/work", ""};
+        m.mounts = parent + (renamed ? "/spearka" : "/spear") + "|/opt/llm/spear\n" + parent + "|/opt/llm\n" +
             parent + "/spear-state|/state\n";
         j = {m.p, old_commit, RUNNING, "copy source"};
     }
@@ -257,9 +266,9 @@ struct Fixture {
 
     void check_old(const std::string &what)
     {
-        const std::string now = m.p.parent + "/spear";
-        require(!fs::exists(m.p.parent + "/spearka") && !fs::is_symlink(now),
-            what + ": former names back");
+        const std::string now = m.p.parent + (m.p.rename ? "/spear" : "/spearka");
+        require(fs::exists(m.p.parent + "/spearka") != m.p.rename && !fs::is_symlink(now),
+            what + ": names as before");
         require(m.head == old_commit, what + ": main back");
         require(text_of(now + "/bin/spearka-chat") == "old", what + ": former binary back");
         require(m.running || m.restarted, what + ": former version runs");
@@ -292,17 +301,27 @@ static void test_preflight()
     f.m.p.program = f.m.p.parent + "/candidate/build/spearka-maintenance";
     require(!f.allowed(), "a controller the agent can write");
     f.m.p.program = "";
+    f.m.p.rename = false;
+    require(!f.allowed(), "a plan for renamed directories");
+    f.m.p.rename = true;
     f.m.mounts = f.m.p.parent + "/spear|/opt/llm/spear\n";
     require(!f.allowed(), "a container without the state");
+
+    Fixture g(true);
+    require(g.allowed(), "directories renamed already");
+    g.m.p.request.include_data = true;
+    require(!g.allowed(), "no data to rename any more");
 }
 
 /**
  * @brief A run without incident.
+ *
+ * @param renamed  The directories have their present names already.
  */
 
-static void test_success()
+static void test_success(bool renamed)
 {
-    Fixture f;
+    Fixture f(renamed);
     std::string why;
     require(execute(f.j, f.m, why) && why.empty() && f.j.state == COMPLETE, "full run");
     f.check_new("full run");
@@ -311,25 +330,24 @@ static void test_success()
 
 /**
  * @brief A failure of each command leaves the former version running.
+ *
+ * @param renamed  The directories have their present names already.
  */
 
-static void test_failures()
+static void test_failures(bool renamed)
 {
     for (const char *command : {"clone", "ctest --test-dir WORK", "suspend", "docker stop", "--apply",
                                 "merge --ff-only", "ctest --test-dir CHECKOUT",
                                 "--attach spearka-connect start", "--attach spearka-connect status"}) {
-        Fixture f;
+        Fixture f(renamed);
         std::string why, fail = command;
+        if (renamed && fail == "--apply")
+            continue;
         if (auto at = fail.find("WORK"); at != std::string::npos)
             fail.replace(at, 4, f.m.p.work);
         if (auto at = fail.find("CHECKOUT"); at != std::string::npos)
             fail.replace(at, 8, f.m.p.parent);
         f.m.fail = fail;
-
-        // The former version starts again: only the new one is broken.
-
-        if (fail.starts_with("--attach"))
-            f.m.fail = f.m.p.parent + "/spearka/scripts/docker/spearka " + fail;
         require(!execute(f.j, f.m, why) && !why.empty(), fail + ": reported");
         f.check_old(fail);
         const bool early = f.m.suspended == 0 && fail != "suspend";
@@ -338,7 +356,7 @@ static void test_failures()
             fail + ": sessions continue on the former version");
     }
 
-    Fixture f;
+    Fixture f(renamed);
     std::string why;
     f.m.fail = "bridge resume";
     require(execute(f.j, f.m, why) && !why.empty() && f.j.state == COMPLETE, "sessions left behind");
@@ -347,16 +365,20 @@ static void test_failures()
 
 /**
  * @brief Cut short after any command, a run ends as if it had not been.
+ *
+ * @param renamed  The directories have their present names already.
  */
 
-static void test_interruptions()
+static void test_interruptions(bool renamed)
 {
     for (const char *command : {"clone", "migration", "--build", "suspend", "connect stop", "docker stop",
                                 "--apply", "merge --ff-only", "ctest", "connect start",
                                 "connect status", "bridge resume"}) {
-        Fixture f;
+        Fixture f(renamed);
         std::string why;
         bool killed = false;
+        if (renamed && (std::string(command) == "migration" || std::string(command) == "--apply"))
+            continue;
         f.m.kill = command;
         if (f.m.kill == "migration")
             f.m.kill = "rename-checkouts.py";
@@ -372,10 +394,12 @@ static void test_interruptions()
         f.check_new(command);
     }
 
-    for (const char *command : {"--stop", "reset --keep", "--rollback", "/spear/scripts/docker/spearka"}) {
-        Fixture f;
+    for (const char *command : {"--stop", "reset --keep", "--rollback", "RESTART"}) {
+        if (renamed && std::string(command) == "--rollback")
+            continue;
+        Fixture f(renamed);
         std::string why;
-        f.m.fail = f.m.p.parent + "/spearka/scripts/docker/spearka --attach spearka-connect status";
+        f.m.fail = "--attach spearka-connect status";
         f.m.kill = command;
         bool killed = false;
         try {
@@ -435,12 +459,14 @@ int main()
     require(!parse_request(wire + "\n", r), "reject trailing data");
     require(!parse_request("SPEARKA-MAINTENANCE/2\n", r), "reject version");
     require(format_request({"main", false}).empty(), "reject branch names");
-    Plan invalid{"/opt/llm", "/opt/llm/../candidate", id, original, "", ""};
+    Plan invalid{"/opt/llm", "/opt/llm/../candidate", id, original, false, "", ""};
     require(!validate_plan(invalid), "reject path traversal");
     test_preflight();
-    test_success();
-    test_failures();
-    test_interruptions();
+    for (bool renamed : {false, true}) {
+        test_success(renamed);
+        test_failures(renamed);
+        test_interruptions(renamed);
+    }
     test_authorization();
     std::puts("Maintenance controller fixture: OK");
 }
