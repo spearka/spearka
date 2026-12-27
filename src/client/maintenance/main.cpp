@@ -8,6 +8,7 @@
 #include <ctime>
 #include <fcntl.h>
 #include <filesystem>
+#include <fstream>
 #include <iostream>
 #include <sys/file.h>
 #include <sys/stat.h>
@@ -26,7 +27,7 @@ public:
      * @return true when it ended with status 0.
      */
 
-    bool run(const std::vector<std::string> &args, std::string *output) override
+    bool run(const std::vector<std::string> &args, std::string *output = nullptr) override
     {
         if (args.empty())
             return false;
@@ -133,6 +134,10 @@ static bool read_request(const std::string &path, Request &request)
 static int usage()
 {
     std::fputs("spearka-maintenance request FULL_COMMIT [--include-data]\n"
+        "spearka-maintenance deploy --parent ABS [--branch NAME]\n"
+        "    shows the commits that are not deployed, asks once, deploys them\n"
+        "spearka-maintenance auto on|off|status|run --parent ABS [--branch NAME]\n"
+        "    whether each commit is deployed without a question (off by default)\n"
         "spearka-maintenance plan|authorize|apply --parent ABS --commit FULL_COMMIT\n"
         "    [--branch NAME] [--previous FULL_COMMIT] | --candidate ABS\n"
         "    [--include-data] [--container FULL_CONTAINER_ID] [--request FILE]\n"
@@ -283,6 +288,220 @@ static int finish(Journal &j)
 }
 
 /**
+ * @brief Finds a run of the directory that was cut short.
+ *
+ * @param state    The state directory.
+ * @param plan     The plan, for its parent and program.
+ * @param journal  Receives its journal.
+ * @return true when there is one.
+ */
+
+static bool find_open_run(const std::string &state, const Plan &plan, Journal &journal)
+{
+    std::error_code ec;
+    for (const auto &entry : std::filesystem::directory_iterator(state, ec)) {
+        if (!load_journal(entry.path().string(), journal) || journal.plan.parent != plan.parent)
+            continue;
+        journal.plan.program = plan.program;
+        if (journal.state == RUNNING || journal.state == ROLLING_BACK)
+            return true;
+    }
+    return false;
+}
+
+/**
+ * @brief Shows the commits a deployment brings.
+ *
+ * Their messages are an agent's: control characters are left out.
+ *
+ * @param plan    The plan.
+ * @param runner  Runs git.
+ */
+
+static void show_commits(const Plan &plan, Runner &runner)
+{
+    const std::string at = plan.parent + "/spearka", range = plan.deployed + ".." + plan.request.commit;
+    std::string text;
+    if (runner.run({"/usr/bin/git", "-C", at, "log", "--no-color", "--format=  %h %an: %s", range},
+                   &text))
+        for (char c : text)
+            if (c == '\n' || static_cast<unsigned char>(c) >= 32)
+                std::fputc(c == 127 ? '?' : c, stderr);
+    if (runner.run({"/usr/bin/git", "-C", at, "diff", "--name-only", range, "--",
+                    "src/client/maintenance"}, &text) && !text.empty())
+        std::fputs("The controller itself changes too: install it again afterwards, from the commit.\n",
+                   stderr);
+}
+
+/**
+ * @brief Deploys the head of the branch, when it is not deployed yet.
+ *
+ * On its own it leaves an open terminal alone, waits for the commit to be two
+ * minutes old, and does not try again a commit that failed.
+ *
+ * @param plan       Its parent, branch and program.
+ * @param state      The state directory.
+ * @param automatic  Nobody is there to answer.
+ * @return The exit status.
+ */
+
+static int deploy(Plan plan, const std::string &state, bool automatic)
+{
+    HostRunner runner;
+    Journal journal;
+    std::string why, previous, text;
+    bool background = false;
+    const int refused = automatic ? 0 : 1;
+    if (chdir(plan.parent.c_str()) != 0)
+        return 2;
+    if (find_open_run(state, plan, journal)) {
+        std::fputs("A run was cut short: it is finished first.\n", stderr);
+        return finish(journal);
+    }
+    plan.work = state + "/head";
+    plan.deployed = load_deployed(plan);
+    if (!runner.run({"/usr/bin/git", "-C", plan.parent + "/spearka", "rev-parse", "--verify",
+                     "refs/heads/" + plan.branch + "^{commit}"}, &text) || text.empty()) {
+        std::fprintf(stderr, "There is no branch %s in %s/spearka.\n", plan.branch.c_str(),
+            plan.parent.c_str());
+        return 1;
+    }
+    text.pop_back();
+    plan.request.commit = text;
+    plan.work = state + "/" + text;
+    if (text == plan.deployed) {
+        std::fprintf(stderr, "%s is deployed already (%.12s).\n", plan.branch.c_str(), text.c_str());
+        return 0;
+    }
+    if (automatic) {
+        if (load_journal(plan.work, journal) && journal.state != COMPLETE) {
+            std::fprintf(stderr, "%.12s failed before (%s): it is not tried again.\n", text.c_str(),
+                journal.state.c_str());
+            return 0;
+        }
+        std::string date;
+        if (!runner.run({"/usr/bin/git", "-C", plan.parent + "/spearka", "log", "-1", "--format=%ct",
+                         text}, &date) || time(nullptr) - std::atoll(date.c_str()) < 120)
+            return 0;
+    }
+    if (!find_container(plan, runner, background, why) ||
+        !preflight(plan, runner, previous, why)) {
+        std::fprintf(stderr, "Not deployed: %s.\n", why.c_str());
+        return refused;
+    }
+    if (automatic && !background) {
+        std::fputs("Not deployed: SPEARKA is open in a terminal.\n", stderr);
+        return 0;
+    }
+    std::fprintf(stderr, "Deploy %s in %s, over %.12s:\n", plan.branch.c_str(),
+        plan.parent.c_str(), previous.c_str());
+    show_commits(plan, runner);
+    if (!automatic) {
+        std::string answer;
+        if (!isatty(STDIN_FILENO)) {
+            std::fputs("deploy needs a terminal.\n", stderr);
+            return 1;
+        }
+        std::fprintf(stderr, "%sTheir code is run on this machine. Deploy? [yes/no] ",
+            background ? "" : "The terminal SPEARKA is open in will be closed.\n");
+        if (!std::getline(std::cin, answer) || (answer != "yes" && answer != "oui")) {
+            std::fputs("Cancelled: nothing was changed.\n", stderr);
+            return 1;
+        }
+    }
+    std::error_code ec;
+    if (!private_directory(plan.work) ||
+        (std::filesystem::remove(plan.work + "/sessions.json", ec), ec))
+        return 2;
+    journal = {plan, previous, RUNNING, "copy source"};
+    const int status = finish(journal);
+    if (automatic)
+        runner.run({"/usr/bin/notify-send", "SPEARKA", text.substr(0, 12) + ": " + journal.state});
+    return status;
+}
+
+/**
+ * @brief Writes a unit of the user's systemd.
+ *
+ * @param name  Its file name.
+ * @param text  Its content.
+ * @return true on success.
+ */
+
+static bool write_unit(const std::string &name, const std::string &text)
+{
+    const std::string dir = std::string(getenv("HOME")) + "/.config/systemd/user";
+    std::error_code ec;
+    std::filesystem::create_directories(dir, ec);
+    std::ofstream out(dir + "/" + name);
+    out << text;
+    out.close();
+    return !ec && out.good();
+}
+
+/**
+ * @brief Turns the deployment of every commit on or off.
+ *
+ * @param plan  Its parent, branch and program, with a working directory.
+ * @param on    Whether to turn it on.
+ * @return The exit status.
+ */
+
+static int set_automatic(const Plan &plan, bool on)
+{
+    static const char *const systemctl = "/usr/bin/systemctl";
+    HostRunner runner;
+    if (!on) {
+        bool ok = save_automatic(plan, false);
+        ok = runner.run({systemctl, "--user", "disable", "--now", "spearka-deploy.timer"}) && ok;
+        std::fputs(ok ? "Automatic deployment is off.\n" :
+            "Automatic deployment is off; its timer could not be stopped.\n", stderr);
+        return ok ? 0 : 1;
+    }
+    if (load_deployed(plan).empty()) {
+        std::fputs("Deploy once by hand first.\n", stderr);
+        return 1;
+    }
+
+    // A systemd unit gives these characters a meaning of its own.
+
+    if ((plan.program + plan.parent).find_first_of("%$\\\"'") != std::string::npos)
+        return 2;
+    std::fprintf(stderr, "Every commit on %s will be built and run on this machine, with your rights,\n"
+        "without anybody reviewing it. The agents in the container commit there.\n",
+        plan.branch.c_str());
+    if (!isatty(STDIN_FILENO) || !isatty(STDERR_FILENO)) {
+        std::fputs("auto on needs a terminal.\n", stderr);
+        return 1;
+    }
+    std::fprintf(stderr, "Type AUTOMATIC %s\n> ", plan.branch.c_str());
+    std::string answer;
+    if (!std::getline(std::cin, answer) || answer != "AUTOMATIC " + plan.branch) {
+        std::fputs("Cancelled: nothing was changed.\n", stderr);
+        return 1;
+    }
+
+    // What the run starts outlives it: the container, the tunnel, its watcher.
+
+    if (!write_unit("spearka-deploy.service",
+            "[Unit]\nDescription=Deploy the working branch of SPEARKA\n\n"
+            "[Service]\nType=oneshot\nKillMode=process\nExecStart=" + plan.program +
+            " auto run --parent " + plan.parent + " --branch " + plan.branch + "\n") ||
+        !write_unit("spearka-deploy.timer",
+            "[Unit]\nDescription=Look for a commit of SPEARKA to deploy\n\n"
+            "[Timer]\nOnActiveSec=1min\nOnUnitInactiveSec=1min\n\n"
+            "[Install]\nWantedBy=timers.target\n") ||
+        !save_automatic(plan, true) || !runner.run({systemctl, "--user", "daemon-reload"}) ||
+        !runner.run({systemctl, "--user", "enable", "--now", "spearka-deploy.timer"})) {
+        save_automatic(plan, false);
+        std::fputs("Automatic deployment could not be turned on.\n", stderr);
+        return 1;
+    }
+    std::fputs("Automatic deployment is on. Its log: journalctl --user -u spearka-deploy\n", stderr);
+    return 0;
+}
+
+/**
  * @brief Runs the controller.
  *
  * @param argc  Argument count.
@@ -296,14 +515,18 @@ int main(int argc, char **argv)
     if (action == "request")
         return request_command(argc, argv);
     const bool known = action == "resume" || action == "status";
-    if (!known && action != "plan" && action != "authorize" && action != "apply")
+    const bool head = action == "deploy" || action == "auto";
+    const std::string what = action == "auto" && argc >= 3 ? argv[2] : "";
+    if (action == "auto" && what != "on" && what != "off" && what != "status" && what != "run")
+        return usage();
+    if (!known && !head && action != "plan" && action != "authorize" && action != "apply")
         return usage();
     Plan plan;
     std::string request_file, hours, branch, deployed;
     bool preauthorized = false;
-    for (int i = 2; i < argc; ++i) {
+    for (int i = action == "auto" ? 3 : 2; i < argc; ++i) {
         std::string opt(argv[i]);
-        if (opt == "--include-data" && !known && !plan.request.include_data) {
+        if (opt == "--include-data" && !known && !head && !plan.request.include_data) {
             plan.request.include_data = true;
             continue;
         }
@@ -312,12 +535,12 @@ int main(int argc, char **argv)
             continue;
         }
         std::string *field = nullptr;
-        if (opt == "--commit") field = &plan.request.commit;
-        if (!known) {
-            if (opt == "--parent") field = &plan.parent;
+        if (opt == "--commit" && !head) field = &plan.request.commit;
+        if (opt == "--parent" && !known) field = &plan.parent;
+        if (opt == "--branch" && !known) field = &branch;
+        if (!known && !head) {
             if (opt == "--candidate") field = &plan.candidate;
             if (opt == "--container") field = &plan.container;
-            if (opt == "--branch") field = &branch;
             if (opt == "--previous") field = &deployed;
             if (opt == "--request") field = &request_file;
         }
@@ -330,6 +553,11 @@ int main(int argc, char **argv)
         return usage();
     if (plan.candidate.empty())
         plan.branch = branch.empty() ? "develop" : branch;
+
+    // The commit is looked up later: any other makes the rest checkable now.
+
+    if (head)
+        plan.request.commit = std::string(40, '0');
     if (!valid_commit(plan.request.commit) || (!known && !validate_plan(plan)) ||
         (!deployed.empty() && !valid_commit(deployed)))
         return usage();
@@ -368,6 +596,28 @@ int main(int argc, char **argv)
         return 2;
     }
     plan.work = state + "/" + plan.request.commit;
+    if (action == "auto" && what == "status") {
+        const std::string deployed_now = load_deployed(plan);
+        std::printf("automatic: %s\ndeployed: %s\n", load_automatic(plan) ? "on" : "off",
+            deployed_now.empty() ? "unknown" : deployed_now.c_str());
+        return 0;
+    }
+    if (action == "auto" && what != "run")
+        return set_automatic(plan, what == "on");
+    if (head) {
+        const bool automatic = action == "auto";
+        if (automatic && !load_automatic(plan)) {
+            std::fputs("Automatic deployment is off.\n", stderr);
+            return 1;
+        }
+        if (needs_rename(plan.parent)) {
+            std::fprintf(stderr, "There is no %s/spearka.\n", plan.parent.c_str());
+            return 1;
+        }
+        if (take_lock(state) < 0)
+            return automatic ? 0 : 2;
+        return deploy(plan, state, automatic);
+    }
 
     Journal journal;
     const bool journaled = load_journal(plan.work, journal);

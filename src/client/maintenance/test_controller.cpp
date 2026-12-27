@@ -453,6 +453,63 @@ static void test_interruptions(Layout layout)
 }
 
 /**
+ * @brief SPEARKA is found by its state directory, or found closed.
+ */
+
+static void test_find_container()
+{
+    Fixture f(IN_PLACE);
+    std::string why;
+    bool background = true;
+    f.m.p.container = "";
+    require(find_container(f.m.p, f.m, background, why) && f.m.p.container == id && !background,
+        "a terminal session");
+    f.m.label = f.m.p.parent;
+    require(find_container(f.m.p, f.m, background, why) && background, "a background container");
+    f.m.other_mounts = f.m.p.parent + "/spear-state|/state\n";
+    require(!find_container(f.m.p, f.m, background, why), "two of them");
+    f.m.other_mounts = "";
+    f.m.running = false;
+    require(find_container(f.m.p, f.m, background, why) && f.m.p.container.empty(), "none");
+}
+
+/**
+ * @brief Where nothing ran, the new version is tried, then stopped.
+ */
+
+static void test_offline()
+{
+    for (bool broken : {false, true}) {
+        Fixture f(IN_PLACE);
+        std::string why;
+        f.m.running = false;
+        f.j.plan.container = f.m.p.container = "";
+        f.m.fail = broken ? "connect status" : "";
+        require(execute(f.j, f.m, why) != broken, "closed: result");
+        require(!f.m.restarted && f.m.suspended == 0, "closed: nothing left running");
+        require(f.m.head == (broken ? old_commit : new_commit), "closed: source");
+        require(text_of(f.m.p.parent + "/spearka/bin/spearka-chat") == (broken ? "old" : "new"),
+            "closed: binaries");
+    }
+}
+
+/**
+ * @brief The standing permission is for one branch, until it is withdrawn.
+ */
+
+static void test_automatic()
+{
+    Fixture f(IN_PLACE);
+    Plan p = f.m.p;
+    require(!load_automatic(p), "off by default");
+    require(save_automatic(p, true) && load_automatic(p), "on");
+    p.branch = "main";
+    require(!load_automatic(p), "another branch");
+    require(save_automatic(p, false) && !load_automatic(f.m.p), "off");
+    require(save_automatic(p, false), "off twice");
+}
+
+/**
  * @brief An authorization serves once, for its own plan, in time.
  */
 
@@ -508,6 +565,9 @@ int main()
         test_failures(layout);
         test_interruptions(layout);
     }
+    test_find_container();
+    test_offline();
+    test_automatic();
     test_authorization();
     std::puts("Maintenance controller fixture: OK");
 }

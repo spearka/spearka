@@ -16,6 +16,7 @@ namespace fs = std::filesystem;
 static const char *journal_header = "SPEARKA-JOURNAL/1";
 static const char *authorization_header = "SPEARKA-AUTHORIZATION/1";
 static const char *deployed_header = "SPEARKA-DEPLOYED/1";
+static const char *automatic_header = "SPEARKA-AUTOMATIC/1";
 
 /**
  * @brief Replaces a file as a whole, and returns once it would survive a power cut.
@@ -200,6 +201,41 @@ std::string load_deployed(const Plan &p)
         !valid_commit(f["commit"]))
         return "";
     return f["commit"];
+}
+
+/**
+ * @brief Allows, or no longer allows, every commit of a branch to be deployed.
+ *
+ * @param p   Its parent and branch, with a working directory.
+ * @param on  Whether it is allowed.
+ * @return true on success.
+ */
+
+bool save_automatic(const Plan &p, bool on)
+{
+    const std::string path = (fs::path(p.work).parent_path() / "automatic").string();
+    if (on)
+        return write_file(path, std::string(automatic_header) + "\nparent=" + p.parent +
+            "\nbranch=" + p.branch + "\n");
+    std::error_code ec;
+    fs::remove(path, ec);
+    return !ec;
+}
+
+/**
+ * @brief Tells whether every commit of a branch may be deployed.
+ *
+ * @param p  Its parent and branch, with a working directory.
+ * @return true when the operator allowed it.
+ */
+
+bool load_automatic(const Plan &p)
+{
+    std::string text;
+    std::map<std::string, std::string> f;
+    return read_file((fs::path(p.work).parent_path() / "automatic").string(), text) &&
+        parse_fields(text, automatic_header, f) && f.size() == 2 &&
+        f["parent"] == p.parent && f["branch"] == p.branch;
 }
 
 /**

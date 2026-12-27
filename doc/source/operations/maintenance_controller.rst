@@ -38,12 +38,44 @@ typed in the terminal is a step of the procedure, not an isolation.
 Running it
 ----------
 
-Build it from the reviewed commit, outside of any mounted directory::
+Install it from a reviewed commit; no container mounts ``~/.local``::
 
-    cmake -S src/client/maintenance -B ~/.local/state/spearka-maintenance-build
-    cmake --build ~/.local/state/spearka-maintenance-build -j 4
+    cmake -S src/client/maintenance -B /tmp/spearka-maintenance
+    cmake --build /tmp/spearka-maintenance -j 4
+    cmake --install /tmp/spearka-maintenance --prefix ~/.local
 
-Commit the work on ``develop``, then read the plan, which changes nothing::
+A commit on ``develop`` changes the source only: the SPEARKA that runs stays
+the one deployed. To deploy the commits made since::
+
+    spearka-deploy
+
+It shows them, asks once, and does the rest. It finds the container itself; a
+terminal SPEARKA is open in is closed, which it says before it asks. Where
+SPEARKA is closed, the new version is started to be checked, then stopped.
+When the commits change the controller, install it again.
+
+Deploying without a question
+----------------------------
+
+``spearka-deploy --auto on`` makes a timer of the user's systemd look at
+``develop`` every minute and deploy what is new; ``--auto off`` ends it, and
+``--auto status`` tells. It is off by default, and only turned on by the
+operator, who types the name of the branch in a terminal.
+
+It removes the review. The agents in the container commit on ``develop``, and a
+deployment builds and runs that code on the host with the operator's rights:
+what an agent was misled into writing is then run there. The tests are no
+protection, being the agent's too.
+
+On its own the controller waits until the commit is two minutes old and the
+checkout is clean, leaves SPEARKA alone while it is open in a terminal, and
+does not try again a commit that failed. Each outcome is a desktop
+notification, and ``journalctl --user -u spearka-deploy`` has the log.
+
+Step by step
+------------
+
+``plan``, ``authorize`` and ``apply`` are the same work in separate commands::
 
     cd /opt/llm
     A="--parent /opt/llm --commit $(git -C spearka rev-parse develop)"

@@ -250,6 +250,46 @@ static std::string data_path(const Plan &p, const std::string &suffix)
 }
 
 /**
+ * @brief Finds the container that runs SPEARKA on the directories of a plan.
+ *
+ * @param p           The plan; receives the container, "" when none runs.
+ * @param r           Runs docker.
+ * @param background  Set when it is the launcher's background container, cleared
+ *                    when closing it closes somebody's terminal.
+ * @param why         Receives the reason of a failure.
+ * @return true when there is one at most.
+ */
+
+bool find_container(Plan &p, Runner &r, bool &background, std::string &why)
+{
+    std::vector<std::string> ids;
+    p.container.clear();
+    background = true;
+    if (!running_ids(r, ids)) {
+        why = "the running containers cannot be listed";
+        return false;
+    }
+    for (const auto &id : ids) {
+        Container c;
+        if (!inspect(r, id, c)) {
+            why = "container " + id.substr(0, 12) + " cannot be inspected";
+            return false;
+        }
+        for (const auto &[from, to] : c.mounts) {
+            if (to != "/state" || from != data_path(p, "-state"))
+                continue;
+            if (!p.container.empty()) {
+                why = "several containers run SPEARKA there: close all but one";
+                return false;
+            }
+            p.container = id;
+            background = std::find(c.labels.begin(), c.labels.end(), p.parent) != c.labels.end();
+        }
+    }
+    return true;
+}
+
+/**
  * @brief Checks who uses the directories of the plan.
  *
  * @param p            The plan.
@@ -736,13 +776,16 @@ static bool start(Context &c)
 /**
  * @brief Step: checks that the bridge and the tunnel answer.
  *
+ * Where nothing ran before, nothing is left running: the start was the check.
+ *
  * @param c  The run.
  * @return true on success.
  */
 
 static bool verify_status(Context &c)
 {
-    return launcher(c, {"--attach", "spearka-connect", "status"});
+    return launcher(c, {"--attach", "spearka-connect", "status"}) &&
+        (!c.p().container.empty() || launcher(c, {"--stop"}));
 }
 
 /**

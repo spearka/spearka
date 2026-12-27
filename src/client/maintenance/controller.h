@@ -73,6 +73,38 @@ inline constexpr const char *ROLLED_BACK = "rolled-back";
 bool path_ok(const std::string &path);
 
 /**
+ * @brief Finds the container that runs SPEARKA on the directories of a plan.
+ *
+ * @param plan        The plan; receives the container, "" when none runs.
+ * @param runner      Runs docker.
+ * @param background  Set when it is the launcher's background container, cleared
+ *                    when closing it closes somebody's terminal.
+ * @param why         Receives the reason of a failure.
+ * @return true when there is one at most.
+ */
+
+bool find_container(Plan &plan, Runner &runner, bool &background, std::string &why);
+
+/**
+ * @brief Allows, or no longer allows, every commit of a branch to be deployed.
+ *
+ * @param plan  Its parent and branch, with a working directory.
+ * @param on    Whether it is allowed.
+ * @return true on success.
+ */
+
+bool save_automatic(const Plan &plan, bool on);
+
+/**
+ * @brief Tells whether every commit of a branch may be deployed.
+ *
+ * @param plan  Its parent and branch, with a working directory.
+ * @return true when the operator allowed it.
+ */
+
+bool load_automatic(const Plan &plan);
+
+/**
  * @brief Checks the form of a plan, without looking at the machine.
  *
  * @param plan  The plan.
