@@ -7,7 +7,14 @@
 
 set -e
 repo=$(cd "${1:?usage: $0 /path/to/spearka-checkout}" && pwd)
-tmp=$(mktemp -d)
+
+# The fixtures must sit where the launcher's migration does not skip them and
+# where the checkout's own bind does not cover them. TMPDIR may point under
+# /state, which migrate_state_registry skips, and the checkout is bound at
+# /opt/llm/spearka, under which every fixture would then "lie in the mount".
+# /tmp is neither.
+
+tmp=$(mktemp -d /tmp/test-registry-mounts.XXXXXX)
 trap 'rm -rf "$tmp"' EXIT
 
 fail() { echo "FAIL: $*" >&2; exit 1; }
@@ -59,6 +66,12 @@ EOF
 BINDS=(-v "$HOME/proj:$HOME/proj" -v "$tmp/srcroot:/opt/llm/spearka")
 HOST_TREES=()
 SPEARKA_CORPUS_ROOT="$tmp/srcroot"
+
+# The first call captures what registry_binds says on stderr; the second
+# runs it in this shell, where it appends to BINDS and HOST_TREES. A
+# command substitution is a subshell: its appends are lost, so both are
+# needed.
+
 err="$(registry_binds 2>&1 >/dev/null)"
 registry_binds 2>/dev/null
 

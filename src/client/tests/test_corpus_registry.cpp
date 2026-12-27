@@ -137,6 +137,16 @@ static void test_machine_registry(void)
 	sp_env_set("SPEARKA_MACHINE_REGISTRY", machine);
 	sp_env_set("SPEARKA_MACHINE_CORPUS_ROOT", "/host");
 
+	/*
+	 * A launcher sets SPEARKA_HOST_TREES for its container, and the test
+	 * inherits that environment: with the variable set, `add` refuses
+	 * every tree the list does not name, the fixture's tree among them.
+	 * The phase below registers freely, so the list is cleared here; the
+	 * refusal it means to test is set again, for its own name only.
+	 */
+
+	sp_env_unset("SPEARKA_HOST_TREES");
+
 	p = corpus_registry_load_projects();
 	SP_EXPECT_STR(spv_get_str(spv_get(p, "a"), "path"), "/corpora/a");
 	SP_EXPECT_STR(spv_get_str(spv_get(p, "m"), "path"), "/host/m");
