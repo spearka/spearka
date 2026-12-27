@@ -9,6 +9,7 @@
  */
 
 #include <errno.h>
+#include <stdlib.h>
 #include <pthread.h>
 #include <string.h>
 #include <sys/stat.h>
@@ -23,6 +24,8 @@
 #include <common/sp_fs.h>
 #include <common/sp_re.h>
 #include <common/sp_shlex.h>
+#include <common/sp_app.h>
+#include <common/sp_hash.h>
 
 #define CAP(name) tool_primitives_capability_str(TOOL_PRIMITIVES_CAPABILITY_##name)
 
@@ -3727,6 +3730,148 @@ static Strv *direct_ssh_words(const char *command)
 	return words;
 }
 
+/** @brief Parsed options of an approved direct SSH invocation. */
+
+struct direct_ssh_options {
+	size_t target;
+	const char *forward;
+	const char *operation;
+	Strv *options;
+	bool background;
+	bool no_command;
+};
+
+/**
+ * @brief Checks a decimal port without accepting names or out-of-range values.
+ *
+ * @return True when the port is in the TCP range.
+ */
+
+static bool ssh_port(const char *value)
+{
+	char *end;
+	long port;
+
+	if (!Re::fullmatch_p("[0-9]{1,5}", 0, value))
+		return false;
+
+	port = strtol(value, &end, 10);
+
+	return !*end && port >= 1 && port <= 65535;
+}
+
+/**
+ * @brief Restricts a tunnel to loopback at both ends of the approved host.
+ *
+ * Dynamic forwarding and remote/public listeners would grant other machines
+ * access outside the literal destination and are not implicit in an SSH grant.
+ */
+
+static bool ssh_loopback_forward(const char *value)
+{
+	Strv *parts;
+
+	if (!Re::fullmatch_p("127[.]0[.]0[.]1:[0-9]{1,5}:127[.]0[.]0[.]1:[0-9]{1,5}",
+			     0, value))
+		return false;
+
+	parts = sp_split(value, ":");
+
+	return parts->len == 4 && ssh_port(parts->items[1]) && ssh_port(parts->items[3]);
+}
+
+/**
+ * @brief Parses the options of a literal direct OpenSSH command.
+ *
+ * Everything after the granted destination is a remote command, not a local
+ * option. Never pass through arbitrary -o/-F, proxy, control-path or key flags:
+ * several run a local command or change the actual destination or identity.
+ *
+ * @return True for an ordinary command or an explicitly managed loopback tunnel.
+ */
+
+static bool direct_ssh_options(const Strv *words, const Strv *targets,
+			       struct direct_ssh_options *out)
+{
+	size_t i;
+	const char *word, *value;
+
+	if (!words || !targets || words->len < 2 || !sp_streq(words->items[0], "ssh"))
+		return false;
+
+	*out = {};
+	out->options = Strv::create();
+
+	for (i = 1; i < words->len; i++) {
+		word = words->items[i];
+		if (word[0] != '-')
+			break;
+		if (sp_streq(word, "--")) {
+			i++;
+			break;
+		}
+		if (sp_streq(word, "-T") || sp_streq(word, "-n"))
+			continue;
+
+		if (sp_streq(word, "-4") || sp_streq(word, "-6") ||
+		    sp_streq(word, "-q") || sp_streq(word, "-v")) {
+			out->options->push(word);
+			continue;
+		}
+
+		if (sp_streq(word, "-f")) {
+			if (out->background)
+				return false;
+			out->background = true;
+			continue;
+		}
+		if (sp_streq(word, "-N")) {
+			if (out->no_command)
+				return false;
+			out->no_command = true;
+			continue;
+		}
+
+		if (++i >= words->len)
+			return false;
+		value = words->items[i];
+		if (sp_streq(word, "-p") && ssh_port(value)) {
+			out->options->push(word);
+			out->options->push(value);
+		} else if (sp_streq(word, "-L") && !out->forward && ssh_loopback_forward(value))
+			out->forward = value;
+		else if (sp_streq(word, "-O") && !out->operation &&
+			 (sp_streq(value, "check") || sp_streq(value, "exit")))
+			out->operation = value;
+		else if (sp_streq(word, "-o") &&
+			 (sp_streq(value, "BatchMode=yes") ||
+			  sp_streq(value, "StrictHostKeyChecking=yes") ||
+			  sp_streq(value, "ForwardAgent=no")))
+			continue;
+		else
+			return false;
+	}
+	if (i >= words->len || !targets->contains(words->items[i]))
+		return false;
+
+	out->target = i++;
+	if (out->forward) {
+		if (i != words->len)
+			return false;
+		if (out->operation)
+			return !out->no_command && !out->background;
+
+		return out->background && out->no_command;
+	}
+
+	if (out->operation || out->background || out->no_command || i >= words->len ||
+	    sp_empty(words->items[i]) || sp_startswith(words->items[i], "-"))
+		return false;
+
+	return i + 1 == words->len ||
+	       Re::fullmatch_p("[A-Za-z0-9_./][A-Za-z0-9_./+-]*", 0, words->items[i]);
+}
+
 /**
  * @brief Judges a direct ssh command to a destination the operator granted.
  *
@@ -3738,13 +3883,14 @@ CommandAssessment *CommandPolicy::classify_direct_ssh(const char *command) const
 {
 	const Strv *targets = this->capability_policy->ssh_targets;
 	Strv *words;
+	struct direct_ssh_options opts;
 
 	if (!targets || !targets->len)
 		return NULL;
 
 	words = direct_ssh_words(command);
 
-	if (!words || words->len < 3 || !targets->contains(words->items[1]))
+	if (!direct_ssh_options(words, targets, &opts))
 		return NULL;
 
 	return assessment(command, words, COMMAND_CLASSIFICATION_READ_ONLY, "",
@@ -3761,19 +3907,21 @@ char *CommandPolicy::ssh_usage() const
 {
 	const Strv *targets = this->capability_policy->ssh_targets;
 
-	return sp_fmt("a remote command is written ssh USER@HOST 'COMMAND', alone and without any ssh "
-		      "option: pipes, redirections, ; and $ go between the single quotes, and are "
-		      "the remote shell's. The destinations the operator granted: %s",
+	return sp_fmt("ssh permits arbitrary remote commands on granted destinations. "
+		      "Use ssh [options] USER@HOST 'COMMAND'; remote pipes and redirects "
+		      "belong inside the quotes. For a persistent local tunnel, use "
+		      "ssh -f -N -L 127.0.0.1:PORT:127.0.0.1:PORT USER@HOST, "
+		      "then ssh -O check|exit -L the-same-forward USER@HOST. "
+		      "The destinations the operator granted: %s",
 		      targets && targets->len ? sp_join(", ", targets) : "none");
 }
 
 /**
- * @brief Constructs a direct, noninteractive SSH command.
+ * @brief Constructs an approved direct SSH command or a managed loopback tunnel.
  *
- * No user-supplied SSH options, connection sharing, forwarding, config,
- * shell wrappers or interactive login. Several remote words are quoted
- * individually; a single one is sent as it is, a script of the remote shell.
- * Authorization and operator confirmation are still required.
+ * Host key verification and the operator's identity always remain fixed.
+ * A tunnel's control socket is named by the granted target and both ports;
+ * callers cannot supply a path to an unrelated SSH master.
  *
  * @param assessment_in  Classified command.
  * @return Fixed client argv, or NULL for a command outside the SSH policy.
@@ -3783,29 +3931,23 @@ Strv *CommandPolicy::ssh_execution_argv(const CommandAssessment *assessment_in) 
 {
 	const Strv *words = assessment_in->argv;
 	const Strv *targets = this->capability_policy->ssh_targets;
+	struct direct_ssh_options opts;
 	Strv *remote, *argv;
+	const char *destination, *identity, *socket_path, *log_path;
+	size_t i;
 
 	if (assessment_in->classification != COMMAND_CLASSIFICATION_READ_ONLY ||
 	    !Set::has(assessment_in->required_capabilities, CAP(SSH)) ||
 	    !Set::has(assessment_in->required_capabilities, CAP(NETWORK)) ||
 	    !Set::has(assessment_in->required_capabilities, CAP(REMOTE_WRITE)) ||
-	    !words || words->len < 3 || !sp_streq(words->items[0], "ssh") ||
-	    !targets || !targets->contains(words->items[1]) || sp_empty(words->items[2]) ||
-	    sp_startswith(words->items[2], "-"))
+	    !direct_ssh_options(words, targets, &opts))
 		return NULL;
 
-	/* One word is a script for the remote shell, several are a program and its arguments. */
-
-	remote = from(words, 2);
-
-	if (remote->len > 1 &&
-	    !Re::fullmatch_p("[A-Za-z0-9_./][A-Za-z0-9_./+-]*", 0, words->items[2]))
-		return NULL;
-
+	destination = words->items[opts.target];
 	argv = Strv::of("/usr/bin/ssh", "-F", "/dev/null", "-n", "-T",
 		       "-o", "BatchMode=yes", "-o", "StrictHostKeyChecking=yes",
 		       "-o", "ConnectTimeout=10", "-o", "ForwardAgent=no",
-		       "-o", "ClearAllForwardings=yes", "-o", "UpdateHostKeys=no", NULL);
+		       "-o", "UpdateHostKeys=no", NULL);
 
 	/* The launcher binds the operator's known hosts read-only for containers. */
 
@@ -3816,8 +3958,51 @@ Strv *CommandPolicy::ssh_execution_argv(const CommandAssessment *assessment_in) 
 		argv->push("UserKnownHostsFile=/dev/null");
 	}
 
+	for (i = 0; i < opts.options->len; i++)
+		argv->push(opts.options->items[i]);
+
+	if (opts.forward) {
+		identity = sp_sha256_hex(sp_fmt("%s %s %s", destination, opts.forward,
+						sp_join(" ", opts.options)));
+		socket_path = sp_fmt("%s/ssh-%.20s.sock", sp_app_state_dir(), identity);
+		log_path = sp_fmt("%s/ssh-%.20s.log", sp_app_state_dir(), identity);
+		if (strlen(socket_path) >= 100)
+			return NULL;
+
+		argv->push("-S");
+		argv->push(socket_path);
+		if (opts.operation) {
+			argv->push("-O");
+			argv->push(opts.operation);
+		} else {
+			argv->push("-M");
+			argv->push("-f");
+			argv->push("-N");
+			argv->push("-E");
+			argv->push(log_path);
+			argv->push("-o");
+			argv->push("ExitOnForwardFailure=yes");
+			argv->push("-o");
+			argv->push("ServerAliveInterval=15");
+			argv->push("-o");
+			argv->push("ServerAliveCountMax=3");
+			argv->push("-L");
+			argv->push(opts.forward);
+		}
+		argv->push("--");
+		argv->push(destination);
+
+		return argv;
+	}
+
+	argv->push("-o");
+	argv->push("ClearAllForwardings=yes");
 	argv->push("--");
-	argv->push(words->items[1]);
+	argv->push(destination);
+
+	/* One word is remote shell source; several are individually quoted arguments. */
+
+	remote = from(words, opts.target + 1);
 	argv->push(remote->len > 1 ? sp_shlex_join(remote) : remote->items[0]);
 
 	return argv;
@@ -3844,6 +4029,7 @@ AuthorizationResult *CommandPolicy::authorize(const CommandAssessment *assessmen
 	enum command_classification kind = assessment_in->classification;
 	Set *unavailable;
 	bool requires_confirmation, ssh, unattended;
+	struct direct_ssh_options ssh_opts;
 
 	if (kind == COMMAND_CLASSIFICATION_DANGEROUS)
 		return AuthorizationResult::create(
@@ -3887,8 +4073,10 @@ AuthorizationResult *CommandPolicy::authorize(const CommandAssessment *assessmen
 
 	/* The operator named this destination as one that is not asked about. */
 
-	unattended = ssh && this->capability_policy->ssh_unattended->contains(
-				    assessment_in->argv->items[1]);
+	unattended = ssh && direct_ssh_options(assessment_in->argv,
+					     this->capability_policy->ssh_targets, &ssh_opts) &&
+		     this->capability_policy->ssh_unattended->contains(
+			     assessment_in->argv->items[ssh_opts.target]);
 
 	/* SAFE grants neither write nor network: nothing sensitive is left to confirm. */
 

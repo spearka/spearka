@@ -599,9 +599,51 @@ static void test_ssh_remote_script(void)
 
 	/* A refusal says what would do. */
 
-	SP_EXPECT(sp_contains(p->authorize(p->classify("ssh -v svc@host.example id"),
+	SP_EXPECT(sp_contains(p->authorize(p->classify("ssh -J other svc@host.example id"),
 					   EXECUTION_MODE_AUTO, accept, NULL)->result->summary,
 			      "svc@host.example"));
+}
+
+/** @brief Checks managed loopback SSH forwarding without opening sockets. */
+
+static void test_ssh_tunnel(void)
+{
+	CommandPolicy *p = CommandPolicy::create(
+		tool_primitives_default_capability_policy()->with_ssh_targets(
+			Strv::of("svc@host.example", NULL)), NULL);
+	static const char *const accepted[] = {
+		"ssh -T -p 22 svc@host.example 'echo ok'",
+		"ssh -f -N -L 127.0.0.1:39128:127.0.0.1:39128 svc@host.example",
+		"ssh -O check -L 127.0.0.1:39128:127.0.0.1:39128 svc@host.example",
+		"ssh -O exit -L 127.0.0.1:39128:127.0.0.1:39128 svc@host.example",
+		NULL
+	};
+	static const char *const denied[] = {
+		"ssh -L 0.0.0.0:39128:127.0.0.1:39128 -f -N svc@host.example",
+		"ssh -L 127.0.0.1:39128:other:39128 -f -N svc@host.example",
+		"ssh -L 127.0.0.1:70000:127.0.0.1:39128 -f -N svc@host.example",
+		"ssh -L 127.0.0.1:39128:127.0.0.1:39128 -f -N svc@other.example",
+		"ssh -S /tmp/other -O exit svc@host.example",
+		"ssh -o ProxyCommand=evil svc@host.example id",
+		"ssh -D 1080 -f -N svc@host.example",
+		"ssh -R 1234:127.0.0.1:1234 -f -N svc@host.example",
+		NULL
+	};
+	CommandAssessment *a;
+	Strv *argv;
+	size_t i;
+
+	for (i = 0; accepted[i]; i++) {
+		a = p->classify(accepted[i]);
+		argv = p->ssh_execution_argv(a);
+		SP_EXPECT(argv && argv->contains("StrictHostKeyChecking=yes"));
+		SP_EXPECT(p->authorize(a, EXECUTION_MODE_ASK, accept, NULL)->allowed());
+		SP_EXPECT(!p->authorize(a, EXECUTION_MODE_SAFE, accept, NULL)->allowed());
+	}
+
+	for (i = 0; denied[i]; i++)
+		SP_EXPECT(!p->authorize(p->classify(denied[i]), EXECUTION_MODE_AUTO,
+					accept, NULL)->allowed());
 }
 
 /**
@@ -683,6 +725,7 @@ int main(void)
 	SP_RUN(test_authorize);
 	SP_RUN(test_ssh_operator_policy);
 	SP_RUN(test_ssh_remote_script);
+	SP_RUN(test_ssh_tunnel);
 	SP_RUN(test_ssh_unattended);
 	SP_RUN(test_browser_policy);
 	SP_RUN(test_image_login);
