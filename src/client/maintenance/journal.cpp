@@ -96,7 +96,7 @@ static bool read_file(const std::string &path, std::string &text)
 static std::string plan_fields(const Plan &p, const std::string &previous)
 {
     return "parent=" + p.parent + "\ncandidate=" + p.candidate + "\nbranch=" + p.branch +
-        "\ncontainer=" + p.container +
+        "\nimage=" + p.image + "\ncontainer=" + p.container +
         "\ncommit=" + p.request.commit + "\ninclude_data=" +
         (p.request.include_data ? "1" : "0") + "\nrename=" +
         (p.rename ? "1" : "0") + "\nprevious=" + previous + "\n";
@@ -153,12 +153,13 @@ bool load_journal(const std::string &work, Journal &j)
     std::string text;
     std::map<std::string, std::string> f;
     if (!read_file(work + "/journal", text) || !parse_fields(text, journal_header, f) ||
-        f.size() != 10)
+        f.size() != 11)
         return false;
     j.plan.parent = f["parent"];
     j.plan.candidate = f["candidate"];
     j.plan.branch = f["branch"];
     j.plan.deployed = f["previous"];
+    j.plan.image = f["image"];
     j.plan.container = f["container"];
     j.plan.request.commit = f["commit"];
     j.plan.request.include_data = f["include_data"] == "1";

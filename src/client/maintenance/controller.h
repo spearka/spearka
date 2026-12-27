@@ -19,6 +19,10 @@ struct Plan {
     std::string branch = "main";
     std::string deployed;
 
+    // The image the launcher runs, brought to the commit too; "" leaves it.
+
+    std::string image;
+
     // The directories still have their former names.
 
     bool rename = false;
@@ -71,6 +75,16 @@ inline constexpr const char *ROLLED_BACK = "rolled-back";
  */
 
 bool path_ok(const std::string &path);
+
+/**
+ * @brief Tells whether an image is one the controller can bring to a commit.
+ *
+ * @param plan    Its image.
+ * @param runner  Runs docker.
+ * @return true when it is a tagged image of this machine.
+ */
+
+bool usable_image(const Plan &plan, Runner &runner);
 
 /**
  * @brief Finds the container that runs SPEARKA on the directories of a plan.

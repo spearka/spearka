@@ -140,6 +140,7 @@ static int usage()
         "    whether each commit is deployed without a question (off by default)\n"
         "spearka-maintenance plan|authorize|apply --parent ABS --commit FULL_COMMIT\n"
         "    [--branch NAME] [--previous FULL_COMMIT] | --candidate ABS\n"
+        "    [--image NAME:TAG]         an image of this machine to bring to the commit too\n"
         "    [--include-data] [--container FULL_CONTAINER_ID] [--request FILE]\n"
         "    authorize: [--hours N]     how long apply --preauthorized may use it (default 24)\n"
         "    apply:     [--preauthorized]  no question asked, no terminal needed\n"
@@ -334,6 +335,25 @@ static void show_commits(const Plan &plan, Runner &runner)
 }
 
 /**
+ * @brief Gives the image the launcher is configured to run in the directory.
+ *
+ * The configuration is shell: it is read as the launcher reads it.
+ *
+ * @param runner  Runs the shell.
+ * @return Its name; "" when none is configured.
+ */
+
+static std::string configured_image(Runner &runner)
+{
+    std::string image;
+    runner.run({"/bin/bash", "-c",
+        "conf=\"${SPEARKA_CONFIG_DIR:-${XDG_CONFIG_HOME:-$HOME/.config}/spearka}/local.conf\"; "
+        "[ ! -r \"$conf\" ] || . \"$conf\" >/dev/null 2>&1; printf %s \"${SPEARKA_IMAGE:-}\""},
+        &image);
+    return image;
+}
+
+/**
  * @brief Deploys the head of the branch, when it is not deployed yet.
  *
  * On its own it leaves an open terminal alone, waits for the commit to be two
@@ -384,6 +404,12 @@ static int deploy(Plan plan, const std::string &state, bool automatic)
                          text}, &date) || time(nullptr) - std::atoll(date.c_str()) < 120)
             return 0;
     }
+    plan.image = configured_image(runner);
+    if (!usable_image(plan, runner)) {
+        std::fprintf(stderr, "The image is left as it is: %s is not one of this machine.\n",
+            plan.image.empty() ? "none is configured, or it" : plan.image.c_str());
+        plan.image.clear();
+    }
     if (!find_container(plan, runner, background, why) ||
         !preflight(plan, runner, previous, why)) {
         std::fprintf(stderr, "Not deployed: %s.\n", why.c_str());
@@ -396,6 +422,8 @@ static int deploy(Plan plan, const std::string &state, bool automatic)
     std::fprintf(stderr, "Deploy %s in %s, over %.12s:\n", plan.branch.c_str(),
         plan.parent.c_str(), previous.c_str());
     show_commits(plan, runner);
+    if (!plan.image.empty())
+        std::fprintf(stderr, "The image %s is brought to it too.\n", plan.image.c_str());
     if (!automatic) {
         std::string answer;
         if (!isatty(STDIN_FILENO)) {
@@ -541,6 +569,7 @@ int main(int argc, char **argv)
         if (!known && !head) {
             if (opt == "--candidate") field = &plan.candidate;
             if (opt == "--container") field = &plan.container;
+            if (opt == "--image") field = &plan.image;
             if (opt == "--previous") field = &deployed;
             if (opt == "--request") field = &request_file;
         }
@@ -650,6 +679,10 @@ int main(int argc, char **argv)
     }
     HostRunner runner;
     std::string previous, why;
+    if (!plan.image.empty() && !usable_image(plan, runner)) {
+        std::fprintf(stderr, "There is no image %s here.\n", plan.image.c_str());
+        return 1;
+    }
     plan.rename = needs_rename(plan.parent);
     plan.deployed = load_deployed(plan);
     if (plan.deployed.empty())
@@ -670,13 +703,14 @@ int main(int argc, char **argv)
     }
     std::fprintf(stderr, "Plan: %s %s\n"
         "  from:      %s\n  previous:  %s\n  approved:  %s\n"
-        "  data directories: %s\n  container: %s\n"
+        "  data directories: %s\n  container: %s\n  image: %s\n"
         "  copy; build/test; suspend sessions; stop; %s%sbuild/test;\n"
         "  publish; start/status; resume sessions. A failure after the stop is rolled back.\n",
         plan.rename ? "rename and redeploy" : "redeploy", plan.parent.c_str(),
         plan.candidate.empty() ? ("branch " + plan.branch).c_str() : plan.candidate.c_str(), previous.c_str(),
         plan.request.commit.c_str(), plan.request.include_data ? "renamed too" : "left as they are",
         plan.container.empty() ? "already offline" : plan.container.c_str(),
+        plan.image.empty() ? "left as it is" : plan.image.c_str(),
         plan.rename ? "rename; " : "", plan.candidate.empty() ? "" : "fast-forward; ");
     if (action == "plan")
         return 0;

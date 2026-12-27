@@ -45,7 +45,10 @@ Install it from a reviewed commit; no container mounts ``~/.local``::
     cmake --install /tmp/spearka-maintenance --prefix ~/.local
 
 A commit on ``develop`` changes the source only: the SPEARKA that runs stays
-the one deployed. To deploy the commits made since::
+the one deployed. That is two copies of the code, brought to the commit
+together: the binaries of the checkout, which the bridge gives its sessions,
+and the last layer of the image, which a ``spearka-chat`` typed in the
+container runs. To deploy the commits made since::
 
     spearka-deploy
 
@@ -112,13 +115,16 @@ What it does
 
 #. Clone the commit, dry-run the migration, build and test, check again. A
    failure here changes nothing.
+#. Lay the code on the content of the image that is configured
+   (``build-tiered.sh code``), under a name of its own.
 #. Suspend the sessions the bridge drives: each running turn is interrupted,
    so that its work is in the stored conversation, and the conversations are
    put in a checkpoint (``CheckpointManager``).
 #. Stop the bridge, the tunnel and the container, and check that no container
    uses the directories.
 #. Check that the checkout is still the commit and nothing else, build and
-   test, publish the binaries. With a candidate, rename first with
+   test, publish the binaries and give the new image its name; the former one
+   stays as ``spearka-previous``. With a candidate, rename first with
    ``scripts/rename-checkouts.py`` where it is still to do (see
    :ref:`checkout_migration`), and fast-forward ``main``.
 #. Start a background container of the parent directory with its bridge and
@@ -138,8 +144,8 @@ the next time one is opened there.
 Rollback and resume
 -------------------
 
-A failure from the second stage on is rolled back: the new container is
-stopped, the former binaries, commit and names are put back, the former
+A failure from the suspension on is rolled back: the new container is
+stopped, the former binaries, image, commit and names are put back, the former
 version is started and its sessions continue. The working branch is never
 moved: the checkout is detached on the former commit, and ``git switch
 develop`` returns to the work. With a candidate, ``main`` goes back with ``git
@@ -159,8 +165,9 @@ controller says which part failed; repair it, then run ``resume``.
 Limits
 ------
 
-The image is not rebuilt: the new harness runs from the checkout, in the image
-that is configured. The tests simulate git, Docker and the launcher, with a
+Only the code of the image is renewed, not its corpora, index or standards,
+and only on this machine: nothing is pushed to a registry. An image of another
+name, or a base of the same version, keeps its code. The tests simulate git, Docker and the launcher, with a
 failure and an interruption at each command; the first run on a machine is
 still to be watched. A local status says nothing of the access from ChatGPT
 nor of an SSH target: verify both afterwards. Nothing is changed in the SSH

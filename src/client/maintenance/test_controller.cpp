@@ -5,6 +5,7 @@
 #include <filesystem>
 #include <fstream>
 #include <functional>
+#include <map>
 #include <sys/stat.h>
 #include <unistd.h>
 
@@ -47,6 +48,8 @@ public:
     bool running = true, restarted = false, dirty = false;
     std::string label, head = old_commit, fail, kill;
     std::string mounts, other_mounts;
+    std::map<std::string, std::string> images{{"spearka:1-project", "old"},
+                                              {"spearka:1-project-content", "content"}};
     int suspended = 0, resumed = 0, resumed_rolled_back = 0;
 
     /**
@@ -120,7 +123,16 @@ private:
             return true;
         }
         if (a[0] == "/usr/bin/docker") {
-            if (a[1] == "ps") {
+            if (a[1] == "image" && a[2] == "ls") {
+                const auto found = images.find(a.back().substr(std::string("reference=").size()));
+                *out = found == images.end() ? "" : found->second + "\n";
+            } else if (a[1] == "image") {
+                require(a[3] == "--no-prune", "only the name goes");
+                images.erase(a.back());
+            } else if (a[1] == "tag") {
+                require(images.count(a[2]) == 1, "tag an image that exists");
+                images[a[3]] = images[a[2]];
+            } else if (a[1] == "ps") {
                 *out = running ? id + "\n" : "";
                 if (!other_mounts.empty())
                     *out += std::string(64, 'd') + "\n";
@@ -148,6 +160,12 @@ private:
                 fs::remove(old);
                 fs::rename(now, old);
             }
+            return true;
+        }
+        if (a[0] == p.work + "/source/scripts/docker/build-tiered.sh") {
+            require(running || p.container.empty(), "the image is built before anything stops");
+            require(images[a[3] + "-content"] == "content", "laid on the content");
+            images[a[3]] = "new";
             return true;
         }
         if (a[0] == "/usr/bin/cmake") {
@@ -226,8 +244,9 @@ struct Fixture {
             fs::rename(parent + "/spear", parent + "/spearka");
             fs::create_directory_symlink("spearka", parent + "/spear");
         }
-        m.p = {parent, parent + "/candidate", id, {new_commit, false}, "main", "", !renamed,
+        m.p = {parent, parent + "/candidate", id, {new_commit, false}, "main", "", "", !renamed,
                top + "/work", ""};
+        m.p.image = "spearka:1-project";
         if (layout == IN_PLACE) {
             m.p.candidate = "";
             m.p.branch = "develop";
@@ -272,6 +291,10 @@ struct Fixture {
         require(text_of(now + "/build-maintenance-previous-aaaaaaaaaaaa/spearka-chat") == "old",
             what + ": former binary kept");
         require(load_deployed(m.p) == new_commit, what + ": recorded as deployed");
+        require(m.images["spearka:1-project"] == "new" &&
+            m.images["spearka-previous:1-project"] == "old", what + ": new image, former kept");
+        require(m.images.count("spearka-next:1-project") == 0 &&
+            m.images.count("spearka-next:1-project-content") == 0, what + ": no name left over");
     }
 
     /**
@@ -292,6 +315,8 @@ struct Fixture {
         require(m.head == (untouched ? new_commit : old_commit), what + ": source back");
         require(text_of(now + "/bin/spearka-chat") == "old", what + ": former binary back");
         require(m.running || m.restarted, what + ": former version runs");
+        require(m.images["spearka:1-project"] == "old", what + ": former image");
+        require(m.images.count("spearka-next:1-project") == 0, what + ": no image left over");
     }
 };
 
@@ -367,7 +392,8 @@ static void test_success(Layout layout)
 
 static void test_failures(Layout layout)
 {
-    for (const char *command : {"clone", "ctest --test-dir WORK", "suspend", "docker stop", "--apply",
+    for (const char *command : {"clone", "ctest --test-dir WORK", "build-tiered.sh",
+                                "docker tag spearka-next:1-project spearka:1-project", "suspend", "docker stop", "--apply",
                                 "merge --ff-only", "ctest --test-dir CHECKOUT",
                                 "--attach spearka-connect start", "--attach spearka-connect status"}) {
         Fixture f(layout);
@@ -403,7 +429,9 @@ static void test_failures(Layout layout)
 
 static void test_interruptions(Layout layout)
 {
-    for (const char *command : {"clone", "migration", "--build", "suspend", "connect stop", "docker stop",
+    for (const char *command : {"clone", "migration", "--build", "build-tiered.sh",
+                                "docker tag spearka:1-project spearka-previous",
+                                "docker tag spearka-next:1-project spearka:1-project", "suspend", "connect stop", "docker stop",
                                 "--apply", "merge --ff-only", "ctest", "connect start",
                                 "connect status", "bridge resume"}) {
         Fixture f(layout);
@@ -428,7 +456,8 @@ static void test_interruptions(Layout layout)
         f.check_new(command);
     }
 
-    for (const char *command : {"--stop", "reset --keep", "switch --quiet", "--rollback", "RESTART"}) {
+    for (const char *command : {"--stop", "reset --keep", "switch --quiet", "--rollback",
+                                "docker tag spearka-previous", "RESTART"}) {
         const std::string name = command;
         if ((layout != FORMER && name == "--rollback") ||
             name == (layout == IN_PLACE ? "reset --keep" : "switch --quiet"))
@@ -552,12 +581,17 @@ int main()
     require(!parse_request(wire + "\n", r), "reject trailing data");
     require(!parse_request("SPEARKA-MAINTENANCE/2\n", r), "reject version");
     require(format_request({"main", false}).empty(), "reject branch names");
-    Plan invalid{"/opt/llm", "/opt/llm/../candidate", id, original, "main", "", false, "", ""};
+    Plan invalid{"/opt/llm", "/opt/llm/../candidate", id, original, "main", "", "", false, "", ""};
     require(!validate_plan(invalid), "reject path traversal");
     invalid.candidate = "";
     invalid.branch = "--orphan";
     require(!validate_plan(invalid), "reject an option as a branch");
     invalid.branch = "develop";
+    invalid.image = "spearka";
+    require(!validate_plan(invalid), "reject an image without a tag");
+    invalid.image = "--rm:x";
+    require(!validate_plan(invalid), "reject an option as an image");
+    invalid.image = "reg.example:5050/a/spearka:1-project";
     require(validate_plan(invalid), "a branch in place");
     test_preflight();
     for (Layout layout : {FORMER, RENAMED, IN_PLACE}) {

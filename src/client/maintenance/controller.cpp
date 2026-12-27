@@ -35,6 +35,22 @@ bool path_ok(const std::string &s)
 }
 
 /**
+ * @brief Tells whether a name is that of an image, with its tag.
+ *
+ * @param image  The name.
+ * @return true when it is well formed.
+ */
+
+static bool image_ok(const std::string &image)
+{
+    const auto colon = image.rfind(':'), slash = image.rfind('/');
+    return !image.empty() && image[0] != '-' && image[0] != ':' && colon != std::string::npos &&
+        colon + 1 < image.size() && (slash == std::string::npos || slash < colon) &&
+        image.find_first_not_of("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz"
+                                "0123456789._/:-") == std::string::npos;
+}
+
+/**
  * @brief Checks the form of a plan, without looking at the machine.
  *
  * @param p  The plan.
@@ -50,7 +66,7 @@ bool validate_plan(const Plan &p)
         !p.branch.empty() && p.branch[0] != '-' &&
         p.branch.find_first_not_of("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz"
                                    "0123456789._/-") == std::string::npos &&
-        valid_commit(p.request.commit) &&
+        (p.image.empty() || image_ok(p.image)) && valid_commit(p.request.commit) &&
         (p.container.empty() || (p.container.size() == 64 && valid_commit(p.container)));
 }
 
@@ -802,6 +818,128 @@ static bool resume_sessions(Context &c)
     return sessions(c, {"resume", "--commit", c.p().request.commit});
 }
 
+/**
+ * @brief Gives the name an image has beside the one in use.
+ *
+ * The repository changes and not the tag, which says what the image is.
+ *
+ * @param image  The image in use.
+ * @param kind   "next" or "previous".
+ * @return The name.
+ */
+
+static std::string image_beside(const std::string &image, const std::string &kind)
+{
+    const auto colon = image.rfind(':');
+    return image.substr(0, colon) + "-" + kind + image.substr(colon);
+}
+
+/**
+ * @brief Gives the identifier of an image.
+ *
+ * @param r      Runs docker.
+ * @param image  Its name.
+ * @return The identifier; "" when there is no such image here.
+ */
+
+static std::string image_id(Runner &r, const std::string &image)
+{
+    std::string ids;
+    if (!r.run({docker, "image", "ls", "--no-trunc", "--quiet", "--filter",
+                "reference=" + image}, &ids))
+        return "";
+    return ids.substr(0, ids.find('\n'));
+}
+
+/**
+ * @brief Tells whether an image is one the controller can bring to a commit.
+ *
+ * @param p  Its image.
+ * @param r  Runs docker.
+ * @return true when it is a tagged image of this machine.
+ */
+
+bool usable_image(const Plan &p, Runner &r)
+{
+    return image_ok(p.image) && !image_id(r, p.image).empty();
+}
+
+/**
+ * @brief Step: lays the code of the copy on the content of the image.
+ *
+ * The result has a name of its own: the image in use does not change yet.
+ *
+ * @param c  The run.
+ * @return true on success.
+ */
+
+static bool build_image(Context &c)
+{
+    const std::string &image = c.p().image;
+    if (image.empty())
+        return true;
+    const std::string next = image_beside(image, "next");
+    const bool content = !image_id(c.r, image + "-content").empty();
+    return c.r.run({docker, "tag", content ? image + "-content" : image, next + "-content"}) &&
+        c.r.run({c.source() + "/scripts/docker/build-tiered.sh", "code", "--tag", next}) &&
+        !image_id(c.r, next).empty();
+}
+
+/**
+ * @brief Step: gives the image just built the name of the one in use.
+ *
+ * @param c  The run.
+ * @return true on success.
+ */
+
+static bool publish_image(Context &c)
+{
+    const std::string &image = c.p().image;
+    if (image.empty())
+        return true;
+    const std::string next = image_beside(image, "next"), id = image_id(c.r, next);
+    if (id.empty())
+        return false;
+    return id == image_id(c.r, image) ||
+        (c.r.run({docker, "tag", image, image_beside(image, "previous")}) &&
+         c.r.run({docker, "tag", next, image}));
+}
+
+/**
+ * @brief Gives the former image its name back.
+ *
+ * @param c  The run.
+ * @return true on success.
+ */
+
+static bool restore_image(Context &c)
+{
+    const std::string &image = c.p().image;
+    if (image.empty())
+        return true;
+    const std::string id = image_id(c.r, image_beside(image, "next"));
+    return id.empty() || id != image_id(c.r, image) ||
+        c.r.run({docker, "tag", image_beside(image, "previous"), image});
+}
+
+/**
+ * @brief Removes the names the build of the image needed.
+ *
+ * An image that was not published goes with its name.
+ *
+ * @param c  The run.
+ */
+
+static void clean_images(Context &c)
+{
+    if (c.p().image.empty())
+        return;
+    const std::string next = image_beside(c.p().image, "next");
+    for (const auto &name : {next, next + "-content"})
+        if (!image_id(c.r, name).empty())
+            c.r.run({docker, "image", "rm", "--no-prune", name});
+}
+
 struct Step {
     const char *name;
     bool (*run)(Context &);
@@ -811,6 +949,7 @@ static const Step steps[] = {
     {"copy source", copy_source},
     {"migration plan", migration_plan},
     {"prebuild and tests", prebuild},
+    {"build image", build_image},
     {"revalidate", revalidate},
     {"suspend sessions", suspend_sessions},
     {"stop container", stop_container},
@@ -819,6 +958,7 @@ static const Step steps[] = {
     {"fast-forward main", fast_forward},
     {"build checkout", build_checkout},
     {"publish binaries", publish},
+    {"publish image", publish_image},
     {"start", start},
     {"verify status", verify_status},
     {"resume sessions", resume_sessions},
@@ -919,6 +1059,10 @@ static bool roll_back(Context &c)
             c.why = "the former binaries are not back";
             return false;
         }
+        if (step_of(c.j.step) >= step_of("publish image") && !restore_image(c)) {
+            c.why = "the former image does not have its name back";
+            return false;
+        }
         if (!restore_main(c)) {
             c.why = "the checkout is not back on its former commit";
             return false;
@@ -986,6 +1130,7 @@ bool execute(Journal &j, Runner &r, std::string &why)
             break;
         }
         if (cause.empty() || j.step == "resume sessions") {
+            clean_images(c);
             if (!save_deployed(j.plan))
                 std::fputs("The commit deployed is not recorded: name it with --previous next time.\n",
                            stderr);
@@ -1004,6 +1149,7 @@ bool execute(Journal &j, Runner &r, std::string &why)
             return true;
         }
         if (i < disruptive) {
+            clean_images(c);
             j.state = REFUSED;
             save_journal(j);
             why = cause + "; nothing was stopped or renamed";
@@ -1019,6 +1165,7 @@ bool execute(Journal &j, Runner &r, std::string &why)
             (c.why.empty() ? "a command failed" : c.why) + ". Repair it, then run resume";
         return false;
     }
+    clean_images(c);
     j.state = ROLLED_BACK;
     save_journal(j);
     why = cause + (cause.empty() ? "" : "; ") + "the former version is back";
