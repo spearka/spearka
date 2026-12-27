@@ -1,5 +1,6 @@
 /* SPDX-License-Identifier: Apache-2.0 */
 #include "controller.h"
+#include <client/maintenance/inbox.h>
 #include "test_former_parser.h"
 #include <cstdio>
 #include <cstdlib>
@@ -948,6 +949,80 @@ static void test_proposal()
 }
 
 /**
+ * @brief The unprivileged inbox carries a proposal from the chat to the host.
+ *
+ * The producer writes into the one private directory the operator configured,
+ * and the host reads it back under the same rules as every other file of the
+ * state. The producer never reads the state directory, and the host never
+ * takes a path a proposal named.
+ */
+
+static void test_unprivileged_inbox()
+{
+    Fixture f(IN_PLACE);
+    const std::string top = f.top;
+    const std::string inbox = top + "/inbox";
+    std::string why;
+
+    // Without an operator configuration there is no inbox, and nothing is read.
+
+    InboxConfig config;
+    why.clear();
+    require(!load_inbox_config(top + "/absent", config, why).empty(), "no configuration");
+    require(!take_inbox_proposal(config, new_commit, why).empty(), "no inbox is taken");
+
+    // The operator configures the inbox once, in the host's own state.
+
+    std::ofstream(top + "/inbox-config") << inbox << "\n";
+    chmod((top + "/inbox-config").c_str(), 0600);
+    require(load_inbox_config(top + "/inbox-config", config, why).empty(), "the operator configures");
+    require(config.inbox == inbox, "and it names the inbox");
+
+    // The chat submits a proposal; a second one for a pending proposal is a
+    // refusal, not a replacement.
+
+    const std::string text = format_proposal(Proposal{new_commit, false, "redeploy"});
+    require(submit_proposal(inbox, text).empty(), "the proposal is submitted");
+    require(!submit_proposal(inbox, text).empty(), "a second submission is refused");
+
+    // The host takes it, and takes it once: a replay finds nothing.
+
+    require(take_inbox_proposal(config, new_commit, why).empty(), "the host takes the proposal");
+    require(take_inbox_proposal(config, new_commit, why).empty(), "and takes it once");
+
+    // A proposal for another commit is refused, and leaves the inbox empty.
+
+    require(submit_proposal(inbox, format_proposal(Proposal{old_commit, false, "redeploy"})).empty(),
+        "a proposal is submitted");
+    require(!take_inbox_proposal(config, new_commit, why).empty(), "another commit is refused");
+    require(take_inbox_proposal(config, new_commit, why).empty(), "the inbox is empty again");
+
+    // A malformed proposal, a symlink and a hard link are all refused.
+
+    require(submit_proposal(inbox, "not a proposal\n").empty(), "a malformed proposal is submitted");
+    require(!take_inbox_proposal(config, new_commit, why).empty(), "a malformed proposal is refused");
+    require(take_inbox_proposal(config, new_commit, why).empty(), "and leaves the inbox empty");
+
+    const std::string path = inbox + "/proposal";
+    fs::create_symlink("/etc/passwd", path);
+    require(!take_inbox_proposal(config, new_commit, why).empty(), "a symlink is refused");
+    fs::remove(path);
+
+    fs::copy_file(top + "/inbox-config", path);
+    require(!take_inbox_proposal(config, new_commit, why).empty(), "a hard link is refused");
+    fs::remove(path);
+
+    // The chat never writes into the state directory: an inbox that is not one
+    // of this user's, private, is refused at submission.
+
+    const std::string foreign = top + "/foreign";
+    fs::create_directory(foreign);
+    chmod(foreign.c_str(), 0777);
+    require(!submit_proposal(foreign, text).empty(), "a public directory is refused");
+    require(!submit_proposal("relative/path", text).empty(), "a relative inbox is refused");
+}
+
+/**
  * @brief Runs every test of this file.
  *
  * @return 0; the first failure ends the program with 1.
@@ -991,5 +1066,6 @@ int main()
     test_rebuild_base();
     test_mailbox();
     test_proposal();
+    test_unprivileged_inbox();
     std::puts("Maintenance controller fixture: OK");
 }

@@ -1,5 +1,6 @@
 /* SPDX-License-Identifier: Apache-2.0 */
 #include "controller.h"
+#include <client/maintenance/inbox.h>
 #include <cerrno>
 #include <csignal>
 #include <cstdio>
@@ -691,6 +692,8 @@ int main(int argc, char **argv)
         return request_command(argc, argv);
     if (action == "propose")
         return proposal_command(argc, argv);
+    if (action == "inbox")
+        return inbox_command(argc, argv);
     const bool known = action == "resume" || action == "status";
     const bool head = action == "deploy" || action == "auto";
     const std::string what = action == "auto" && argc >= 3 ? argv[2] : "";

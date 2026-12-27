@@ -1,13 +1,39 @@
 /* SPDX-License-Identifier: Apache-2.0 */
 /* Copyright (c) 2026 REDS Institute (HEIG-VD), Author: daniel.rossier@heig-vd.ch */
 
+#include <client/maintenance/inbox.h>
+
 #include <client/maintenance/propose.h>
 
 #include <client/maintenance/request.h>
+
+#include <cstdlib>
 #include <cstdio>
 #include <cstring>
+#include <sys/stat.h>
+#include <unistd.h>
 
 namespace sp_maintenance {
+
+/**
+ * @brief Gives the directory of the journals and authorizations.
+ *
+ * @return The real path of ~/.local/state/spearka-maintenance; "" when it is not
+ *         private to this user.
+ */
+
+static std::string state_directory()
+{
+    const char *home = getenv("HOME");
+    if (!home || home[0] != '/')
+        return "";
+    const std::string path = std::string(home) + "/.local/state/spearka-maintenance";
+    struct stat st{};
+    if (stat(path.c_str(), &st) != 0 || !S_ISDIR(st.st_mode) || st.st_uid != getuid() ||
+        st.st_mode & 077)
+        return "";
+    return path;
+}
 
 /**
  * @brief Writes a proposal in the form the operator's inbox receives.
@@ -118,17 +144,92 @@ int proposal_command(int argc, char **argv)
     }
     proposal.commit = argv[i];
     ++i;
-    if (i == argc) {
-        std::fputs(format_proposal(proposal).c_str(), stdout);
-        return 0;
+    if (i < argc) {
+        if (i != argc - 1 || std::strcmp(argv[i], "--include-data")) {
+            std::fprintf(stderr,
+                "Usage: %s propose [--rebuild-base] FULL_COMMIT [--include-data]\n", argv[0]);
+            return 2;
+        }
+        proposal.include_data = true;
     }
-    if (i != argc - 1 || std::strcmp(argv[i], "--include-data")) {
+    const std::string text = format_proposal(proposal);
+    if (text.empty()) {
         std::fprintf(stderr,
             "Usage: %s propose [--rebuild-base] FULL_COMMIT [--include-data]\n", argv[0]);
         return 2;
     }
-    proposal.include_data = true;
-    std::fputs(format_proposal(proposal).c_str(), stdout);
+    std::fputs(text.c_str(), stdout);
+    return 0;
+}
+
+/**
+ * @brief Runs "maintenance inbox": submits a proposal to the configured inbox.
+ *
+ * @param argc  Argument count.
+ * @param argv  Argument vector, the program or command name first.
+ * @return 0 on success; 2 on a usage error; 1 when the submission is refused.
+ */
+
+int inbox_command(int argc, char **argv)
+{
+    // The chat side reads the operator's inbox configuration from the state
+    // directory no container reaches. It writes only into the one private
+    // directory that configuration names, and never into the state directory.
+
+    const std::string state = state_directory();
+    if (state.empty()) {
+        std::fputs("~/.local/state/spearka-maintenance is not a private directory.\n", stderr);
+        return 1;
+    }
+    InboxConfig config;
+    std::string why;
+    const std::string error = load_inbox_config(state + "/inbox-config", config, why);
+    if (!error.empty()) {
+        std::fprintf(stderr, "No inbox is configured: %s.\n", why.c_str());
+        return 1;
+    }
+
+    Proposal proposal;
+    int i = 1;
+    if (i >= argc) {
+        std::fprintf(stderr,
+            "Usage: %s inbox [--rebuild-base] FULL_COMMIT [--include-data]\n", argv[0]);
+        return 2;
+    }
+    if (std::strcmp(argv[i], "inbox") == 0)
+        ++i;
+    if (i < argc && std::strcmp(argv[i], "--rebuild-base") == 0) {
+        proposal.operation = "rebuild_base";
+        ++i;
+    }
+    if (i >= argc || !valid_commit(argv[i])) {
+        std::fprintf(stderr,
+            "Usage: %s inbox [--rebuild-base] FULL_COMMIT [--include-data]\n", argv[0]);
+        return 2;
+    }
+    proposal.commit = argv[i];
+    ++i;
+    if (i < argc) {
+        if (i != argc - 1 || std::strcmp(argv[i], "--include-data")) {
+            std::fprintf(stderr,
+                "Usage: %s inbox [--rebuild-base] FULL_COMMIT [--include-data]\n", argv[0]);
+            return 2;
+        }
+        proposal.include_data = true;
+    }
+    const std::string text = format_proposal(proposal);
+    if (text.empty()) {
+        std::fprintf(stderr,
+            "Usage: %s inbox [--rebuild-base] FULL_COMMIT [--include-data]\n", argv[0]);
+        return 2;
+    }
+    const std::string refused = submit_proposal(config.inbox, text);
+    if (!refused.empty()) {
+        std::fprintf(stderr, "The proposal was not submitted: %s.\n", refused.c_str());
+        return 1;
+    }
+    std::fprintf(stderr, "A proposal for %.12s is in the inbox; it authorises nothing.\n",
+        proposal.commit.c_str());
     return 0;
 }
 
