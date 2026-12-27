@@ -1,4 +1,6 @@
 #!/usr/bin/env python3
+# SPDX-License-Identifier: Apache-2.0
+# Copyright (c) 2026 REDS Institute (HEIG-VD), Author: daniel.rossier@heig-vd.ch
 """Tiny deterministic Q8_0 GGUF (weights are synthetic, not Qwen weights)."""
 import pathlib
 import socket
@@ -109,3 +111,27 @@ with tempfile.TemporaryDirectory() as tmp:
         worker.terminate()
         worker.wait(timeout=5)
         print(worker.stderr.read())
+
+    left, right = socket.socketpair()
+    stream_worker = subprocess.Popen([server, *args, "--verify", "--stdio"],
+                                     stdin=right, stdout=right, stderr=subprocess.PIPE)
+    right.close()
+    stream_client = subprocess.Popen([client, "--stdio", "--rounds", "5", "--verify"],
+                                     stdin=left, stdout=left, stderr=subprocess.PIPE)
+    left.close()
+    try:
+        _, report = stream_client.communicate(timeout=20)
+        assert stream_client.returncode == 0, report
+        assert b"verified=1" in report, report
+        _, report = stream_worker.communicate(timeout=20)
+        assert stream_worker.returncode == 0, report
+    finally:
+        for child in (stream_client, stream_worker):
+            if child.poll() is None:
+                child.kill()
+                child.wait(timeout=5)
+
+    bad_stream = subprocess.run([server, *args, "--stdio"],
+                                input=b"SNR1", capture_output=True, timeout=20)
+    assert bad_stream.returncode != 0
+    assert not bad_stream.stdout, "error text corrupted the binary stream"

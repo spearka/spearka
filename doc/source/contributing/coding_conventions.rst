@@ -38,6 +38,27 @@ variables, ``CamelCase`` for classes, declarations at the top of a block, a
 blank line after a block of declarations and before a ``return``.  No
 ``typedef`` for structures (``sp_val`` is the one exception).
 
+In a ``switch``, leave one empty line after the opening brace and one empty
+line after each case body, before the next ``case`` or ``default``.
+Keep consecutive labels together when they share a body. For example:
+
+.. code-block:: c++
+
+   switch (gguf_get_kv_type(ctx, id)) {
+
+   case GGUF_TYPE_UINT16:
+           *value = gguf_get_val_u16(ctx, id);
+           return 0;
+
+   case GGUF_TYPE_UINT32:
+           *value = gguf_get_val_u32(ctx, id);
+           return 0;
+
+   default:
+           break;
+   }
+
+
 Lines stay within 100 columns.  About one line in ten passes 80; one in two
 hundred and fifty passes 100, almost all long string literals and table rows
 where breaking would cost more than it buys.
