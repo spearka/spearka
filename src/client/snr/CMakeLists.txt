@@ -1,0 +1,16 @@
+cmake_minimum_required(VERSION 3.16)
+if(CMAKE_SOURCE_DIR STREQUAL CMAKE_CURRENT_SOURCE_DIR)
+  project(snr_client VERSION 0.1.0 LANGUAGES CXX)
+endif()
+
+add_executable(snr-client client.cpp)
+target_compile_features(snr-client PRIVATE cxx_std_20)
+set_target_properties(snr-client PROPERTIES CXX_EXTENSIONS OFF)
+target_include_directories(snr-client PRIVATE "${CMAKE_CURRENT_LIST_DIR}/../../include")
+target_compile_options(snr-client PRIVATE -Wall -Wextra -Wpedantic -Wconversion -Wshadow)
+
+if(DEFINED SPEARKA_BIN_DIR)
+  set_target_properties(snr-client PROPERTIES RUNTIME_OUTPUT_DIRECTORY "${SPEARKA_BIN_DIR}")
+elseif(DEFINED SNR_STANDALONE_BIN_DIR)
+  set_target_properties(snr-client PROPERTIES RUNTIME_OUTPUT_DIRECTORY "${SNR_STANDALONE_BIN_DIR}")
+endif()

@@ -27,4 +27,8 @@ add_subdirectory(spearka-network-watch)
 
 spearka_component(client)
 
+if(SPEARKA_BUILD_SNR)
+  add_subdirectory(snr)
+endif()
+
 add_subdirectory(tests)

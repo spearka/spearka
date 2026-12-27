@@ -348,11 +348,13 @@ names one existing directory holding source files.
        completion/                   verdict.cpp, agent_finalization.cpp
        state/                        session_store.cpp, tracing.cpp, workspace_knowledge.cpp
        training/                     training_controller.cpp, training_data.cpp
+       snr/                           experimental SNR client runtime (opt-in)
        spearka-chat/                   chat.cpp: the chat and its command groups
        spearka-network-watch/          network_watch.cpp
      src/server/                     SPEARKA Server (headers: src/include/server/)
        embed/                        worker.cpp
        spearka-embed-server/           embed_server.cpp
+       snr/                           experimental SNR C++20/GGML runtime (opt-in)
      src/common/                     sp_*.c: the common library (headers: src/include/common/)
      src/tools/                      image and documentation tools (spearka-tools/tools.cpp)
      server/inference/               serve.sh, install-llamacpp.sh
@@ -408,6 +410,14 @@ The server component
    * - ``server/registry/``
      - ``run-registry.sh``, the private image registry workstations pull
        from.
+   * - ``src/server/snr/``
+     - SPEARKA Neural Runtime (experimental): isolated C++20/GGML tensor worker,
+       tests and architecture notes. The client is under ``src/client/snr/``
+       and the shared TensorLink protocol under ``src/include/common/snr/``.
+       Build independently or set ``SPEARKA_BUILD_SNR=ON`` with a pinned
+       external GGML checkout supplied through ``GGML_SOURCE_DIR``. It is not
+       an active architecture block or a replacement for the deployed
+       inference service yet.
    * - ``src/server/tests/``
      - The server's own suite; it needs no GPU (:doc:`/operations/testing`).
 

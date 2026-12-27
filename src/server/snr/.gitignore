@@ -1,0 +1,7 @@
+# Local build products and the pinned external GGML checkout.
+/build*/
+/deps/
+/snr-client
+/snr-server
+/.cache/
+*.log
