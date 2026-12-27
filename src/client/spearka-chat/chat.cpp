@@ -81,6 +81,7 @@
 #include <client/benchmarks/runner.h>
 #include <client/bridge/bridge_stats.h>
 #include <client/bridge/bridge_watch.h>
+#include <client/bridge/session_handover.h>
 #include <client/bridge/chatgpt_bridge.h>
 #include <client/cli/backend_select.h>
 #include <client/cli/bake_state.h>
@@ -3932,6 +3933,8 @@ static const struct sp_command bridge_commands[] = {
 	{ "serve", chatgpt_bridge_main, "a SPEARKA session driven over MCP (ChatGPT bridge)" },
 	{ "stats", bridge_stats_main, "statistics on a session the bridge drives" },
 	{ "watch", bridge_watch_main, "follow a session the bridge drives" },
+	{ "suspend", session_handover_suspend_main, "record the sessions before a redeployment" },
+	{ "resume", session_handover_resume_main, "start the recorded sessions again" },
 	{ NULL },
 };
 

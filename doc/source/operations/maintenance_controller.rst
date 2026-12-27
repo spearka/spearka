@@ -1,101 +1,120 @@
 .. _maintenance_controller:
 
-Maintenance Controller (PoC)
-============================
+Maintenance Controller
+======================
 
-The Maintenance Controller is an independent Linux host executable written
-in C++20, under src/client/maintenance. It is not a privileged helper,
-network service, general shell or remote-execution tool. The chat may
-emit a structured proposal to stdout; only the host operator starts the
-controller, with a separately supplied exact commit and container ID.
-The terminal confirmation is a usability control, NOT isolation. Keep
-the controller and Docker socket outside the agent/container. Do not map
-a host command socket or automatically consume proposals.
+The Maintenance Controller redeploys SPEARKA from outside the container it
+runs in: it renames the ``spear*`` directories, updates ``main`` to one
+reviewed commit, rebuilds, restarts the container with its bridge and tunnel,
+and lets the sessions continue. It is a host program in C++20, under
+``src/client/maintenance``. It is not a privileged helper, a network service,
+a shell or a remote-execution tool.
 
-Request format
---------------
-
-From a chat build::
+The chat can only write a proposal to its own output::
 
     spearka-chat maintenance request FULL_GIT_COMMIT [--include-data]
 
-The protocol has a fixed version, fixed operation, full lowercase Git
-object ID, and one data-selection flag. It contains no commands, script
-names, paths or credentials. Copy the proposal to an operator-owned file
-if desired; --request FILE checks it against the independently supplied
-parameters. Request generation has no host-side effect.
+The proposal holds a fixed operation, a full commit and one flag. The operator
+starts the controller, and names the commit and the container; ``--request
+FILE`` checks a proposal against them.
 
-Runbook (laptop host only)
--------------------------
+Trust
+-----
 
-Review the candidate Git commit, all configuration and hooks used by
-Git/CMake/the launcher, and the migration runbook. Back up the main and
-private trees/state; stop other jobs and ensure no other process will
-change the checkout or Docker state during maintenance. This PoC assumes
-a trusted local Linux project at a parent such as /opt/llm, a clean
-main checkout named spear, a clean candidate sibling worktree, an
-absent canonical spearka, the local Docker socket /var/run/docker.sock,
-and an operator with normal Docker permissions.
-The container, if provided, must bind the old source, have a state mount,
-and carry the project editor label (current or legacy) for the parent.
-Otherwise use the already-offline mode after stopping the appropriate
-container yourself. Root, container execution, nonlocal Docker
-endpoints and noninteractive apply are refused.
+An agent can write everything its container mounts, the candidate checkout
+included. The controller therefore:
 
-Build the controller independently of the harness/runtime dependencies::
+* keeps its journal, its authorizations and the copy it builds in
+  ``~/.local/state/spearka-maintenance``, and refuses to run when a running
+  container can reach that directory or the controller's own executable;
+* builds and runs a fresh clone of the commit, never the candidate's files;
+* turns off the git hooks and the file-system monitor a checkout may name.
 
-    cd /opt/llm/spearka-maintenance-worktree
-    cmake -S src/client/maintenance -B /tmp/spearka-maintenance-build
-    cmake --build /tmp/spearka-maintenance-build -j 4
-    ctest --test-dir /tmp/spearka-maintenance-build --output-on-failure
+The commit itself is what the operator approves: review it. The confirmation
+typed in the terminal is a step of the procedure, not an isolation.
 
-Keep this trusted executable outside both the container and the
-directories being migrated. Inspect local containers with
-docker ps --no-trunc. Run the read-only plan from the host::
+Running it
+----------
 
-    /tmp/spearka-maintenance-build/spearka-maintenance plan \
-      --parent /opt/llm --candidate /opt/llm/spearka-maintenance-worktree \
+Build it from the reviewed commit, outside of any mounted directory::
+
+    cmake -S src/client/maintenance -B ~/.local/state/spearka-maintenance-build
+    cmake --build ~/.local/state/spearka-maintenance-build -j 4
+
+Back up the directories, then read the plan, which changes nothing::
+
+    spearka-maintenance plan \
+      --parent /opt/llm --candidate /opt/llm/WORKTREE \
       --commit FULL_REVIEWED_GIT_COMMIT --container FULL_CONTAINER_ID
 
-If separately approved, use --include-data to include state and
-image directories. Omit --container only if affected containers are
-already stopped. To execute, repeat with apply instead of plan.
-Type the full confirmation displayed by the controller in the host
-terminal. This is deliberately not an automatic agent approval.
+``docker ps --no-trunc`` gives the identifier. The container must bind the
+checkout and the state directory of the parent; no other running container may
+use the directories. Without ``--container``, all of them must be stopped
+already. ``--include-data`` renames the state and image directories too.
 
-Before stopping anything, the controller checks Git ancestry, clean
-trees and running Docker mounts, runs the existing migration dry-run,
-and builds/tests the candidate in a fresh ignored build directory.
-The full harness build requires the normal development dependencies on
-the laptop. The controller then stops the selected bridge/tunnel and
-container only, checks overlapping mounts again, invokes the existing
-offline rename with compatibility symlinks and worktree repair, and
-fast-forwards main to the pinned commit. It builds/tests the canonical
-checkout in a new staging directory, preserves the previous bin directory
-as build-maintenance-previous-<old commit prefix>, publishes the
-staged binaries, then invokes the normal project's launcher and
-spearka-connect start and status. This is a source-mode harness
-redeployment using the configured image, not a rebuild/push of that image.
-The process stops at the first failed stage. Local status is not proof
-of external MCP connectivity or REDS SSH connectivity.
+``apply`` with the same options asks for one confirmation, then runs to the
+end. To run without a question or a terminal, authorize the plan beforehand::
 
-Limitations and recovery
-------------------------
+    spearka-maintenance authorize ... [--hours N]
+    spearka-maintenance apply ... --preauthorized
 
-The fixture tests simulate Docker and Git commands; they exercise the
-actual controller sequencing in temporary directories, including
-prebuild failure and restart failure. Real host/container compatibility
-must be tested during an operator-approved window. This PoC uses the
-existing checkout migration script's rollback and preserves the prior
-Git object and binary tree; it intentionally does not reset Git,
-delete user files, or automatically undo a post-merge failure. Record
-the displayed stage and commit IDs (optionally use a host terminal log).
-After stopping affected jobs/containers, follow the checkout migration
-runbook for path recovery and review how to restore the prior main and
-binaries before restarting. Do not blindly rerun apply on a partially
-migrated tree. Fresh build directories left by failed prebuilds must be
-reviewed and moved aside before retrying.
+An authorization serves once, for the same options, the same container and the
+same commit of ``main``, for 24 hours unless told otherwise.
 
-No changes to SSH policy, tunnel credentials, Docker permissions, or
-the REDS server are performed. Once the external tunnel reconnects,
-verify the new harness and explicitly authorized SSH target separately.
+The container is stopped: run the controller from another terminal than the
+one of the container, and close the other jobs that use the directories.
+
+What it does
+------------
+
+#. Clone the commit, dry-run the migration, build and test, check again. A
+   failure here changes nothing.
+#. Suspend the sessions the bridge drives: each running turn is interrupted,
+   so that its work is in the stored conversation, and the conversations are
+   put in a checkpoint (``CheckpointManager``).
+#. Stop the bridge, the tunnel and the container, and check that no container
+   uses the directories.
+#. Rename with ``scripts/rename-checkouts.py`` (see
+   :ref:`checkout_migration`), fast-forward ``main``, build and test, publish
+   the binaries.
+#. Start the project's background container with its bridge and tunnel, and
+   check their status.
+#. Resume the sessions: each is started again in its directory with its own
+   flags, and the interrupted request is sent back with a note to look at the
+   present state first.
+
+A session resumed gets a new identifier, printed beside the former one. An
+operator command (``!...``, ``/...``) is not run again, and a session is not
+continued when the bridge now gives other permission flags. A chat opened by
+hand in the container is not started again; its stored conversation is loaded
+the next time one is opened there.
+
+Rollback and resume
+-------------------
+
+A failure from the second stage on is rolled back: the new container is
+stopped, the former binaries, commit and names are put back, the former
+version is started and its sessions continue. ``git reset --keep`` is used,
+which refuses rather than lose a local change; no file is deleted from a
+checkout, and what is in the way is renamed ``*.aside-TIME``. A session left
+behind does not cause a rollback: the exit status is then 3.
+
+The journal names the step being run. After a crash or a power cut::
+
+    spearka-maintenance status --commit FULL_GIT_COMMIT
+    spearka-maintenance resume --commit FULL_GIT_COMMIT
+
+``resume`` continues on that step, or continues the rollback, without a new
+confirmation. Every step may be run twice. When a rollback cannot finish, the
+controller says which part failed; repair it, then run ``resume``.
+
+Limits
+------
+
+The image is not rebuilt: the new harness runs from the checkout, in the image
+that is configured. The tests simulate git, Docker and the launcher, with a
+failure and an interruption at each command; the first run on a machine is
+still to be watched. A local status says nothing of the access from ChatGPT
+nor of an SSH target: verify both afterwards. Nothing is changed in the SSH
+policy, the tunnel's credentials, Docker's permissions or the inference
+server.

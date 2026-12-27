@@ -319,7 +319,8 @@ names one existing directory holding source files.
    spearka/
      src/client/                     SPEARKA Client (headers: src/include/client/)
        cli/                          corpus_search.cpp, turn_context.cpp
-       bridge/                       chatgpt_bridge.cpp, bridge_watch.cpp
+       bridge/                       chatgpt_bridge.cpp, bridge_watch.cpp,
+                                     session_handover.cpp
        supervisor/                   local_supervisor.cpp
        task/                         task_controller.cpp, working_state.cpp
          classification/             answer_scope.cpp, request_intent.cpp

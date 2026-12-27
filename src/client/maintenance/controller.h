@@ -12,18 +12,132 @@ struct Plan {
     std::string candidate;
     std::string container;
     Request request;
+
+    // Private to the host operator: no container may see these paths.
+
+    std::string work;
+    std::string program;
 };
 
 class Runner {
 public:
     virtual ~Runner() = default;
+
+    /**
+     * @brief Runs a command and waits for it.
+     *
+     * @param args    The program, by its path, and its arguments.
+     * @param output  Receives its standard output; null to show it.
+     * @return true when it ended with status 0.
+     */
+
     virtual bool run(const std::vector<std::string> &args,
                      std::string *output = nullptr) = 0;
 };
 
+// What a run has reached. "step" names the step being run, so that a run cut
+// short starts again on it: every step may be run twice.
+
+struct Journal {
+    Plan plan;
+    std::string previous;
+    std::string state;
+    std::string step;
+};
+
+// Journal states.
+
+inline constexpr const char *RUNNING = "running";
+inline constexpr const char *REFUSED = "refused";
+inline constexpr const char *COMPLETE = "complete";
+inline constexpr const char *ROLLING_BACK = "rolling-back";
+inline constexpr const char *ROLLED_BACK = "rolled-back";
+
+/**
+ * @brief Tells whether a path is absolute, normalized and free of blanks and "|".
+ *
+ * @param path  The path.
+ * @return true when it may be used in a plan.
+ */
+
+bool path_ok(const std::string &path);
+
+/**
+ * @brief Checks the form of a plan, without looking at the machine.
+ *
+ * @param plan  The plan.
+ * @return true when every field is well formed.
+ */
+
 bool validate_plan(const Plan &plan);
-bool preflight(const Plan &plan, Runner &runner, std::string &previous);
-bool execute(const Plan &plan, Runner &runner, const std::string &previous,
-             std::string &stage);
+
+/**
+ * @brief Checks that a plan may be applied, without changing anything.
+ *
+ * @param plan      The plan.
+ * @param runner    Runs git and docker.
+ * @param previous  Receives the commit main is on.
+ * @param why       Receives the reason of a refusal.
+ * @return true when it may.
+ */
+
+bool preflight(const Plan &plan, Runner &runner, std::string &previous, std::string &why);
+
+/**
+ * @brief Runs the plan of a journal from the step it names.
+ *
+ * A failure once the sessions are being suspended is rolled back before this
+ * returns.
+ *
+ * @param journal  The journal, kept up to date on disk.
+ * @param runner   Runs the commands.
+ * @param why      Receives what went wrong, if anything.
+ * @return true when the new version runs, even with sessions left behind.
+ */
+
+bool execute(Journal &journal, Runner &runner, std::string &why);
+
+/**
+ * @brief Writes the journal in the working directory of its plan.
+ *
+ * @param journal  The journal.
+ * @return true on success.
+ */
+
+bool save_journal(const Journal &journal);
+
+/**
+ * @brief Reads the journal of a working directory.
+ *
+ * @param work     The directory.
+ * @param journal  Receives the journal.
+ * @return true when there is a valid one.
+ */
+
+bool load_journal(const std::string &work, Journal &journal);
+
+/**
+ * @brief Allows one plan to be applied once without a question.
+ *
+ * @param plan      The plan.
+ * @param previous  The commit main is on.
+ * @param expires   When it ends, in seconds since the epoch.
+ * @return true on success.
+ */
+
+bool save_authorization(const Plan &plan, const std::string &previous, long long expires);
+
+/**
+ * @brief Uses up the authorization of a plan.
+ *
+ * @param plan      The plan.
+ * @param previous  The commit main is on.
+ * @param now       The time, in seconds since the epoch.
+ * @param why       Receives the reason of a refusal.
+ * @return true when it covers this plan; it is then spent.
+ */
+
+bool take_authorization(const Plan &plan, const std::string &previous, long long now,
+                        std::string &why);
 
 }

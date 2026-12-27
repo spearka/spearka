@@ -1,6 +1,8 @@
 /* SPDX-License-Identifier: Apache-2.0 */
 #include "controller.h"
+#include <algorithm>
 #include <cstdio>
+#include <ctime>
 #include <filesystem>
 #include <sstream>
 
@@ -8,13 +10,21 @@ namespace sp_maintenance {
 
 namespace fs = std::filesystem;
 
+static const char *env = "/usr/bin/env";
 static const char *git = "/usr/bin/git";
 static const char *docker = "/usr/bin/docker";
 static const char *cmake = "/usr/bin/cmake";
 static const char *ctest = "/usr/bin/ctest";
 static const char *python = "/usr/bin/python3";
 
-static bool path_ok(const std::string &s)
+/**
+ * @brief Tells whether a path is absolute, normalized and free of blanks and "|".
+ *
+ * @param s  The path.
+ * @return true when it may be used in a plan.
+ */
+
+bool path_ok(const std::string &s)
 {
     if (s.empty() || s[0] != '/' || s == "/" || s.size() > 4096)
         return false;
@@ -24,6 +34,13 @@ static bool path_ok(const std::string &s)
     return fs::path(s).lexically_normal().string() == s && s.back() != '/';
 }
 
+/**
+ * @brief Checks the form of a plan, without looking at the machine.
+ *
+ * @param p  The plan.
+ * @return true when every field is well formed.
+ */
+
 bool validate_plan(const Plan &p)
 {
     return path_ok(p.parent) && path_ok(p.candidate) &&
@@ -32,6 +49,15 @@ bool validate_plan(const Plan &p)
         valid_commit(p.request.commit) &&
         (p.container.empty() || (p.container.size() == 64 && valid_commit(p.container)));
 }
+
+/**
+ * @brief Checks that a directory is the root of a checkout without local changes.
+ *
+ * @param r     Runs git.
+ * @param path  The checkout.
+ * @param head  Receives its commit.
+ * @return true when it is clean.
+ */
 
 static bool git_clean(Runner &r, const std::string &path, std::string &head)
 {
@@ -44,6 +70,32 @@ static bool git_clean(Runner &r, const std::string &path, std::string &head)
         r.run({git, "--no-optional-locks", "-C", path, "status", "--porcelain=v1",
                "--untracked-files=all"}, &status) && status.empty();
 }
+
+/**
+ * @brief Reads the commit a checkout is on.
+ *
+ * @param r     Runs git.
+ * @param path  The checkout.
+ * @param head  Receives the commit.
+ * @return true on success.
+ */
+
+static bool read_head(Runner &r, const std::string &path, std::string &head)
+{
+    if (!r.run({git, "-C", path, "rev-parse", "HEAD"}, &head) || head.empty())
+        return false;
+    if (head.back() == '\n')
+        head.pop_back();
+    return valid_commit(head);
+}
+
+/**
+ * @brief Tells whether two paths are the same or one holds the other.
+ *
+ * @param a  A path.
+ * @param b  Another.
+ * @return true when they overlap.
+ */
 
 static bool overlap(const fs::path &a, const fs::path &b)
 {
@@ -58,201 +110,815 @@ static bool overlap(const fs::path &a, const fs::path &b)
     return true;
 }
 
-static bool check_containers(const Plan &p, Runner &r, std::string *source_dest = nullptr)
+
+/**
+ * @brief Tells whether a path exists, a dangling link included.
+ *
+ * @param path  The path.
+ * @return true when there is something there.
+ */
+
+static bool present(const fs::path &path)
 {
-    std::string contents;
-    if (!r.run({docker, "ps", "--no-trunc", "-q"}, &contents))
+    std::error_code ec;
+    return fs::exists(fs::symlink_status(path, ec));
+}
+
+/**
+ * @brief Tells whether a path is a directory and not a link to one.
+ *
+ * @param path  The path.
+ * @return true for a real directory.
+ */
+
+static bool real_directory(const fs::path &path)
+{
+    std::error_code ec;
+    return fs::is_directory(fs::symlink_status(path, ec));
+}
+
+struct Container {
+    std::string id;
+    std::vector<std::string> labels;
+    std::vector<std::pair<fs::path, std::string>> mounts;
+};
+
+/**
+ * @brief Reads the labels and mounts of a running container.
+ *
+ * @param r   Runs docker.
+ * @param id  The full identifier.
+ * @param c   Receives the container.
+ * @return true when it runs and could be read.
+ */
+
+static bool inspect(Runner &r, const std::string &id, Container &c)
+{
+    std::string text;
+    if (!r.run({docker, "inspect", "--type", "container", "--format",
+        "{{.Id}}\n{{.State.Running}}\n{{index .Config.Labels \"spearka.editor\"}}\n{{index .Config.Labels \"spear.editor\"}}\n{{range .Mounts}}{{printf \"%s|%s\\n\" .Source .Destination}}{{end}}",
+        id}, &text))
         return false;
-    bool selected = false;
-    std::istringstream list(contents);
+    std::istringstream lines(text);
+    std::string running, label, former;
+    if (!std::getline(lines, c.id) || c.id != id || !std::getline(lines, running) ||
+        running != "true" || !std::getline(lines, label) || !std::getline(lines, former))
+        return false;
+    for (const auto &value : {label, former})
+        if (!value.empty() && value != "<no value>")
+            c.labels.push_back(value);
+    for (std::string line; std::getline(lines, line);) {
+        if (line.empty())
+            continue;
+        auto sep = line.find('|');
+        if (sep == std::string::npos || line.find('|', sep + 1) != std::string::npos)
+            return false;
+        std::string src = line.substr(0, sep), dst = line.substr(sep + 1);
+        if (src.empty() || src[0] != '/' || dst.empty() || dst[0] != '/')
+            return false;
+
+        // Former-name aliases are followed. Docker's own volumes cannot be
+        // looked into by an ordinary user, and are taken as they are named.
+
+        std::error_code ec;
+        fs::path canonical = fs::weakly_canonical(src, ec);
+        if (ec == std::errc::permission_denied)
+            canonical = fs::path(src).lexically_normal();
+        else if (ec)
+            return false;
+        c.mounts.emplace_back(canonical, dst);
+    }
+    return true;
+}
+
+/**
+ * @brief Lists the running containers.
+ *
+ * @param r    Runs docker.
+ * @param ids  Receives their full identifiers.
+ * @return true on success.
+ */
+
+static bool running_ids(Runner &r, std::vector<std::string> &ids)
+{
+    std::string text;
+    if (!r.run({docker, "ps", "--no-trunc", "-q"}, &text))
+        return false;
+    std::istringstream list(text);
     for (std::string id; std::getline(list, id);) {
         if (id.size() != 64 || !valid_commit(id))
             return false;
-        std::string mounts;
-        if (!r.run({docker, "inspect", "--type", "container", "--format",
-            "{{.Id}}\n{{.State.Running}}\n{{index .Config.Labels \"spearka.editor\"}}\n{{index .Config.Labels \"spear.editor\"}}\n{{range .Mounts}}{{printf \"%s|%s\\n\" .Source .Destination}}{{end}}",
-            id}, &mounts))
+        ids.push_back(id);
+    }
+    return true;
+}
+
+/**
+ * @brief Tells whether a container runs.
+ *
+ * @param r        Runs docker.
+ * @param id       The full identifier.
+ * @param running  Receives the answer.
+ * @return true when docker could be asked.
+ */
+
+static bool is_running(Runner &r, const std::string &id, bool &running)
+{
+    std::vector<std::string> ids;
+    if (!running_ids(r, ids))
+        return false;
+    running = std::find(ids.begin(), ids.end(), id) != ids.end();
+    return true;
+}
+
+/**
+ * @brief Gives where one of the renamed directories is now.
+ *
+ * @param p       The plan.
+ * @param suffix  "", "-private", "-state" or "-images".
+ * @return Its present path, under either name.
+ */
+
+static std::string data_path(const Plan &p, const std::string &suffix)
+{
+    const std::string now = p.parent + "/spearka" + suffix;
+    return real_directory(now) ? now : p.parent + "/spear" + suffix;
+}
+
+/**
+ * @brief Checks who uses the directories of the plan.
+ *
+ * @param p            The plan.
+ * @param r            Runs docker.
+ * @param selected_id  The container that is to be stopped; "" when none may run.
+ * @param why          Receives the reason of a refusal.
+ * @param source_dest  Receives where that container has the checkout; may be null.
+ * @return true when only that container uses them, and none reaches the controller.
+ */
+
+static bool check_containers(const Plan &p, Runner &r, const std::string &selected_id,
+                             std::string &why, std::string *source_dest = nullptr)
+{
+    std::vector<std::string> ids;
+    if (!running_ids(r, ids)) {
+        why = "the running containers cannot be listed";
+        return false;
+    }
+    bool selected = false;
+    for (const auto &id : ids) {
+        Container c;
+        if (!inspect(r, id, c)) {
+            why = "container " + id.substr(0, 12) + " cannot be inspected";
             return false;
-        std::istringstream lines(mounts);
-        std::string actual, running, label, old_label;
-        if (!std::getline(lines, actual) || !std::getline(lines, running) ||
-            actual != id || running != "true" || !std::getline(lines, label) ||
-            !std::getline(lines, old_label))
-            return false;
-        bool affected = false, source = false, state = false;
-        std::string destination;
-        for (std::string line; std::getline(lines, line);) {
-            if (line.empty())
-                continue;
-            auto sep = line.find('|');
-            if (sep == std::string::npos || line.find('|', sep + 1) != std::string::npos)
-                return false;
-            std::string src = line.substr(0, sep), dst = line.substr(sep + 1);
-            if (src.empty() || src[0] != '/' || dst.empty() || dst[0] != '/')
-                return false;
-            // Canonicalize existing paths, including former-name aliases.
-            std::error_code ec;
-            fs::path canonical = fs::weakly_canonical(src, ec);
-            if (ec)
-                return false;
-            const std::vector<std::string> suffixes = p.request.include_data ?
-                std::vector<std::string>{"", "-private", "-state", "-images"} :
-                std::vector<std::string>{"", "-private"};
+        }
+        bool affected = false, source = false, state = false, ours = false;
+        for (const auto &label : c.labels)
+            ours = ours || label == p.parent;
+        const std::vector<std::string> suffixes = p.request.include_data ?
+            std::vector<std::string>{"", "-private", "-state", "-images"} :
+            std::vector<std::string>{"", "-private"};
+        for (const auto &[from, to] : c.mounts) {
+            for (const auto &own : {p.work, p.program})
+                if (!own.empty() && overlap(from, own)) {
+                    why = "container " + id.substr(0, 12) + " can reach " + own +
+                        ": keep the controller and its state out of every mount";
+                    return false;
+                }
             for (const auto &suffix : suffixes)
                 for (const auto &name : {"spear", "spearka"})
-                    if (overlap(canonical, fs::path(p.parent) / (name + suffix)))
+                    if (overlap(from, fs::path(p.parent) / (name + suffix)))
                         affected = true;
-            if (canonical == fs::path(p.parent) / "spear" &&
-                (dst == "/opt/llm/spear" || dst == "/opt/llm/spearka")) {
+            if (from == fs::path(p.parent) / "spear" &&
+                (to == "/opt/llm/spear" || to == "/opt/llm/spearka")) {
                 source = true;
-                destination = dst;
+                if (source_dest)
+                    *source_dest = to;
             }
-            if (dst == "/state")
+            if (to == "/state" && (from == fs::path(p.parent) / "spear-state" ||
+                                   from == fs::path(p.parent) / "spearka-state"))
                 state = true;
         }
-        if (id == p.container) {
-            if (!source || !state || (label != p.parent && old_label != p.parent))
+        if (id == selected_id) {
+
+            // The launcher labels only the containers an editor shares. A
+            // terminal session has no label: its two binds identify it.
+
+            if (!source || !state || (!c.labels.empty() && !ours)) {
+                why = "the container named is not a SPEARKA session of " + p.parent;
                 return false;
+            }
             selected = true;
-            if (source_dest)
-                *source_dest = destination;
-        } else if (affected || label == p.parent || old_label == p.parent) {
-            std::fprintf(stderr, "Another running container overlaps the migration paths: %s\n", id.c_str());
+        } else if (affected || ours) {
+            why = "another running container uses the directories: " + id.substr(0, 12);
             return false;
         }
     }
-    return p.container.empty() || selected;
-}
-
-bool preflight(const Plan &p, Runner &r, std::string &previous)
-{
-    if (!validate_plan(p))
-        return false;
-    const std::string old = p.parent + "/spear", now = p.parent + "/spearka";
-    std::error_code ec;
-    if (fs::exists(fs::symlink_status(now, ec)) ||
-        (ec && ec != std::errc::no_such_file_or_directory))
-        return false;
-    ec.clear();
-    if (fs::canonical(old, ec) != old || ec)
-        return false;
-    if (fs::canonical(p.candidate, ec) != p.candidate || ec)
-        return false;
-    std::string head, branch;
-    return git_clean(r, old, previous) &&
-        r.run({git, "-C", old, "symbolic-ref", "--short", "HEAD"}, &branch) &&
-        branch == "main\n" &&
-        git_clean(r, p.candidate, head) && head == p.request.commit &&
-        r.run({git, "-C", old, "merge-base", "--is-ancestor", previous, head}) &&
-        check_containers(p, r);
-}
-
-static bool build(const Plan &p, Runner &r, const std::string &checkout)
-{
-    const std::string dir = checkout + "/build-maintenance-" + p.request.commit.substr(0, 12);
-    std::error_code ec;
-    if (!fs::create_directory(dir, ec) || ec) {
-        std::fprintf(stderr, "Build directory already exists or cannot be created: %s\n", dir.c_str());
+    if (!selected_id.empty() && !selected) {
+        why = "the container named is not running";
         return false;
     }
-    return r.run({cmake, "-S", checkout, "-B", dir,
-                  "-DSPEARKA_WERROR=ON", "-DSPEARKA_BUILD_SNR=OFF", "-DSPEARKA_BUILD_TESTS=ON",
-                  "-DSPEARKA_BIN_DIR=" + dir + "/bin"}) &&
-        r.run({cmake, "--build", dir, "-j", "4"}) &&
-        r.run({ctest, "--test-dir", dir, "--output-on-failure", "--no-tests=error", "-R",
-               "maintenance|checkout_migration|ssh"});
+    return true;
 }
 
-bool execute(const Plan &p, Runner &r, const std::string &previous, std::string &stage)
+/**
+ * @brief Checks that a plan may be applied, without changing anything.
+ *
+ * @param p         The plan.
+ * @param r         Runs git and docker.
+ * @param previous  Receives the commit main is on.
+ * @param why       Receives the reason of a refusal.
+ * @return true when it may.
+ */
+
+bool preflight(const Plan &p, Runner &r, std::string &previous, std::string &why)
+{
+    if (!validate_plan(p)) {
+        why = "invalid plan";
+        return false;
+    }
+    const std::string old = p.parent + "/spear";
+    std::error_code ec;
+    if (present(p.parent + "/spearka")) {
+        why = p.parent + "/spearka exists already";
+        return false;
+    }
+    if (fs::canonical(old, ec) != old || ec) {
+        why = old + " is not a plain directory";
+        return false;
+    }
+    if (fs::canonical(p.candidate, ec) != p.candidate || ec) {
+        why = p.candidate + " is not a plain directory";
+        return false;
+    }
+    std::string head, branch;
+    if (!git_clean(r, old, previous) ||
+        !r.run({git, "-C", old, "symbolic-ref", "--short", "HEAD"}, &branch) ||
+        branch != "main\n") {
+        why = old + " is not a clean checkout of main";
+        return false;
+    }
+    if (!git_clean(r, p.candidate, head) || head != p.request.commit) {
+        why = p.candidate + " is not a clean checkout of the commit";
+        return false;
+    }
+    if (!r.run({git, "-C", old, "merge-base", "--is-ancestor", previous, head})) {
+        why = "the commit does not descend from main";
+        return false;
+    }
+    return check_containers(p, r, p.container, why);
+}
+
+struct Context {
+    Journal &j;
+    Runner &r;
+    std::string why;
+
+    const Plan &p() const { return j.plan; }
+    std::string source() const { return p().work + "/source"; }
+    std::string prebuilt() const { return p().work + "/build"; }
+    std::string checkout() const { return data_path(p(), ""); }
+    std::string built() const
+    {
+        return checkout() + "/build-maintenance-" + p().request.commit.substr(0, 12);
+    }
+    std::string backup() const
+    {
+        return checkout() + "/build-maintenance-previous-" + j.previous.substr(0, 12);
+    }
+};
+
+/**
+ * @brief Renames what is at a path, which is then free.
+ *
+ * Nothing is ever deleted from a checkout.
+ *
+ * @param path  The path.
+ * @return true on success.
+ */
+
+static bool set_aside(const std::string &path)
+{
+    if (!present(path))
+        return true;
+    const std::string base = path + ".aside-" + std::to_string(time(nullptr));
+    std::string to = base;
+    for (int i = 1; present(to); ++i)
+        to = base + "-" + std::to_string(i);
+    std::error_code ec;
+    fs::rename(path, to, ec);
+    return !ec;
+}
+
+/**
+ * @brief Builds a source tree in a new directory and runs the tests of the migration.
+ *
+ * @param c       The run.
+ * @param source  The source tree.
+ * @param dir     The build directory; a former one is set aside.
+ * @return true on success.
+ */
+
+static bool build(Context &c, const std::string &source, const std::string &dir)
+{
+    std::error_code ec;
+    if (!set_aside(dir) || !fs::create_directory(dir, ec) || ec)
+        return false;
+    return c.r.run({cmake, "-S", source, "-B", dir,
+                    "-DSPEARKA_WERROR=ON", "-DSPEARKA_BUILD_SNR=OFF", "-DSPEARKA_BUILD_TESTS=ON",
+                    "-DSPEARKA_BIN_DIR=" + dir + "/bin"}) &&
+        c.r.run({cmake, "--build", dir, "-j", "4"}) &&
+        c.r.run({ctest, "--test-dir", dir, "--output-on-failure", "--no-tests=error", "-R",
+                 "maintenance|checkout_migration|ssh|handover"});
+}
+
+/**
+ * @brief Clones the commit out of the reach of the containers.
+ *
+ * They can write the candidate, so nothing is run from there: git checks
+ * every object it copies, and the copy is what is built and run.
+ *
+ * @param c  The run.
+ * @return true on success.
+ */
+
+static bool copy_source(Context &c)
+{
+    std::error_code ec;
+    std::string head;
+    fs::remove_all(c.source(), ec);
+    return !ec &&
+        c.r.run({git, "clone", "--quiet", "--no-local", "--no-checkout",
+                 c.p().parent + "/spear", c.source()}) &&
+        c.r.run({git, "-C", c.source(), "checkout", "--quiet", "--detach",
+                 c.p().request.commit}) &&
+        git_clean(c.r, c.source(), head) && head == c.p().request.commit;
+}
+
+/**
+ * @brief Runs the script that renames the directories.
+ *
+ * @param c        The run.
+ * @param options  Its options besides the directories; none for a dry run.
+ * @return true on success.
+ */
+
+static bool migration(Context &c, const std::vector<std::string> &options)
+{
+    std::vector<std::string> args{python, c.source() + "/scripts/rename-checkouts.py",
+                                  "--parent", c.p().parent};
+    if (c.p().request.include_data)
+        args.push_back("--include-data");
+    args.insert(args.end(), options.begin(), options.end());
+    return c.r.run(args);
+}
+
+/**
+ * @brief Step: dry-runs the renaming.
+ *
+ * @param c  The run.
+ * @return true on success.
+ */
+
+static bool migration_plan(Context &c)
+{
+    return migration(c, {});
+}
+
+/**
+ * @brief Step: builds and tests the copy, while everything still runs.
+ *
+ * @param c  The run.
+ * @return true on success.
+ */
+
+static bool prebuild(Context &c)
+{
+    return build(c, c.source(), c.prebuilt());
+}
+
+/**
+ * @brief Step: checks the plan again, the build having taken time.
+ *
+ * @param c  The run.
+ * @return true on success.
+ */
+
+static bool revalidate(Context &c)
 {
     std::string head;
-    stage = "revalidate";
-    if (!preflight(p, r, head) || head != previous)
+    if (!preflight(c.p(), c.r, head, c.why))
         return false;
-    std::vector<std::string> rename{python, p.candidate + "/scripts/rename-checkouts.py",
-                                   "--parent", p.parent};
-    if (p.request.include_data)
-        rename.push_back("--include-data");
-    stage = "migration plan";
-    if (!r.run(rename))
+    if (head != c.j.previous)
+        c.why = "main has moved";
+    return head == c.j.previous;
+}
+
+/**
+ * @brief Runs one half of the handover of the sessions, from the copy built.
+ *
+ * @param c        The run.
+ * @param command  The half and its own options.
+ * @return true on success.
+ */
+
+static bool sessions(Context &c, const std::vector<std::string> &command)
+{
+    std::vector<std::string> args{c.prebuilt() + "/bin/spearka-chat", "bridge"};
+    args.insert(args.end(), command.begin(), command.end());
+    args.insert(args.end(), {"--state-dir", data_path(c.p(), "-state"),
+                             "--record", c.p().work + "/sessions.json",
+                             "--store", c.p().work + "/checkpoints"});
+    return c.r.run(args);
+}
+
+/**
+ * @brief Step: interrupts and records the sessions of the bridge.
+ *
+ * @param c  The run.
+ * @return true on success.
+ */
+
+static bool suspend_sessions(Context &c)
+{
+    if (c.p().container.empty())
+        return true;
+    bool running = false;
+    if (!is_running(c.r, c.p().container, running))
         return false;
-    stage = "prebuild and tests";
-    if (!build(p, r, p.candidate))
+    return !running || sessions(c, {"suspend"});
+}
+
+/**
+ * @brief Step: stops the bridge, the tunnel and the container.
+ *
+ * @param c  The run.
+ * @return true on success.
+ */
+
+static bool stop_container(Context &c)
+{
+    if (c.p().container.empty())
+        return true;
+    bool running = false;
+    if (!is_running(c.r, c.p().container, running))
         return false;
-    stage = "revalidate before stop";
-    if (!preflight(p, r, head) || head != previous)
+    if (!running)
+        return true;
+    std::string mount;
+    return check_containers(c.p(), c.r, c.p().container, c.why, &mount) &&
+        c.r.run({docker, "exec", c.p().container, mount + "/docker/spearka-connect", "stop"}) &&
+        c.r.run({docker, "stop", "-t", "30", c.p().container});
+}
+
+/**
+ * @brief Step: checks that no container uses the directories any more.
+ *
+ * @param c  The run.
+ * @return true on success.
+ */
+
+static bool verify_offline(Context &c)
+{
+    return check_containers(c.p(), c.r, "", c.why);
+}
+
+/**
+ * @brief Step: renames the directories, keeping links at the former names.
+ *
+ * @param c  The run.
+ * @return true on success.
+ */
+
+static bool rename_directories(Context &c)
+{
+    return migration(c, {"--apply", "--offline"});
+}
+
+/**
+ * @brief Step: moves main to the commit.
+ *
+ * @param c  The run.
+ * @return true on success.
+ */
+
+static bool fast_forward(Context &c)
+{
+    const std::string at = c.checkout(), &commit = c.p().request.commit;
+    std::string head;
+    if (!git_clean(c.r, at, head))
         return false;
-    if (!p.container.empty()) {
-        stage = "stop bridge and tunnel";
-        std::string mount;
-        if (!check_containers(p, r, &mount) ||
-            !r.run({docker, "exec", p.container, mount + "/docker/spearka-connect", "stop"}))
-            return false;
-        stage = "stop selected container";
-        if (!r.run({docker, "stop", "-t", "30", p.container}))
-            return false;
-    }
-    stage = "verify offline mounts";
-    Plan offline = p;
-    offline.container.clear();
-    if (!check_containers(offline, r))
-        return false;
-    stage = "rename checkouts";
-    rename.push_back("--apply");
-    rename.push_back("--offline");
-    if (!r.run(rename))
-        return false;
-    const std::string checkout = p.parent + "/spearka";
-    stage = "fast-forward main";
-    if (!git_clean(r, checkout, head) || head != previous ||
-        !r.run({git, "-C", checkout, "merge", "--ff-only", p.request.commit}) ||
-        !git_clean(r, checkout, head) || head != p.request.commit)
-        return false;
-    stage = "build canonical checkout";
-    if (!build(p, r, checkout))
-        return false;
-    // Keep previous binaries and publish only after the staged build/tests.
-    stage = "publish binaries";
-    const fs::path bin = fs::path(checkout) / "bin";
-    const fs::path backup = fs::path(checkout) / ("build-maintenance-previous-" + previous.substr(0, 12));
-    const fs::path built = fs::path(checkout) /
-        ("build-maintenance-" + p.request.commit.substr(0, 12)) / "bin";
+    if (head == commit)
+        return true;
+    return head == c.j.previous && c.r.run({git, "-C", at, "merge", "--ff-only", commit}) &&
+        git_clean(c.r, at, head) && head == commit;
+}
+
+/**
+ * @brief Step: builds and tests the renamed checkout.
+ *
+ * @param c  The run.
+ * @return true on success.
+ */
+
+static bool build_checkout(Context &c)
+{
+    return build(c, c.checkout(), c.built());
+}
+
+/**
+ * @brief Step: puts the binaries just built in place, keeping the former ones.
+ *
+ * @param c  The run.
+ * @return true on success.
+ */
+
+static bool publish(Context &c)
+{
+    const std::string bin = c.checkout() + "/bin", fresh = c.built() + "/bin";
     std::error_code ec;
-    if (!fs::is_directory(built, ec) || ec || fs::is_symlink(built, ec))
+
+    // Published before the run was cut short.
+
+    if (!present(fresh))
+        return real_directory(bin);
+    if (!real_directory(fresh))
         return false;
-    ec.clear();
-    if (fs::exists(fs::symlink_status(backup, ec)) ||
-        (ec && ec != std::errc::no_such_file_or_directory))
-        return false;
-    ec.clear();
-    bool had_bin = fs::exists(fs::symlink_status(bin, ec));
-    if (ec && ec != std::errc::no_such_file_or_directory)
-        return false;
-    if (had_bin) {
-        if (!fs::is_directory(bin, ec) || ec || fs::is_symlink(bin, ec))
+    if (present(bin)) {
+        if (!real_directory(bin) || !set_aside(c.backup()))
             return false;
-        fs::rename(bin, backup, ec);
+        fs::rename(bin, c.backup(), ec);
         if (ec)
             return false;
     }
-    fs::rename(built, bin, ec);
-    if (ec) {
-        if (had_bin) {
-            std::error_code rollback;
-            fs::rename(backup, bin, rollback);
-            if (rollback)
-                std::fprintf(stderr, "Binary backup remains at %s\n", backup.c_str());
-        }
+    fs::rename(fresh, bin, ec);
+    return !ec;
+}
+
+/**
+ * @brief Runs the launcher of the checkout, on that checkout.
+ *
+ * @param c        The run.
+ * @param command  Its arguments.
+ * @return true on success.
+ */
+
+static bool launcher(Context &c, const std::vector<std::string> &command)
+{
+    std::vector<std::string> args{env, "SPEARKA_SOURCE=" + c.checkout(),
+                                  c.checkout() + "/scripts/docker/spearka"};
+    args.insert(args.end(), command.begin(), command.end());
+    return c.r.run(args);
+}
+
+/**
+ * @brief Step: starts the container, the bridge and the tunnel.
+ *
+ * @param c  The run.
+ * @return true on success.
+ */
+
+static bool start(Context &c)
+{
+    // The tunnel may need a second attempt; starting twice starts nothing twice.
+
+    return launcher(c, {"--attach", "spearka-connect", "start"}) ||
+        launcher(c, {"--attach", "spearka-connect", "start"});
+}
+
+/**
+ * @brief Step: checks that the bridge and the tunnel answer.
+ *
+ * @param c  The run.
+ * @return true on success.
+ */
+
+static bool verify_status(Context &c)
+{
+    return launcher(c, {"--attach", "spearka-connect", "status"});
+}
+
+/**
+ * @brief Step: starts the recorded sessions again.
+ *
+ * @param c  The run.
+ * @return true on success.
+ */
+
+static bool resume_sessions(Context &c)
+{
+    if (!present(c.p().work + "/sessions.json"))
+        return true;
+    return sessions(c, {"resume", "--commit", c.p().request.commit});
+}
+
+struct Step {
+    const char *name;
+    bool (*run)(Context &);
+};
+
+static const Step steps[] = {
+    {"copy source", copy_source},
+    {"migration plan", migration_plan},
+    {"prebuild and tests", prebuild},
+    {"revalidate", revalidate},
+    {"suspend sessions", suspend_sessions},
+    {"stop container", stop_container},
+    {"verify offline", verify_offline},
+    {"rename directories", rename_directories},
+    {"fast-forward main", fast_forward},
+    {"build checkout", build_checkout},
+    {"publish binaries", publish},
+    {"start", start},
+    {"verify status", verify_status},
+    {"resume sessions", resume_sessions},
+};
+
+/**
+ * @brief Gives the place of a step.
+ *
+ * @param name  Its name.
+ * @return Its index; the number of steps when there is none of that name.
+ */
+
+static size_t step_of(const std::string &name)
+{
+    size_t i = 0;
+    while (i < std::size(steps) && name != steps[i].name)
+        ++i;
+    return i;
+}
+
+/**
+ * @brief Puts the former binaries back.
+ *
+ * The new ones return where they were built: that they are not there is what
+ * tells they are still published.
+ *
+ * @param c  The run.
+ * @return true on success.
+ */
+
+static bool restore_binaries(Context &c)
+{
+    const std::string bin = c.checkout() + "/bin", fresh = c.built() + "/bin";
+    const bool published = step_of(c.j.step) >= step_of("publish binaries") &&
+        present(c.built()) && !present(fresh);
+    std::error_code ec;
+    if (published && present(bin)) {
+        fs::rename(bin, fresh, ec);
+        if (ec)
+            return false;
+    }
+    if (present(c.backup()))
+        fs::rename(c.backup(), bin, ec);
+    return !ec;
+}
+
+/**
+ * @brief Puts main back on its former commit.
+ *
+ * @param c  The run.
+ * @return true on success.
+ */
+
+static bool restore_main(Context &c)
+{
+    const std::string at = c.checkout();
+    std::string head;
+    if (!read_head(c.r, at, head))
+        return false;
+    if (head == c.j.previous)
+        return true;
+
+    // --keep refuses rather than lose a local change.
+
+    return head == c.p().request.commit &&
+        c.r.run({git, "-C", at, "reset", "--keep", c.j.previous});
+}
+
+/**
+ * @brief Undoes what is there to undo, and starts the former version.
+ *
+ * It may itself be cut short and run again.
+ *
+ * @param c  The run; its reason is set on failure.
+ * @return true on success.
+ */
+
+static bool roll_back(Context &c)
+{
+    bool started = step_of(c.j.step) >= step_of("start");
+    if (started && present(c.p().parent + "/spearka") && !launcher(c, {"--stop"})) {
+        c.why = "the new container does not stop";
         return false;
     }
-    stage = "start bridge and tunnel";
-    if (!r.run({checkout + "/scripts/docker/spearka", "--attach", "spearka-connect", "start"}))
+    if (step_of(c.j.step) >= step_of("rename directories")) {
+        if (!restore_binaries(c)) {
+            c.why = "the former binaries are not back";
+            return false;
+        }
+        if (!restore_main(c)) {
+            c.why = "main is not back on its former commit";
+            return false;
+        }
+        std::error_code ec;
+        if (fs::is_symlink(c.p().parent + "/spear", ec) &&
+            !migration(c, {"--rollback", "--offline"})) {
+            c.why = "the directories do not have their former names back";
+            return false;
+        }
+    }
+    if (c.p().container.empty())
+        return true;
+    bool running = false;
+    if (!is_running(c.r, c.p().container, running))
         return false;
-    stage = "verify bridge and tunnel status";
-    if (!r.run({checkout + "/scripts/docker/spearka", "--attach", "spearka-connect", "status"}))
+    if (!running && !start(c)) {
+        c.why = "the former version is back in place, but does not start";
         return false;
-    stage = "complete";
+    }
+    if (present(c.p().work + "/sessions.json") &&
+        !sessions(c, {"resume", "--rolled-back", "--commit", c.p().request.commit}))
+        std::fputs("The former version runs; its sessions were not resumed.\n", stderr);
     return true;
+}
+
+/**
+ * @brief Runs the plan of a journal from the step it names.
+ *
+ * A failure once the sessions are being suspended is rolled back before this
+ * returns.
+ *
+ * @param j    The journal, kept up to date on disk.
+ * @param r    Runs the commands.
+ * @param why  Receives what went wrong, if anything.
+ * @return true when the new version runs, even with sessions left behind.
+ */
+
+bool execute(Journal &j, Runner &r, std::string &why)
+{
+    Context c{j, r, ""};
+    const size_t disruptive = step_of("suspend sessions");
+    std::string cause;
+
+    if (j.state != ROLLING_BACK) {
+        size_t i = step_of(j.step);
+        if (i == std::size(steps)) {
+            why = "the journal names an unknown step";
+            return false;
+        }
+
+        // Before anything was touched there is nothing to continue.
+
+        if (i < disruptive)
+            i = 0;
+        for (; i < std::size(steps); ++i) {
+            j.state = RUNNING;
+            j.step = steps[i].name;
+            if (!save_journal(j)) {
+                cause = "the journal cannot be written";
+                break;
+            }
+            std::fprintf(stderr, "== %s\n", steps[i].name);
+            c.why.clear();
+            if (steps[i].run(c))
+                continue;
+            cause = std::string(steps[i].name) + (c.why.empty() ? " failed" : ": " + c.why);
+            break;
+        }
+        if (cause.empty()) {
+            j.state = COMPLETE;
+            return save_journal(j);
+        }
+
+        // The new version runs: sessions left behind do not undo it.
+
+        if (j.step == "resume sessions") {
+            j.state = COMPLETE;
+            save_journal(j);
+            why = "redeployed, but " + cause;
+            return true;
+        }
+        if (i < disruptive) {
+            j.state = REFUSED;
+            save_journal(j);
+            why = cause + "; nothing was stopped or renamed";
+            return false;
+        }
+        j.state = ROLLING_BACK;
+        save_journal(j);
+        std::fprintf(stderr, "== rollback, because %s\n", cause.c_str());
+    }
+    c.why.clear();
+    if (!roll_back(c)) {
+        why = cause + (cause.empty() ? "" : "; ") + "ROLLBACK INCOMPLETE: " +
+            (c.why.empty() ? "a command failed" : c.why) + ". Repair it, then run resume";
+        return false;
+    }
+    j.state = ROLLED_BACK;
+    save_journal(j);
+    why = cause + (cause.empty() ? "" : "; ") + "the former version is back";
+    return false;
 }
 
 }

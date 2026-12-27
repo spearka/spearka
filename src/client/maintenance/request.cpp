@@ -5,6 +5,13 @@
 
 namespace sp_maintenance {
 
+/**
+ * @brief Tells whether a text is a full git object id in lower case.
+ *
+ * @param value  The text.
+ * @return true when it is.
+ */
+
 bool valid_commit(const std::string &value)
 {
     if (value.size() != 40 && value.size() != 64)
@@ -15,6 +22,13 @@ bool valid_commit(const std::string &value)
     return true;
 }
 
+/**
+ * @brief Writes a request in the form the operator receives.
+ *
+ * @param request  The request.
+ * @return The text; "" when the commit is not valid.
+ */
+
 std::string format_request(const Request &request)
 {
     if (!valid_commit(request.commit))
@@ -22,6 +36,14 @@ std::string format_request(const Request &request)
     return "SPEARKA-MAINTENANCE/1\noperation=rename-redeploy\ncommit=" +
         request.commit + "\ninclude_data=" + (request.include_data ? "1\n" : "0\n");
 }
+
+/**
+ * @brief Reads a request, and nothing but a request.
+ *
+ * @param text     The text.
+ * @param request  Receives it.
+ * @return true when the text is exactly one request.
+ */
 
 bool parse_request(const std::string &text, Request &request)
 {
@@ -42,6 +64,14 @@ bool parse_request(const std::string &text, Request &request)
     request = candidate;
     return true;
 }
+
+/**
+ * @brief Runs "maintenance request": prints a request.
+ *
+ * @param argc  Argument count.
+ * @param argv  Argument vector, the program or command name first.
+ * @return 0; 2 on a usage error.
+ */
 
 int request_command(int argc, char **argv)
 {

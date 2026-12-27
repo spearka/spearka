@@ -1,10 +1,13 @@
 /* SPDX-License-Identifier: Apache-2.0 */
 #include "controller.h"
 #include <cerrno>
+#include <csignal>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <ctime>
 #include <fcntl.h>
+#include <filesystem>
 #include <iostream>
 #include <sys/file.h>
 #include <sys/stat.h>
@@ -15,6 +18,14 @@ using namespace sp_maintenance;
 
 class HostRunner final : public Runner {
 public:
+    /**
+     * @brief Runs a command and waits for it.
+     *
+     * @param args    The program, by its path, and its arguments.
+     * @param output  Receives its standard output; null to show it.
+     * @return true when it ended with status 0.
+     */
+
     bool run(const std::vector<std::string> &args, std::string *output) override
     {
         if (args.empty())
@@ -80,6 +91,14 @@ public:
     }
 };
 
+/**
+ * @brief Reads the request of a file.
+ *
+ * @param path     The file.
+ * @param request  Receives it.
+ * @return true when it holds one.
+ */
+
 static bool read_request(const std::string &path, Request &request)
 {
     int fd = open(path.c_str(), O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC);
@@ -105,15 +124,31 @@ static bool read_request(const std::string &path, Request &request)
     return ok && parse_request(data, request);
 }
 
+/**
+ * @brief Prints how the program is used.
+ *
+ * @return 2, the exit status of a usage error.
+ */
+
 static int usage()
 {
     std::fputs("spearka-maintenance request FULL_COMMIT [--include-data]\n"
-        "spearka-maintenance plan|apply --parent ABS --candidate ABS --commit FULL_COMMIT\n"
+        "spearka-maintenance plan|authorize|apply --parent ABS --candidate ABS --commit FULL_COMMIT\n"
         "    [--include-data] [--container FULL_CONTAINER_ID] [--request FILE]\n"
+        "    authorize: [--hours N]     how long apply --preauthorized may use it (default 24)\n"
+        "    apply:     [--preauthorized]  no question asked, no terminal needed\n"
+        "spearka-maintenance resume|status --commit FULL_COMMIT\n"
         "Without --container, all affected containers must already be stopped.\n"
-        "apply requires a host terminal, an explicit confirmation and local Docker.\n", stderr);
+        "The journal, the authorizations and the copy that is built are kept under\n"
+        "~/.local/state/spearka-maintenance, which no container may mount.\n", stderr);
     return 2;
 }
+
+/**
+ * @brief Tells whether this is an ordinary user outside a container.
+ *
+ * @return true when it is.
+ */
 
 static bool host_context()
 {
@@ -121,33 +156,179 @@ static bool host_context()
         access("/.dockerenv", F_OK) != 0 && access("/run/.containerenv", F_OK) != 0;
 }
 
+/**
+ * @brief Makes a directory only this user can enter, unless it exists.
+ *
+ * @param path  The directory.
+ * @return true when it is there and private.
+ */
+
+static bool private_directory(const std::string &path)
+{
+    struct stat st{};
+    return (mkdir(path.c_str(), 0700) == 0 || errno == EEXIST) &&
+        lstat(path.c_str(), &st) == 0 && S_ISDIR(st.st_mode) && st.st_uid == getuid() &&
+        !(st.st_mode & 077);
+}
+
+/**
+ * @brief Gives the directory of the journals and authorizations.
+ *
+ * @return The real path of ~/.local/state/spearka-maintenance; "" when it is not
+ *         private to this user.
+ */
+
+static std::string state_directory()
+{
+    const char *home = getenv("HOME");
+    if (!home || home[0] != '/')
+        return "";
+    std::error_code ec;
+    std::filesystem::create_directories(std::string(home) + "/.local/state", ec);
+    const std::filesystem::path base = std::filesystem::canonical(std::string(home) + "/.local/state", ec);
+    const std::string path = (base / "spearka-maintenance").string();
+    return !ec && private_directory(path) ? path : "";
+}
+
+/**
+ * @brief Sets what every command runs with.
+ *
+ * A checkout's own git configuration may name programs to run, and an agent
+ * can write it: those git would start for these commands are turned off.
+ *
+ * @return true on success.
+ */
+
+static bool set_environment()
+{
+    const char *const settings[][2] = {
+        {"DOCKER_HOST", "unix:///var/run/docker.sock"},
+        {"PATH", "/usr/bin:/bin:/usr/local/bin"},
+        {"GIT_CONFIG_COUNT", "2"},
+        {"GIT_CONFIG_KEY_0", "core.fsmonitor"}, {"GIT_CONFIG_VALUE_0", "false"},
+        {"GIT_CONFIG_KEY_1", "core.hooksPath"}, {"GIT_CONFIG_VALUE_1", "/dev/null"},
+    };
+    for (const auto &s : settings)
+        if (setenv(s[0], s[1], 1) != 0)
+            return false;
+    return true;
+}
+
+/**
+ * @brief Makes sure one maintenance runs at a time.
+ *
+ * @param state  The state directory.
+ * @return The lock, held until the program ends; -1 when it is taken.
+ */
+
+static int take_lock(const std::string &state)
+{
+    int lock = open((state + "/lock").c_str(), O_CREAT | O_RDWR | O_CLOEXEC | O_NOFOLLOW, 0600);
+    if (lock >= 0 && flock(lock, LOCK_EX | LOCK_NB) != 0) {
+        close(lock);
+        lock = -1;
+    }
+    if (lock < 0)
+        std::fputs("Another maintenance runs, or its lock cannot be taken.\n", stderr);
+    return lock;
+}
+
+/**
+ * @brief Asks the operator to type the action and the commit.
+ *
+ * @param word    The action.
+ * @param commit  The commit.
+ * @return true when both were typed, on a terminal.
+ */
+
+static bool confirm(const std::string &word, const std::string &commit)
+{
+    if (!isatty(STDIN_FILENO) || !isatty(STDERR_FILENO)) {
+        std::fprintf(stderr, "%s needs a terminal.\n", word.c_str());
+        return false;
+    }
+    std::fprintf(stderr, "Review the commit and the backups first. Type %s %s\n> ",
+        word.c_str(), commit.c_str());
+    std::string answer;
+    if (std::getline(std::cin, answer) && answer == word + " " + commit)
+        return true;
+    std::fputs("Cancelled: nothing was changed.\n", stderr);
+    return false;
+}
+
+/**
+ * @brief Runs a journal to its end and reports.
+ *
+ * @param j  The journal.
+ * @return 0; 1 on failure; 3 when only sessions were left behind.
+ */
+
+static int finish(Journal &j)
+{
+    // The terminal may be the one of the container this stops.
+
+    signal(SIGHUP, SIG_IGN);
+    signal(SIGPIPE, SIG_IGN);
+
+    HostRunner runner;
+    std::string why;
+    bool ok = execute(j, runner, why);
+    std::fprintf(stderr, "%s%s%s\n  previous=%s\n  requested=%s\n", j.state.c_str(),
+        why.empty() ? "" : ": ", why.c_str(), j.previous.c_str(), j.plan.request.commit.c_str());
+    return ok ? (why.empty() ? 0 : 3) : 1;
+}
+
+/**
+ * @brief Runs the controller.
+ *
+ * @param argc  Argument count.
+ * @param argv  Argument vector.
+ * @return The exit status.
+ */
+
 int main(int argc, char **argv)
 {
-    if (argc >= 2 && std::strcmp(argv[1], "request") == 0)
+    const std::string action = argc >= 2 ? argv[1] : "";
+    if (action == "request")
         return request_command(argc, argv);
-    if (argc < 2 || (std::strcmp(argv[1], "plan") && std::strcmp(argv[1], "apply")))
+    const bool known = action == "resume" || action == "status";
+    if (!known && action != "plan" && action != "authorize" && action != "apply")
         return usage();
-    const bool apply = std::strcmp(argv[1], "apply") == 0;
     Plan plan;
-    std::string request_file;
+    std::string request_file, hours;
+    bool preauthorized = false;
     for (int i = 2; i < argc; ++i) {
         std::string opt(argv[i]);
-        if (opt == "--include-data" && !plan.request.include_data) {
+        if (opt == "--include-data" && !known && !plan.request.include_data) {
             plan.request.include_data = true;
             continue;
         }
+        if (opt == "--preauthorized" && action == "apply" && !preauthorized) {
+            preauthorized = true;
+            continue;
+        }
         std::string *field = nullptr;
-        if (opt == "--parent") field = &plan.parent;
-        if (opt == "--candidate") field = &plan.candidate;
         if (opt == "--commit") field = &plan.request.commit;
-        if (opt == "--container") field = &plan.container;
-        if (opt == "--request") field = &request_file;
+        if (!known) {
+            if (opt == "--parent") field = &plan.parent;
+            if (opt == "--candidate") field = &plan.candidate;
+            if (opt == "--container") field = &plan.container;
+            if (opt == "--request") field = &request_file;
+        }
+        if (opt == "--hours" && action == "authorize") field = &hours;
         if (!field || !field->empty() || i + 1 >= argc || !argv[i + 1][0])
             return usage();
         *field = argv[++i];
     }
-    if (!validate_plan(plan))
+    if (!valid_commit(plan.request.commit) || (!known && !validate_plan(plan)))
         return usage();
+    if (hours.empty())
+        hours = "24";
+    if (hours.size() > 3 || hours.find_first_not_of("0123456789") != std::string::npos ||
+        std::stoi(hours) < 1 || std::stoi(hours) > 168) {
+        std::fputs("--hours is 1 to 168.\n", stderr);
+        return 2;
+    }
     if (!request_file.empty()) {
         Request request;
         if (!read_request(request_file, request) || request.commit != plan.request.commit ||
@@ -156,69 +337,101 @@ int main(int argc, char **argv)
             return 2;
         }
     }
-    if (!host_context() || (apply && (!isatty(STDIN_FILENO) || !isatty(STDERR_FILENO)))) {
-        std::fputs("Refusing maintenance outside an unprivileged host session (apply also requires a terminal).\n", stderr);
+    if (!host_context()) {
+        std::fputs("Refusing maintenance outside an unprivileged host session.\n", stderr);
         return 2;
     }
-    // The PoC is explicitly for the local rootful Docker daemon. No remote
-    // context, plugin, socket bridge or privilege escalation is introduced.
+
+    // Only the local rootful Docker daemon: no remote context or socket bridge.
+
     if (getenv("DOCKER_CONTEXT") || (getenv("DOCKER_HOST") &&
         std::strcmp(getenv("DOCKER_HOST"), "unix:///var/run/docker.sock"))) {
         std::fputs("Refusing a non-default Docker endpoint.\n", stderr);
         return 2;
     }
-    if (setenv("DOCKER_HOST", "unix:///var/run/docker.sock", 1) ||
-        setenv("PATH", "/usr/bin:/bin:/usr/local/bin", 1) ||
-        setenv("SPEARKA_SOURCE", (plan.parent + "/spearka").c_str(), 1) ||
-        chdir(plan.parent.c_str()) != 0)
+    const std::string state = state_directory();
+    std::error_code ec;
+    plan.program = std::filesystem::canonical("/proc/self/exe", ec).string();
+    if (state.empty() || ec || !set_environment()) {
+        std::fputs("~/.local/state/spearka-maintenance is not a private directory.\n", stderr);
         return 2;
-    HostRunner runner;
-    int lock = -1;
-    if (apply) {
-        const std::string path = plan.parent + "/.spearka-maintenance.lock";
-        lock = open(path.c_str(), O_CREAT | O_RDWR | O_CLOEXEC | O_NOFOLLOW, 0600);
-        struct stat st{};
-        if (lock < 0 || fstat(lock, &st) != 0 || !S_ISREG(st.st_mode) ||
-            st.st_uid != getuid() || (st.st_mode & 077) || st.st_nlink != 1 ||
-            flock(lock, LOCK_EX | LOCK_NB) != 0) {
-            std::fputs("Cannot obtain the maintenance lock.\n", stderr);
-            if (lock >= 0) close(lock);
-            return 2;
-        }
     }
-    std::string previous;
-    if (!preflight(plan, runner, previous)) {
-        std::fputs("Preflight refused: check paths, clean main/candidate, ancestry and local Docker mounts.\n", stderr);
-        if (lock >= 0) close(lock);
+    plan.work = state + "/" + plan.request.commit;
+
+    Journal journal;
+    const bool journaled = load_journal(plan.work, journal);
+    journal.plan.program = plan.program;
+    const bool open_run = journaled && (journal.state == RUNNING || journal.state == ROLLING_BACK);
+    if (action == "status") {
+        if (!journaled) {
+            std::fputs("No journal for this commit.\n", stderr);
+            return 1;
+        }
+        std::printf("state: %s\nstep: %s\nprevious: %s\nrequested: %s\n", journal.state.c_str(),
+            journal.step.c_str(), journal.previous.c_str(), journal.plan.request.commit.c_str());
+        return 0;
+    }
+
+    // Closed on exit, whichever way this ends.
+
+    if (action != "plan" && take_lock(state) < 0)
+        return 2;
+    if (action == "resume") {
+        if (!open_run) {
+            std::fputs("Nothing to resume for this commit.\n", stderr);
+            return 1;
+        }
+        return chdir(journal.plan.parent.c_str()) == 0 ? finish(journal) : 2;
+    }
+    if (open_run) {
+        std::fputs("A run of this commit was cut short: use resume.\n", stderr);
+        return 1;
+    }
+    HostRunner runner;
+    std::string previous, why;
+    if (chdir(plan.parent.c_str()) != 0 || !preflight(plan, runner, previous, why)) {
+        std::fprintf(stderr, "Preflight refused: %s.\n", why.c_str());
         return 1;
     }
     std::fprintf(stderr, "Plan: %s/spear -> %s/spearka\n"
         "  candidate: %s\n  previous:  %s\n  approved:  %s\n"
         "  data directories: %s\n  container: %s\n"
-        "  prebuild/test; stop; rename; fast-forward; build/test; publish; start/status\n",
+        "  copy; build/test; suspend sessions; stop; rename; fast-forward; build/test;\n"
+        "  publish; start/status; resume sessions. A failure after the stop is rolled back.\n",
         plan.parent.c_str(), plan.parent.c_str(), plan.candidate.c_str(), previous.c_str(),
         plan.request.commit.c_str(), plan.request.include_data ? "included" : "not renamed",
         plan.container.empty() ? "already offline" : plan.container.c_str());
-    if (!apply)
+    if (action == "plan")
         return 0;
-    // The terminal confirmation is an operator workflow, not a trust boundary.
-    // This binary must be kept and invoked outside the agent/container.
-    std::fprintf(stderr, "Review the pinned source and backups, quit other chat/jobs, "
-        "and confirm this is the intended project. Type APPLY %s\n> ",
-        plan.request.commit.c_str());
-    std::string confirmation;
-    if (!std::getline(std::cin, confirmation) || confirmation != "APPLY " + plan.request.commit) {
-        std::fputs("Cancelled without stopping the container.\n", stderr);
-        close(lock);
+    if (!private_directory(plan.work)) {
+        std::fprintf(stderr, "%s is not a private directory.\n", plan.work.c_str());
+        return 2;
+    }
+    if (action == "authorize") {
+        if (!confirm("AUTHORIZE", plan.request.commit))
+            return 1;
+        if (!save_authorization(plan, previous, time(nullptr) + 3600LL * std::stoi(hours))) {
+            std::fputs("The authorization cannot be written.\n", stderr);
+            return 1;
+        }
+        std::fprintf(stderr, "Authorized once, for %s h: run apply --preauthorized with the same options.\n",
+            hours.c_str());
+        return 0;
+    }
+    if (preauthorized) {
+        if (!take_authorization(plan, previous, time(nullptr), why)) {
+            std::fprintf(stderr, "Refused: %s.\n", why.c_str());
+            return 1;
+        }
+    } else if (!confirm("APPLY", plan.request.commit)) {
         return 1;
     }
-    std::string stage;
-    bool ok = execute(plan, runner, previous, stage);
-    std::fprintf(stderr, "%s: %s; previous=%s; requested=%s\n",
-        ok ? "COMPLETE (local status)" : "STOPPED AT STAGE", stage.c_str(),
-        previous.c_str(), plan.request.commit.c_str());
-    if (!ok)
-        std::fputs("No automatic Git reset or deletion. Inspect the stage before recovery.\n", stderr);
-    close(lock);
-    return ok ? 0 : 1;
+
+    // What an earlier run of this commit left must not be taken for this one's.
+
+    std::filesystem::remove(plan.work + "/sessions.json", ec);
+    if (ec)
+        return 1;
+    journal = {plan, previous, RUNNING, "copy source"};
+    return finish(journal);
 }

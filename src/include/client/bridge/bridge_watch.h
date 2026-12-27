@@ -99,6 +99,7 @@ public:
 	const char *token;		/**< Never printed, never in an error. */
 	bridge_watch_call_fn call;	/**< Replaces the exchange; NULL normally. */
 	void *call_ctx;
+	double read_timeout;		/**< Seconds an answer may take; 30 at creation. */
 
 	/**
 	 * @brief Creates a client of one bridge.

@@ -4,6 +4,8 @@
 #include <cstdlib>
 #include <filesystem>
 #include <fstream>
+#include <functional>
+#include <sys/stat.h>
 #include <unistd.h>
 
 using namespace sp_maintenance;
@@ -13,77 +15,132 @@ static const std::string old_commit(40, 'a');
 static const std::string new_commit(40, 'b');
 static const std::string id(64, 'c');
 
-static void require(bool ok, const char *description)
+/**
+ * @brief Ends the test when a condition does not hold.
+ *
+ * @param ok           The condition.
+ * @param description  What was expected.
+ */
+
+static void require(bool ok, const std::string &description)
 {
     if (!ok) {
-        std::fprintf(stderr, "FAIL: %s\n", description);
+        std::fprintf(stderr, "FAIL: %s\n", description.c_str());
         std::exit(1);
     }
 }
 
-class FixtureRunner final : public Runner {
+struct Killed {};
+
+// The machine: directories are real, what git, docker and the launcher would
+// do to it is simulated. "fail" makes one command fail, "kill" ends the
+// controller right after one.
+
+class Machine final : public Runner {
 public:
-    explicit FixtureRunner(const Plan &plan) : p(plan) {}
     Plan p;
-    bool running = true, dirty = false, unrelated = false;
-    bool stop_seen = false, migrate_seen = false, start_seen = false, merged = false;
-    bool fail_build = false, fail_start = false;
+    bool running = true, restarted = false, dirty = false;
+    std::string label, head = old_commit, fail, kill;
+    std::string mounts, other_mounts;
+    int suspended = 0, resumed = 0, resumed_rolled_back = 0;
+
+    /**
+     * @brief Simulates a command, or its failure, or the end of the controller after it.
+     *
+     * @param a    The command.
+     * @param out  Receives its output.
+     * @return true when it succeeds.
+     */
+
     bool run(const std::vector<std::string> &a, std::string *out) override
     {
+        std::string line;
+        for (const auto &arg : a)
+            line += (line.empty() ? "" : " ") + arg;
+        if (!fail.empty() && line.find(fail) != std::string::npos)
+            return false;
+        bool ok = act(a, line, out);
+        if (!kill.empty() && line.find(kill) != std::string::npos) {
+            kill.clear();
+            throw Killed{};
+        }
+        return ok;
+    }
+
+private:
+    /**
+     * @brief Gives where the checkout is now.
+     *
+     * @return Its path, under either name.
+     */
+
+    std::string checkout() const
+    {
+        return fs::is_directory(p.parent + "/spearka") ? p.parent + "/spearka" : p.parent + "/spear";
+    }
+
+    /**
+     * @brief Does to the fixture what a command would do to a machine.
+     *
+     * @param a     The command.
+     * @param line  The same, as one line.
+     * @param out   Receives its output.
+     * @return true when it succeeds.
+     */
+
+    bool act(const std::vector<std::string> &a, const std::string &line, std::string *out)
+    {
+        auto has = [&](const char *word) { return line.find(word) != std::string::npos; };
         if (a[0] == "/usr/bin/git") {
             if (a[1] == "--no-optional-locks") {
                 *out = dirty ? " M tracked\n" : "";
                 return true;
             }
-            if (a[3] == "rev-parse") {
-                *out = a[4] == "--show-toplevel" ? a[2] + "\n" :
-                    (a[2] == p.candidate || merged ? new_commit : old_commit) + "\n";
-                return true;
-            }
-            if (a[3] == "symbolic-ref") {
+            if (a[1] == "clone")
+                return fs::create_directory(a.back());
+            const bool main = a[2] == checkout();
+            if (has("--show-toplevel"))
+                *out = a[2] + "\n";
+            else if (has("rev-parse HEAD"))
+                *out = (main ? head : new_commit) + "\n";
+            else if (has("symbolic-ref"))
                 *out = "main\n";
-                return true;
-            }
-            if (a[3] == "merge") {
-                merged = true;
-                return true;
-            }
-            return a[3] == "merge-base";
+            else if (has("merge --ff-only") || has("reset --keep"))
+                head = a.back();
+            return true;
         }
         if (a[0] == "/usr/bin/docker") {
             if (a[1] == "ps") {
                 *out = running ? id + "\n" : "";
-                if (unrelated)
+                if (!other_mounts.empty())
                     *out += std::string(64, 'd') + "\n";
-                return true;
-            }
-            if (a[1] == "inspect") {
-                *out = a.back() + "\ntrue\n" + p.parent + "\n\n" +
-                   p.parent + "/spear|/opt/llm/spear\n" +
-                   p.parent + "/spear-state|/state\n";
-                return true;
-            }
-            if (a[1] == "exec")
-                return a[2] == id && a[3] == "/opt/llm/spear/docker/spearka-connect" &&
-                    a[4] == "stop";
-            if (a[1] == "stop") {
-                stop_seen = true;
+            } else if (a[1] == "inspect") {
+                *out = a.back() + "\ntrue\n" + (a.back() == id ? label : "") + "\n\n" +
+                    (a.back() == id ? mounts : other_mounts);
+            } else if (a[1] == "stop") {
                 running = false;
-                return a.back() == id;
+            } else {
+                return line == "/usr/bin/docker exec " + id +
+                    " /opt/llm/spear/docker/spearka-connect stop";
             }
+            return true;
         }
         if (a[0] == "/usr/bin/python3") {
-            if (a.back() == "--offline") {
-                require(stop_seen, "stop before rename");
-                fs::rename(p.parent + "/spear", p.parent + "/spearka");
-                fs::create_directory_symlink("spearka", p.parent + "/spear");
-                migrate_seen = true;
+            require(a[1] == p.work + "/source/scripts/rename-checkouts.py", "script from the copy");
+            const std::string old = p.parent + "/spear", now = p.parent + "/spearka";
+            if (has("--apply") && !fs::is_symlink(old)) {
+                require(!running && !restarted, "stopped before the rename");
+                fs::rename(old, now);
+                fs::create_directory_symlink("spearka", old);
+            }
+            if (has("--rollback")) {
+                require(!restarted, "stopped before the names go back");
+                fs::remove(old);
+                fs::rename(now, old);
             }
             return true;
         }
         if (a[0] == "/usr/bin/cmake") {
-            if (fail_build)
-                return false;
             if (a[1] == "--build") {
                 fs::create_directory(a[2] + "/bin");
                 std::ofstream(a[2] + "/bin/spearka-chat") << "new";
@@ -92,54 +149,281 @@ public:
         }
         if (a[0] == "/usr/bin/ctest")
             return true;
-        if (a[0] == p.parent + "/spearka/scripts/docker/spearka") {
-            require(migrate_seen, "rename before restart");
-            if (a.back() == "start") {
-                start_seen = true;
-                return !fail_start;
+        if (a[0] == p.work + "/build/bin/spearka-chat") {
+            if (has("suspend")) {
+                require(running, "suspended while it runs");
+                std::ofstream(p.work + "/sessions.json") << "{}";
+                suspended++;
+            } else if (has("--rolled-back")) {
+                resumed_rolled_back++;
+            } else {
+                require(restarted, "resumed on the new version");
+                resumed++;
             }
-            return a.back() == "status" && start_seen;
+            return true;
+        }
+        if (a[0] == "/usr/bin/env") {
+            require(a[1] == "SPEARKA_SOURCE=" + checkout() &&
+                a[2] == checkout() + "/scripts/docker/spearka", "launcher of the checkout");
+            if (has("--stop"))
+                restarted = false;
+            else if (has("start"))
+                restarted = true;
+            return true;
         }
         return false;
     }
 };
 
-static void scenario(bool fail_build, bool fail_start)
+/**
+ * @brief Reads a file.
+ *
+ * @param path  The file.
+ * @return Its content; "" when there is none.
+ */
+
+static std::string text_of(const std::string &path)
 {
-    char tmp[] = "/tmp/spearka-maintenance-test-XXXXXX";
-    require(mkdtemp(tmp) != nullptr, "create fixture");
-    Plan p{tmp, std::string(tmp) + "/candidate", id, {new_commit, true}};
-    fs::create_directory(p.parent + "/spear");
-    fs::create_directory(p.parent + "/spear/bin");
-    std::ofstream(p.parent + "/spear/bin/spearka-chat") << "old";
-    fs::create_directory(p.candidate);
-    FixtureRunner r(p);
-    std::string previous, stage;
-    require(preflight(p, r, previous) && previous == old_commit, "read-only plan");
-    require(!r.stop_seen && !r.migrate_seen, "plan no mutation");
-    r.dirty = true;
-    require(!preflight(p, r, previous), "dirty refusal");
-    r.dirty = false;
-    r.unrelated = true;
-    require(!preflight(p, r, previous), "overlapping container refusal");
-    r.unrelated = false;
-    require(preflight(p, r, previous), "clean plan");
-    r.fail_build = fail_build;
-    r.fail_start = fail_start;
-    bool ok = execute(p, r, previous, stage);
-    if (fail_build) {
-        require(!ok && stage == "prebuild and tests" && !r.stop_seen, "build failure before stop");
-    } else {
-        require(r.stop_seen && r.migrate_seen && r.start_seen, "full sequence");
-        require(fs::is_symlink(p.parent + "/spear"), "compatibility alias");
-        require(fs::exists(p.parent + "/spearka/bin/spearka-chat"), "new binary");
-        require(fs::exists(p.parent + "/spearka/build-maintenance-previous-aaaaaaaaaaaa/spearka-chat"),
-            "preserve old binary");
-        require(fail_start ? (!ok && stage == "start bridge and tunnel") :
-            (ok && stage == "complete"), "expected finish stage");
-    }
-    fs::remove_all(tmp);
+    std::ifstream in(path);
+    std::string text;
+    std::getline(in, text, '\0');
+    return text;
 }
+
+struct Fixture {
+    std::string top;
+    Machine m;
+    Journal j;
+
+    /**
+     * @brief Makes a machine that runs the former version.
+     */
+
+    Fixture()
+    {
+        char tmp[] = "/tmp/spearka-maintenance-test-XXXXXX";
+        require(mkdtemp(tmp) != nullptr, "create fixture");
+        top = fs::canonical(tmp);
+        const std::string parent = top + "/llm";
+        for (const char *dir : {"/llm", "/llm/spear", "/llm/spear/bin", "/llm/spear-state",
+                                "/llm/candidate", "/work"})
+            fs::create_directory(top + dir);
+        std::ofstream(parent + "/spear/bin/spearka-chat") << "old";
+        m.p = {parent, parent + "/candidate", id, {new_commit, false}, top + "/work", ""};
+        m.mounts = parent + "/spear|/opt/llm/spear\n" + parent + "|/opt/llm\n" +
+            parent + "/spear-state|/state\n";
+        j = {m.p, old_commit, RUNNING, "copy source"};
+    }
+
+    /**
+     * @brief Removes the directories.
+     */
+
+    ~Fixture() { fs::remove_all(top); }
+
+    /**
+     * @brief Runs the checks of the plan.
+     *
+     * @return true when they pass.
+     */
+
+    bool allowed()
+    {
+        std::string previous, why;
+        return preflight(m.p, m, previous, why) && previous == old_commit;
+    }
+
+    /**
+     * @brief Checks that the new version is in place and runs.
+     *
+     * @param what  What was tried.
+     */
+
+    void check_new(const std::string &what)
+    {
+        const std::string now = m.p.parent + "/spearka";
+        require(fs::is_symlink(m.p.parent + "/spear"), what + ": former name kept");
+        require(m.head == new_commit && m.restarted, what + ": new version runs");
+        require(text_of(now + "/bin/spearka-chat") == "new", what + ": new binary");
+        require(text_of(now + "/build-maintenance-previous-aaaaaaaaaaaa/spearka-chat") == "old",
+            what + ": former binary kept");
+    }
+
+    /**
+     * @brief Checks that the former version is back and runs.
+     *
+     * @param what  What was tried.
+     */
+
+    void check_old(const std::string &what)
+    {
+        const std::string now = m.p.parent + "/spear";
+        require(!fs::exists(m.p.parent + "/spearka") && !fs::is_symlink(now),
+            what + ": former names back");
+        require(m.head == old_commit, what + ": main back");
+        require(text_of(now + "/bin/spearka-chat") == "old", what + ": former binary back");
+        require(m.running || m.restarted, what + ": former version runs");
+    }
+};
+
+/**
+ * @brief Which containers the plan accepts and refuses.
+ */
+
+static void test_preflight()
+{
+    Fixture f;
+    require(f.allowed(), "a terminal session, without a label");
+    f.m.label = f.m.p.parent;
+    require(f.allowed(), "an editor's container");
+    f.m.label = "/elsewhere";
+    require(!f.allowed(), "a container of another project");
+    f.m.label = "";
+    f.m.dirty = true;
+    require(!f.allowed(), "a dirty checkout");
+    f.m.dirty = false;
+    f.m.other_mounts = "/srv/data|/data\n";
+    require(f.allowed(), "an unrelated container");
+    f.m.other_mounts = f.m.p.parent + "|/x\n";
+    require(!f.allowed(), "another container on the directories");
+    f.m.other_mounts = f.top + "/work|/x\n";
+    require(!f.allowed(), "a container that reaches the journal");
+    f.m.other_mounts = "";
+    f.m.p.program = f.m.p.parent + "/candidate/build/spearka-maintenance";
+    require(!f.allowed(), "a controller the agent can write");
+    f.m.p.program = "";
+    f.m.mounts = f.m.p.parent + "/spear|/opt/llm/spear\n";
+    require(!f.allowed(), "a container without the state");
+}
+
+/**
+ * @brief A run without incident.
+ */
+
+static void test_success()
+{
+    Fixture f;
+    std::string why;
+    require(execute(f.j, f.m, why) && why.empty() && f.j.state == COMPLETE, "full run");
+    f.check_new("full run");
+    require(f.m.suspended == 1 && f.m.resumed == 1, "sessions carried over");
+}
+
+/**
+ * @brief A failure of each command leaves the former version running.
+ */
+
+static void test_failures()
+{
+    for (const char *command : {"clone", "ctest --test-dir WORK", "suspend", "docker stop", "--apply",
+                                "merge --ff-only", "ctest --test-dir CHECKOUT",
+                                "--attach spearka-connect start", "--attach spearka-connect status"}) {
+        Fixture f;
+        std::string why, fail = command;
+        if (auto at = fail.find("WORK"); at != std::string::npos)
+            fail.replace(at, 4, f.m.p.work);
+        if (auto at = fail.find("CHECKOUT"); at != std::string::npos)
+            fail.replace(at, 8, f.m.p.parent);
+        f.m.fail = fail;
+
+        // The former version starts again: only the new one is broken.
+
+        if (fail.starts_with("--attach"))
+            f.m.fail = f.m.p.parent + "/spearka/scripts/docker/spearka " + fail;
+        require(!execute(f.j, f.m, why) && !why.empty(), fail + ": reported");
+        f.check_old(fail);
+        const bool early = f.m.suspended == 0 && fail != "suspend";
+        require(f.j.state == (early ? REFUSED : ROLLED_BACK), fail + ": state");
+        require(f.m.resumed == 0 && f.m.resumed_rolled_back == (early || fail == "suspend" ? 0 : 1),
+            fail + ": sessions continue on the former version");
+    }
+
+    Fixture f;
+    std::string why;
+    f.m.fail = "bridge resume";
+    require(execute(f.j, f.m, why) && !why.empty() && f.j.state == COMPLETE, "sessions left behind");
+    f.check_new("sessions left behind");
+}
+
+/**
+ * @brief Cut short after any command, a run ends as if it had not been.
+ */
+
+static void test_interruptions()
+{
+    for (const char *command : {"clone", "migration", "--build", "suspend", "connect stop", "docker stop",
+                                "--apply", "merge --ff-only", "ctest", "connect start",
+                                "connect status", "bridge resume"}) {
+        Fixture f;
+        std::string why;
+        bool killed = false;
+        f.m.kill = command;
+        if (f.m.kill == "migration")
+            f.m.kill = "rename-checkouts.py";
+        try {
+            execute(f.j, f.m, why);
+        } catch (const Killed &) {
+            killed = true;
+        }
+        Journal again;
+        require(killed && load_journal(f.m.p.work, again) && again.state == RUNNING,
+            std::string(command) + ": journal");
+        require(execute(again, f.m, why) && again.state == COMPLETE, std::string(command) + ": resumed");
+        f.check_new(command);
+    }
+
+    for (const char *command : {"--stop", "reset --keep", "--rollback", "/spear/scripts/docker/spearka"}) {
+        Fixture f;
+        std::string why;
+        f.m.fail = f.m.p.parent + "/spearka/scripts/docker/spearka --attach spearka-connect status";
+        f.m.kill = command;
+        bool killed = false;
+        try {
+            execute(f.j, f.m, why);
+        } catch (const Killed &) {
+            killed = true;
+        }
+        Journal again;
+        require(killed && load_journal(f.m.p.work, again) && again.state == ROLLING_BACK,
+            std::string(command) + ": rollback journal");
+        require(!execute(again, f.m, why) && again.state == ROLLED_BACK,
+            std::string(command) + ": rollback resumed");
+        f.check_old(command);
+    }
+}
+
+/**
+ * @brief An authorization serves once, for its own plan, in time.
+ */
+
+static void test_authorization()
+{
+    Fixture f;
+    std::string why;
+    const Plan &p = f.m.p;
+    const std::string path = p.work + "/authorization";
+    require(!take_authorization(p, old_commit, 10, why), "none given");
+    require(save_authorization(p, old_commit, 100), "given");
+    require(!take_authorization(p, old_commit, 100, why), "expired");
+    require(!take_authorization(p, new_commit, 10, why), "main moved");
+    Plan other = p;
+    other.request.include_data = true;
+    require(!take_authorization(other, old_commit, 10, why), "another plan");
+    other = p;
+    other.container = std::string(64, 'e');
+    require(!take_authorization(other, old_commit, 10, why), "another container");
+    chmod(path.c_str(), 0644);
+    require(!take_authorization(p, old_commit, 10, why), "a file others can read");
+    chmod(path.c_str(), 0600);
+    require(take_authorization(p, old_commit, 10, why), "accepted");
+    require(!take_authorization(p, old_commit, 10, why), "spent");
+}
+
+/**
+ * @brief Runs every test of this file.
+ *
+ * @return 0; the first failure ends the program with 1.
+ */
 
 int main()
 {
@@ -151,10 +435,12 @@ int main()
     require(!parse_request(wire + "\n", r), "reject trailing data");
     require(!parse_request("SPEARKA-MAINTENANCE/2\n", r), "reject version");
     require(format_request({"main", false}).empty(), "reject branch names");
-    Plan invalid{"/opt/llm", "/opt/llm/../candidate", id, original};
+    Plan invalid{"/opt/llm", "/opt/llm/../candidate", id, original, "", ""};
     require(!validate_plan(invalid), "reject path traversal");
-    scenario(false, false);
-    scenario(true, false);
-    scenario(false, true);
+    test_preflight();
+    test_success();
+    test_failures();
+    test_interruptions();
+    test_authorization();
     std::puts("Maintenance controller fixture: OK");
 }

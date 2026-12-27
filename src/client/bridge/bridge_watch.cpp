@@ -63,6 +63,7 @@ Client *Client::create(const char *url, const char *token)
 
 	self->url = url;
 	self->token = token;
+	self->read_timeout = 30;
 
 	return self;
 }
@@ -132,7 +133,7 @@ sp_val *Client::call_base(const char *name, const sp_val *arguments)
 	request->body = body;
 	request->body_len = strlen(body);
 	request->connect_timeout = 30;
-	request->read_timeout = 30;
+	request->read_timeout = this->read_timeout;
 
 	/*
 	 * The error says what failed and never what was sent: the request
