@@ -309,6 +309,7 @@ static void test_env_window(void)
 
 	sp_env_set("SPEARKA_CTX", " 4096 ");
 	sp_env_set("SPEARKA_THINKING", "off");
+	sp_env_unset("SPEARKA_THINKING_BUDGET");
 	SP_EXPECT(RecordingBackend::create(&bare, path) != NULL);
 	sp_env_unset("SPEARKA_CTX");
 	replay = ReplayBackend::create(path, NULL);

@@ -2,7 +2,7 @@
 /* Copyright (c) 2026 REDS Institute (HEIG-VD), Author: daniel.rossier@heig-vd.ch */
 /*
  * Checks of the MCP provider against the fixture server, found next to this
- * program or in SPEARKA_BIN_DIR as spearka-mcp-fixture-server.
+ * program as spearka-mcp-fixture-server, independently of the host bin directory.
  */
 
 #include <common/sp_test.h>
@@ -23,7 +23,8 @@ static ProviderConfig *config(const char *first, const char *second)
 {
 	ProviderConfig *self = ProviderConfig::create("fx", "stdio");
 
-	self->command = Strv::of(sp_app_program("spearka-mcp-fixture-server"), NULL);
+	self->command = Strv::of(sp_path_join(sp_path_dirname(sp_app_exe()),
+					    "spearka-mcp-fixture-server", NULL), NULL);
 
 	if (first)
 		self->command->push(first);
@@ -49,7 +50,7 @@ static void test_provider(void)
 
 	tools = provider->list();
 	SP_EXPECT(tools && tools->len == 3);
-	SP_EXPECT_STR(((CapabilitiesCapability *)tools->items[0])->id,
+	SP_EXPECT_STR(tools && tools->len ? ((CapabilitiesCapability *)tools->items[0])->id : NULL,
 		      "fx/get_project_status");
 	result = provider->invoke("get_project_status",
 				     spv_dict_of("branch", spv_str("dev"), NULL));
