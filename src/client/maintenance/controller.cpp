@@ -946,7 +946,7 @@ static bool restore_image(Context &c)
 }
 
 /**
- * @brief Removes the names the build of the image needed.
+ * @brief Removes the names the builds of the image and of the base needed.
  *
  * An image that was not published goes with its name.
  *
@@ -955,10 +955,14 @@ static bool restore_image(Context &c)
 
 static void clean_images(Context &c)
 {
-    if (c.p().image.empty())
-        return;
-    const std::string next = image_beside(c.p().image, "next");
-    for (const auto &name : {next, next + "-content"})
+    std::vector<std::string> names;
+    if (!c.p().image.empty())
+        names.push_back(image_beside(c.p().image, "next"));
+    if (c.p().request.operation == "rebuild_base" && !c.p().base.image.empty())
+        names.push_back(c.p().base.image + "-next");
+    for (size_t i = 0, count = names.size(); i < count; ++i)
+        names.push_back(names[i] + "-content");
+    for (const auto &name : names)
         if (!image_id(c.r, name).empty())
             c.r.run({docker, "image", "rm", "--no-prune", name});
 }
@@ -983,7 +987,11 @@ static bool build_base(Context &c)
         c.why = "a rebuild was asked for and the operator allowed none on this host";
         return false;
     }
-    std::vector<std::string> args{c.source() + "/scripts/docker/build-tiered.sh", "base",
+
+    // The copy is source alone: its programs are those of the prebuild.
+
+    std::vector<std::string> args{env, "SPEARKA_BIN_DIR=" + c.prebuilt() + "/bin",
+                                  c.source() + "/scripts/docker/build-tiered.sh", "base",
                                   "--base-corpora", p.base.corpora, "--entity", p.base.entity,
                                   "--tag", p.base.image + "-next"};
     if (!p.base.private_dir.empty()) {
@@ -992,11 +1000,58 @@ static bool build_base(Context &c)
     }
     if (!c.r.run(args))
         return false;
-    return !image_id(c.r, p.base.image + "-next").empty();
+    return !image_id(c.r, p.base.image + "-next").empty() &&
+        !image_id(c.r, p.base.image + "-next-content").empty();
+}
+
+/**
+ * @brief Gives one name of the base to the image just built for it.
+ *
+ * Run again after an interruption, it does not take the new image for the
+ * former one.
+ *
+ * @param c       The run.
+ * @param suffix  "" for the base, "-content" for the content under its code.
+ * @return true on success.
+ */
+
+static bool publish_base_name(Context &c, const std::string &suffix)
+{
+    const std::string &base = c.p().base.image;
+    const std::string id = image_id(c.r, base + "-next" + suffix);
+    if (id.empty())
+        return false;
+    if (id == image_id(c.r, base + suffix))
+        return true;
+
+    // A base that was pulled has no content image: it is its own.
+
+    const bool named = !image_id(c.r, base + suffix).empty();
+    return c.r.run({docker, "tag", named ? base + suffix : base, base + "-previous" + suffix}) &&
+        c.r.run({docker, "tag", base + "-next" + suffix, base + suffix});
+}
+
+/**
+ * @brief Gives one name of the base back to the former image.
+ *
+ * @param c       The run.
+ * @param suffix  As for publish_base_name().
+ * @return true on success, or when the name was not given yet.
+ */
+
+static bool restore_base_name(Context &c, const std::string &suffix)
+{
+    const std::string &base = c.p().base.image;
+    const std::string id = image_id(c.r, base + "-next" + suffix);
+    return id.empty() || id != image_id(c.r, base + suffix) ||
+        c.r.run({docker, "tag", base + "-previous" + suffix, base + suffix});
 }
 
 /**
  * @brief Step: gives the base just built the name of the one in use.
+ *
+ * Its content image goes with it: the next deployment lays the code on that
+ * one, and would otherwise bring the former content back.
  *
  * @param c  The run.
  * @return true on success.
@@ -1007,12 +1062,7 @@ static bool publish_base(Context &c)
     const Plan &p = c.p();
     if (p.request.operation != "rebuild_base")
         return true;
-    const std::string next = p.base.image + "-next", id = image_id(c.r, next);
-    if (id.empty())
-        return false;
-    return id == image_id(c.r, p.base.image) ||
-        (c.r.run({docker, "tag", p.base.image, p.base.image + "-previous"}) &&
-         c.r.run({docker, "tag", next, p.base.image}));
+    return publish_base_name(c, "-content") && publish_base_name(c, "");
 }
 
 /**
@@ -1027,9 +1077,7 @@ static bool restore_base(Context &c)
     const Plan &p = c.p();
     if (p.request.operation != "rebuild_base")
         return true;
-    const std::string id = image_id(c.r, p.base.image + "-next");
-    return id.empty() || id != image_id(c.r, p.base.image) ||
-        c.r.run({docker, "tag", p.base.image + "-previous", p.base.image});
+    return restore_base_name(c, "") && restore_base_name(c, "-content");
 }
 
 struct Step {

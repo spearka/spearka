@@ -167,14 +167,6 @@ private:
         }
         if (a[0] == p.work + "/source/scripts/docker/build-tiered.sh") {
             require(running || p.container.empty(), "the image is built before anything stops");
-            if (a[1] == "base") {
-                require(running || p.container.empty(), "the base is built before anything stops");
-                require(a[2] == "--base-corpora", "the corpora come from the policy");
-                bases_built++;
-                images[a[7]] = "new-base";
-                images[a[7] + "-content"] = "base-content";
-                return true;
-            }
             require(images[a[3] + "-content"] == "content", "laid on the content");
             images[a[3]] = "new";
             return true;
@@ -199,6 +191,17 @@ private:
                 require(restarted, "resumed on the new version");
                 resumed++;
             }
+            return true;
+        }
+        if (a[0] == "/usr/bin/env" && has("build-tiered.sh base")) {
+            require(running || p.container.empty(), "the base is built before anything stops");
+            require(a[1] == "SPEARKA_BIN_DIR=" + p.work + "/build/bin" &&
+                fs::exists(p.work + "/build/bin/spearka-chat"), "with the programs of the prebuild");
+            require(a[2] == p.work + "/source/scripts/docker/build-tiered.sh", "script from the copy");
+            require(a[4] == "--base-corpora", "the corpora come from the policy");
+            bases_built++;
+            images[a[9]] = "new-base";
+            images[a[9] + "-content"] = "new-base-content";
             return true;
         }
         if (a[0] == "/usr/bin/env") {
@@ -701,25 +704,101 @@ static void test_base_policy()
 }
 
 /**
+ * @brief Allows a rebuild of the base in a fixture, and asks for it.
+ *
+ * @param f  The fixture.
+ */
+
+static void allow_rebuild(Fixture &f)
+{
+    f.m.p.request.operation = "rebuild_base";
+    f.m.p.base.entity = "reds";
+    f.m.p.base.corpora = "so3";
+    f.m.p.base.checkout = f.m.p.parent + "/spearka";
+    f.m.p.base.image = "spearka:1-base";
+    f.j.plan = f.m.p;
+    f.m.images["spearka:1-base"] = "old-base";
+    f.m.images["spearka:1-base-content"] = "old-base-content";
+}
+
+/**
+ * @brief Checks both names of the base, and that no temporary one is left.
+ *
+ * @param f     The fixture.
+ * @param kind  "new" or "old".
+ * @param what  What was tried.
+ */
+
+static void check_base(Fixture &f, const std::string &kind, const std::string &what)
+{
+    require(f.m.images["spearka:1-base"] == kind + "-base", what + ": " + kind + " base");
+    require(f.m.images["spearka:1-base-content"] == kind + "-base-content",
+        what + ": " + kind + " content under it");
+    require(f.m.images.count("spearka:1-base-next") == 0 &&
+        f.m.images.count("spearka:1-base-next-content") == 0, what + ": no name left over");
+    if (kind == "new")
+        require(f.m.images["spearka:1-base-previous"] == "old-base" &&
+            f.m.images["spearka:1-base-previous-content"] == "old-base-content",
+            what + ": former base kept");
+}
+
+/**
+ * @brief The base goes with its content, through a failure and an interruption.
+ */
+
+static void test_base_names()
+{
+    static const char *const commands[] = {
+        "tag spearka:1-base-content spearka:1-base-previous-content",
+        "tag spearka:1-base-next-content spearka:1-base-content",
+        "tag spearka:1-base spearka:1-base-previous",
+        "tag spearka:1-base-next spearka:1-base",
+    };
+    for (const char *command : commands) {
+        std::string why;
+        Fixture f(IN_PLACE);
+        allow_rebuild(f);
+        f.m.fail = command;
+        require(!execute(f.j, f.m, why) && f.j.state == ROLLED_BACK, std::string("fails: ") + command);
+        check_base(f, "old", std::string("failure of ") + command);
+
+        Fixture g(IN_PLACE);
+        allow_rebuild(g);
+        g.m.kill = command;
+        bool killed = false;
+        try {
+            execute(g.j, g.m, why);
+        } catch (const Killed &) {
+            killed = true;
+        }
+        Journal again;
+        require(killed && load_journal(g.m.p.work, again), std::string("cut short: ") + command);
+        require(execute(again, g.m, why) && again.state == COMPLETE, std::string("resumed: ") + command);
+        check_base(g, "new", std::string("resume after ") + command);
+    }
+
+    // A failure after both names were given takes both back.
+
+    Fixture h(IN_PLACE);
+    allow_rebuild(h);
+    h.m.fail = "spearka-connect status";
+    std::string why;
+    require(!execute(h.j, h.m, why) && h.j.state == ROLLED_BACK, "a start that fails");
+    check_base(h, "old", "rollback after the publication");
+}
+
+/**
  * @brief A rebuild runs before anything stops, and is rolled back like the rest.
  */
 
 static void test_rebuild_base()
 {
     Fixture f(IN_PLACE);
-    f.m.p.request.operation = "rebuild_base";
-    f.j.plan.request.operation = "rebuild_base";
-    f.m.p.base.entity = "reds";
-    f.m.p.base.corpora = "so3";
-    f.m.p.base.checkout = f.m.p.parent + "/spearka";
-    f.m.p.base.image = "spearka:1-base";
-    f.j.plan.base = f.m.p.base;
-    f.m.images["spearka:1-base"] = "old-base";
-    f.m.images["spearka:1-base-content"] = "base-content";
-    f.m.images["spearka:1-base-next"] = "old-base";
+    allow_rebuild(f);
     std::string why;
     require(execute(f.j, f.m, why) && why.empty() && f.j.state == COMPLETE, "a rebuild runs");
     require(f.m.bases_built == 1, "the base was built");
+    check_base(f, "new", "a rebuild");
     require(f.m.suspended == 1 && f.m.resumed == 1, "and the sessions carried over");
 
     // Without a policy the request names an operation nothing may run.
@@ -735,16 +814,7 @@ static void test_rebuild_base()
     // rebuilds the same base and resumes on the same permission.
 
     Fixture h(IN_PLACE);
-    h.m.p.base.entity = "reds";
-    h.m.p.base.corpora = "so3";
-    h.m.p.base.checkout = h.m.p.parent + "/spearka";
-    h.m.p.base.image = "spearka:1-base";
-    h.m.p.request.operation = "rebuild_base";
-    h.j.plan.request.operation = "rebuild_base";
-    h.j.plan.base = h.m.p.base;
-    h.m.images["spearka:1-base"] = "old-base";
-    h.m.images["spearka:1-base-content"] = "base-content";
-    h.m.images["spearka:1-base-next"] = "old-base";
+    allow_rebuild(h);
     std::string why_h;
     require(execute(h.j, h.m, why_h), "a rebuild with a policy runs");
     Journal again;
@@ -1126,6 +1196,7 @@ int main()
     test_authorization();
     test_base_policy();
     test_rebuild_base();
+    test_base_names();
     test_mailbox();
     test_proposal();
     test_unprivileged_inbox();

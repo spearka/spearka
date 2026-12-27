@@ -146,8 +146,10 @@ step on real hardware.
 
 The base is built **before** anything is stopped, from the corpora and the
 knowledge the policy names, under a name of its own; it is given the name of
-the one in use only once the code is built and tested, and the former one stays
-as ``spearka-previous``. A failure at any point rolls the base back with the
+the one in use only once the code is built and tested, together with its
+content image, on which the next deployments lay the code. The former ones stay
+under the name of the base with ``-previous``. A project image already built
+keeps the base it was built on, until it is built again. A failure at any point rolls the base back with the
 rest, and the former version runs.
 
 The chat can still only write the proposal. It cannot set the policy, choose
