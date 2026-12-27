@@ -35,13 +35,31 @@ grep -q '^FROM ${SPEARKA_BUILD_BASE} AS build$' "$dockerfile" ||
 grep -q '^ARG SPEARKA_BUILD_DEPS=' "$dockerfile" ||
     fail "the dev packages must be declared as one ARG"
 
-deps="$(sed -n 's/^ARG SPEARKA_BUILD_DEPS=//p' "$dockerfile")"
+# Unquoted, ARG takes the first word for the value and the others for further
+# arguments: only a quoted list is read as one.
+
+deps="$(sed -n 's/^ARG SPEARKA_BUILD_DEPS="\(.*\)"$/\1/p' "$dockerfile")"
 for pkg in build-essential cmake pkg-config libcurl4-openssl-dev \
-        libpcre2-dev libsqlite3-dev libxml2-dev libssl-dev libgc-dev; do
+        libpcre2-dev libsqlite3-dev libxml2-dev libssl-dev libgc-dev \
+        git jq python3; do
     case " $deps " in
         *" $pkg "*) ;;
         *) fail "SPEARKA_BUILD_DEPS is missing $pkg" ;;
     esac
+done
+
+# An ARG declared ahead of FROM is empty inside the stage: without a second
+# declaration there, apt-get installs nothing and succeeds.
+
+stage="$(sed -n '/ AS build$/,/^FROM .* AS llama-build$/p' "$dockerfile")"
+grep -q '^ARG SPEARKA_BUILD_DEPS$' <<<"$stage" ||
+    fail "the build stage must name SPEARKA_BUILD_DEPS again after FROM"
+
+# The shell tests read the scripts they check from the checkout.
+
+for dir in scripts docker client; do
+    grep -q "^COPY --from=repo $dir/ /src/$dir/\$" <<<"$stage" ||
+        fail "the build stage must have $dir/, which its tests read"
 done
 
 # The build runs the tests a build stage can run, and an empty selection is

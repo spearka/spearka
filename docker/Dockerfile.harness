@@ -24,17 +24,21 @@
 # package set below, on the distribution the base names -- nothing here
 # claims a digest-locked snapshot.
 #
-# SPEARKA_BUILD_TESTS=ON registers every test of the suite. The RUN below
-# then runs the ones that need nothing this stage does not have: the shell
+# SPEARKA_BUILD_TESTS=ON registers every test of the suite. The last RUN of
+# the stage runs the ones that need nothing it does not have: the shell
 # and python tests, and the standalone maintenance component, which links
 # only the standard C++ library. The other C++ tests link the libraries the
 # runtime image carries and run on a build host that has them;
 # --no-tests=error makes an empty selection fail the build, never pass it.
 
 ARG SPEARKA_BUILD_BASE=ubuntu:24.04
-ARG SPEARKA_BUILD_DEPS=build-essential cmake pkg-config ca-certificates libcurl4-openssl-dev libpcre2-dev libsqlite3-dev libxml2-dev libssl-dev libgc-dev
+ARG SPEARKA_BUILD_DEPS="build-essential cmake pkg-config ca-certificates libcurl4-openssl-dev libpcre2-dev libsqlite3-dev libxml2-dev libssl-dev libgc-dev git jq python3"
 
 FROM ${SPEARKA_BUILD_BASE} AS build
+
+# An ARG declared ahead of FROM is empty in the stage until it is named there.
+
+ARG SPEARKA_BUILD_DEPS
 
 ENV DEBIAN_FRONTEND=noninteractive
 RUN apt-get update && apt-get install -y --no-install-recommends \
@@ -47,10 +51,17 @@ COPY --from=repo src/ /src/src/
 RUN cmake -S /src -B /build -DCMAKE_BUILD_TYPE=Release \
         -DSPEARKA_BUILD_TESTS=ON -DSPEARKA_WERROR=OFF \
     && cmake --build /build -j"$(nproc)" \
-    && ctest --test-dir /build --output-on-failure --no-tests=error \
-        -R '^(shell_|checkout_migration|client_maintenance|node_)' \
     && mkdir -p /out/opt/spearka \
     && cp -a /src/bin /out/opt/spearka/bin
+
+# The scripts the tests check come after the programs, so that a change to one
+# of them compiles nothing again.
+
+COPY --from=repo scripts/ /src/scripts/
+COPY --from=repo docker/ /src/docker/
+COPY --from=repo client/ /src/client/
+RUN ctest --test-dir /build --output-on-failure --no-tests=error \
+        -R '^(shell_|checkout_migration|client_maintenance|node_)'
 
 # llama-server, which serves the embeddings, from the llama.cpp revision the
 # runtime manifest pins. CPU only and for any CPU of the architecture: the
