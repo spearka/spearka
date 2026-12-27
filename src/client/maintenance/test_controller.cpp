@@ -32,6 +32,11 @@ static void require(bool ok, const std::string &description)
 
 struct Killed {};
 
+// How the machine is laid out: the names before the migration, the present
+// ones with a candidate worktree, or the commit on a branch of the checkout.
+
+enum Layout { FORMER, RENAMED, IN_PLACE };
+
 // The machine: directories are real, what git, docker and the launcher would
 // do to it is simulated. "fail" makes one command fail, "kill" ends the
 // controller right after one.
@@ -109,8 +114,8 @@ private:
             else if (has("rev-parse HEAD"))
                 *out = (main ? head : new_commit) + "\n";
             else if (has("symbolic-ref"))
-                *out = "main\n";
-            else if (has("merge --ff-only") || has("reset --keep"))
+                *out = p.branch + "\n";
+            else if (has("merge --ff-only") || has("reset --keep") || has("switch --quiet --detach"))
                 head = a.back();
             return true;
         }
@@ -202,10 +207,13 @@ struct Fixture {
 
     /**
      * @brief Makes a machine that runs the former version.
+     *
+     * @param layout  How it is laid out.
      */
 
-    explicit Fixture(bool renamed = false)
+    explicit Fixture(Layout layout = FORMER)
     {
+        const bool renamed = layout != FORMER;
         char tmp[] = "/tmp/spearka-maintenance-test-XXXXXX";
         require(mkdtemp(tmp) != nullptr, "create fixture");
         top = fs::canonical(tmp);
@@ -218,7 +226,14 @@ struct Fixture {
             fs::rename(parent + "/spear", parent + "/spearka");
             fs::create_directory_symlink("spearka", parent + "/spear");
         }
-        m.p = {parent, parent + "/candidate", id, {new_commit, false}, !renamed, top + "/work", ""};
+        m.p = {parent, parent + "/candidate", id, {new_commit, false}, "main", "", !renamed,
+               top + "/work", ""};
+        if (layout == IN_PLACE) {
+            m.p.candidate = "";
+            m.p.branch = "develop";
+            m.p.deployed = old_commit;
+            m.head = new_commit;
+        }
         m.mounts = parent + (renamed ? "/spearka" : "/spear") + "|/opt/llm/spear\n" + parent + "|/opt/llm\n" +
             parent + "/spear-state|/state\n";
         j = {m.p, old_commit, RUNNING, "copy source"};
@@ -256,6 +271,7 @@ struct Fixture {
         require(text_of(now + "/bin/spearka-chat") == "new", what + ": new binary");
         require(text_of(now + "/build-maintenance-previous-aaaaaaaaaaaa/spearka-chat") == "old",
             what + ": former binary kept");
+        require(load_deployed(m.p) == new_commit, what + ": recorded as deployed");
     }
 
     /**
@@ -269,7 +285,11 @@ struct Fixture {
         const std::string now = m.p.parent + (m.p.rename ? "/spear" : "/spearka");
         require(fs::exists(m.p.parent + "/spearka") != m.p.rename && !fs::is_symlink(now),
             what + ": names as before");
-        require(m.head == old_commit, what + ": main back");
+
+        // In place nothing moves while the former container runs.
+
+        const bool untouched = m.p.candidate.empty() && m.running;
+        require(m.head == (untouched ? new_commit : old_commit), what + ": source back");
         require(text_of(now + "/bin/spearka-chat") == "old", what + ": former binary back");
         require(m.running || m.restarted, what + ": former version runs");
     }
@@ -307,7 +327,18 @@ static void test_preflight()
     f.m.mounts = f.m.p.parent + "/spear|/opt/llm/spear\n";
     require(!f.allowed(), "a container without the state");
 
-    Fixture g(true);
+    Fixture h(IN_PLACE);
+    require(h.allowed(), "the branch of the checkout");
+    h.m.p.deployed = "";
+    require(!h.allowed(), "nothing known to go back to");
+    h.m.p.deployed = old_commit;
+    h.m.head = old_commit;
+    require(!h.allowed(), "a branch on another commit");
+    h.m.head = new_commit;
+    h.m.dirty = true;
+    require(!h.allowed(), "work that is not committed");
+
+    Fixture g(RENAMED);
     require(g.allowed(), "directories renamed already");
     g.m.p.request.include_data = true;
     require(!g.allowed(), "no data to rename any more");
@@ -316,12 +347,12 @@ static void test_preflight()
 /**
  * @brief A run without incident.
  *
- * @param renamed  The directories have their present names already.
+ * @param layout  How the machine is laid out.
  */
 
-static void test_success(bool renamed)
+static void test_success(Layout layout)
 {
-    Fixture f(renamed);
+    Fixture f(layout);
     std::string why;
     require(execute(f.j, f.m, why) && why.empty() && f.j.state == COMPLETE, "full run");
     f.check_new("full run");
@@ -331,17 +362,18 @@ static void test_success(bool renamed)
 /**
  * @brief A failure of each command leaves the former version running.
  *
- * @param renamed  The directories have their present names already.
+ * @param layout  How the machine is laid out.
  */
 
-static void test_failures(bool renamed)
+static void test_failures(Layout layout)
 {
     for (const char *command : {"clone", "ctest --test-dir WORK", "suspend", "docker stop", "--apply",
                                 "merge --ff-only", "ctest --test-dir CHECKOUT",
                                 "--attach spearka-connect start", "--attach spearka-connect status"}) {
-        Fixture f(renamed);
+        Fixture f(layout);
         std::string why, fail = command;
-        if (renamed && fail == "--apply")
+        if ((layout != FORMER && fail == "--apply") ||
+            (layout == IN_PLACE && fail == "merge --ff-only"))
             continue;
         if (auto at = fail.find("WORK"); at != std::string::npos)
             fail.replace(at, 4, f.m.p.work);
@@ -356,7 +388,7 @@ static void test_failures(bool renamed)
             fail + ": sessions continue on the former version");
     }
 
-    Fixture f(renamed);
+    Fixture f(layout);
     std::string why;
     f.m.fail = "bridge resume";
     require(execute(f.j, f.m, why) && !why.empty() && f.j.state == COMPLETE, "sessions left behind");
@@ -366,18 +398,20 @@ static void test_failures(bool renamed)
 /**
  * @brief Cut short after any command, a run ends as if it had not been.
  *
- * @param renamed  The directories have their present names already.
+ * @param layout  How the machine is laid out.
  */
 
-static void test_interruptions(bool renamed)
+static void test_interruptions(Layout layout)
 {
     for (const char *command : {"clone", "migration", "--build", "suspend", "connect stop", "docker stop",
                                 "--apply", "merge --ff-only", "ctest", "connect start",
                                 "connect status", "bridge resume"}) {
-        Fixture f(renamed);
+        Fixture f(layout);
         std::string why;
         bool killed = false;
-        if (renamed && (std::string(command) == "migration" || std::string(command) == "--apply"))
+        const std::string name = command;
+        if ((layout != FORMER && (name == "migration" || name == "--apply")) ||
+            (layout == IN_PLACE && name == "merge --ff-only"))
             continue;
         f.m.kill = command;
         if (f.m.kill == "migration")
@@ -394,10 +428,12 @@ static void test_interruptions(bool renamed)
         f.check_new(command);
     }
 
-    for (const char *command : {"--stop", "reset --keep", "--rollback", "RESTART"}) {
-        if (renamed && std::string(command) == "--rollback")
+    for (const char *command : {"--stop", "reset --keep", "switch --quiet", "--rollback", "RESTART"}) {
+        const std::string name = command;
+        if ((layout != FORMER && name == "--rollback") ||
+            name == (layout == IN_PLACE ? "reset --keep" : "switch --quiet"))
             continue;
-        Fixture f(renamed);
+        Fixture f(layout);
         std::string why;
         f.m.fail = "--attach spearka-connect status";
         f.m.kill = command;
@@ -459,13 +495,18 @@ int main()
     require(!parse_request(wire + "\n", r), "reject trailing data");
     require(!parse_request("SPEARKA-MAINTENANCE/2\n", r), "reject version");
     require(format_request({"main", false}).empty(), "reject branch names");
-    Plan invalid{"/opt/llm", "/opt/llm/../candidate", id, original, false, "", ""};
+    Plan invalid{"/opt/llm", "/opt/llm/../candidate", id, original, "main", "", false, "", ""};
     require(!validate_plan(invalid), "reject path traversal");
+    invalid.candidate = "";
+    invalid.branch = "--orphan";
+    require(!validate_plan(invalid), "reject an option as a branch");
+    invalid.branch = "develop";
+    require(validate_plan(invalid), "a branch in place");
     test_preflight();
-    for (bool renamed : {false, true}) {
-        test_success(renamed);
-        test_failures(renamed);
-        test_interruptions(renamed);
+    for (Layout layout : {FORMER, RENAMED, IN_PLACE}) {
+        test_success(layout);
+        test_failures(layout);
+        test_interruptions(layout);
     }
     test_authorization();
     std::puts("Maintenance controller fixture: OK");

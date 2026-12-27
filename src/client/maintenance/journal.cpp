@@ -15,6 +15,7 @@ namespace fs = std::filesystem;
 
 static const char *journal_header = "SPEARKA-JOURNAL/1";
 static const char *authorization_header = "SPEARKA-AUTHORIZATION/1";
+static const char *deployed_header = "SPEARKA-DEPLOYED/1";
 
 /**
  * @brief Replaces a file as a whole, and returns once it would survive a power cut.
@@ -87,13 +88,14 @@ static bool read_file(const std::string &path, std::string &text)
  * @brief Writes a plan as the lines both files share.
  *
  * @param p         The plan.
- * @param previous  The commit main is on.
+ * @param previous  The commit that is deployed.
  * @return The lines.
  */
 
 static std::string plan_fields(const Plan &p, const std::string &previous)
 {
-    return "parent=" + p.parent + "\ncandidate=" + p.candidate + "\ncontainer=" + p.container +
+    return "parent=" + p.parent + "\ncandidate=" + p.candidate + "\nbranch=" + p.branch +
+        "\ncontainer=" + p.container +
         "\ncommit=" + p.request.commit + "\ninclude_data=" +
         (p.request.include_data ? "1" : "0") + "\nrename=" +
         (p.rename ? "1" : "0") + "\nprevious=" + previous + "\n";
@@ -150,10 +152,12 @@ bool load_journal(const std::string &work, Journal &j)
     std::string text;
     std::map<std::string, std::string> f;
     if (!read_file(work + "/journal", text) || !parse_fields(text, journal_header, f) ||
-        f.size() != 9)
+        f.size() != 10)
         return false;
     j.plan.parent = f["parent"];
     j.plan.candidate = f["candidate"];
+    j.plan.branch = f["branch"];
+    j.plan.deployed = f["previous"];
     j.plan.container = f["container"];
     j.plan.request.commit = f["commit"];
     j.plan.request.include_data = f["include_data"] == "1";
@@ -167,10 +171,42 @@ bool load_journal(const std::string &work, Journal &j)
 }
 
 /**
+ * @brief Remembers the commit that was deployed.
+ *
+ * @param p  The plan that was applied.
+ * @return true on success.
+ */
+
+bool save_deployed(const Plan &p)
+{
+    return write_file((fs::path(p.work).parent_path() / "deployed").string(),
+        std::string(deployed_header) + "\nparent=" + p.parent + "\ncommit=" +
+        p.request.commit + "\n");
+}
+
+/**
+ * @brief Gives the commit that is deployed.
+ *
+ * @param p  A plan for the same directory.
+ * @return The commit; "" when none was recorded.
+ */
+
+std::string load_deployed(const Plan &p)
+{
+    std::string text;
+    std::map<std::string, std::string> f;
+    if (!read_file((fs::path(p.work).parent_path() / "deployed").string(), text) ||
+        !parse_fields(text, deployed_header, f) || f["parent"] != p.parent ||
+        !valid_commit(f["commit"]))
+        return "";
+    return f["commit"];
+}
+
+/**
  * @brief Allows one plan to be applied once without a question.
  *
  * @param p         The plan.
- * @param previous  The commit main is on.
+ * @param previous  The commit that is deployed.
  * @param expires   When it ends, in seconds since the epoch.
  * @return true on success.
  */
@@ -185,7 +221,7 @@ bool save_authorization(const Plan &p, const std::string &previous, long long ex
  * @brief Uses up the authorization of a plan.
  *
  * @param p         The plan.
- * @param previous  The commit main is on.
+ * @param previous  The commit that is deployed.
  * @param now       The time, in seconds since the epoch.
  * @param why       Receives the reason of a refusal.
  * @return true when it covers this plan; it is then spent.
@@ -203,7 +239,7 @@ bool take_authorization(const Plan &p, const std::string &previous, long long no
     const std::string expected = std::string(authorization_header) + "\n" +
         plan_fields(p, previous) + "expires=";
     if (!text.starts_with(expected)) {
-        why = "the authorization is for another plan, or main has moved since";
+        why = "the authorization is for another plan, or the version deployed has changed since";
         return false;
     }
     std::istringstream rest(text.substr(expected.size()));

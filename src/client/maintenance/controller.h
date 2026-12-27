@@ -13,6 +13,12 @@ struct Plan {
     std::string container;
     Request request;
 
+    // Without a candidate the commit is the head of this branch, in the
+    // checkout itself, and "deployed" is the commit its binaries are from.
+
+    std::string branch = "main";
+    std::string deployed;
+
     // The directories still have their former names.
 
     bool rename = false;
@@ -85,11 +91,29 @@ bool validate_plan(const Plan &plan);
 bool needs_rename(const std::string &parent);
 
 /**
+ * @brief Remembers the commit that was deployed.
+ *
+ * @param plan  The plan that was applied.
+ * @return true on success.
+ */
+
+bool save_deployed(const Plan &plan);
+
+/**
+ * @brief Gives the commit that is deployed.
+ *
+ * @param plan  A plan for the same directory.
+ * @return The commit; "" when none was recorded.
+ */
+
+std::string load_deployed(const Plan &plan);
+
+/**
  * @brief Checks that a plan may be applied, without changing anything.
  *
  * @param plan      The plan.
  * @param runner    Runs git and docker.
- * @param previous  Receives the commit main is on.
+ * @param previous  Receives the commit that is deployed.
  * @param why       Receives the reason of a refusal.
  * @return true when it may.
  */
@@ -133,7 +157,7 @@ bool load_journal(const std::string &work, Journal &journal);
  * @brief Allows one plan to be applied once without a question.
  *
  * @param plan      The plan.
- * @param previous  The commit main is on.
+ * @param previous  The commit that is deployed.
  * @param expires   When it ends, in seconds since the epoch.
  * @return true on success.
  */
@@ -144,7 +168,7 @@ bool save_authorization(const Plan &plan, const std::string &previous, long long
  * @brief Uses up the authorization of a plan.
  *
  * @param plan      The plan.
- * @param previous  The commit main is on.
+ * @param previous  The commit that is deployed.
  * @param now       The time, in seconds since the epoch.
  * @param why       Receives the reason of a refusal.
  * @return true when it covers this plan; it is then spent.

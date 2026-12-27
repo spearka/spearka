@@ -43,9 +43,13 @@ bool path_ok(const std::string &s)
 
 bool validate_plan(const Plan &p)
 {
-    return path_ok(p.parent) && path_ok(p.candidate) &&
+    const bool sibling = path_ok(p.candidate) &&
         fs::path(p.candidate).parent_path() == fs::path(p.parent) &&
-        p.candidate != p.parent + "/spear" && p.candidate != p.parent + "/spearka" &&
+        p.candidate != p.parent + "/spear" && p.candidate != p.parent + "/spearka";
+    return path_ok(p.parent) && (p.candidate.empty() ? !p.rename : sibling) &&
+        !p.branch.empty() && p.branch[0] != '-' &&
+        p.branch.find_first_not_of("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz"
+                                   "0123456789._/-") == std::string::npos &&
         valid_commit(p.request.commit) &&
         (p.container.empty() || (p.container.size() == 64 && valid_commit(p.container)));
 }
@@ -337,7 +341,7 @@ bool needs_rename(const std::string &parent)
  *
  * @param p         The plan.
  * @param r         Runs git and docker.
- * @param previous  Receives the commit main is on.
+ * @param previous  Receives the commit that is deployed.
  * @param why       Receives the reason of a refusal.
  * @return true when it may.
  */
@@ -366,23 +370,34 @@ bool preflight(const Plan &p, Runner &r, std::string &previous, std::string &why
         why = old + " is not a plain directory";
         return false;
     }
-    if (fs::canonical(p.candidate, ec) != p.candidate || ec) {
+    if (!p.candidate.empty() && (fs::canonical(p.candidate, ec) != p.candidate || ec)) {
         why = p.candidate + " is not a plain directory";
         return false;
     }
     std::string head, branch;
     if (!git_clean(r, old, previous) ||
         !r.run({git, "-C", old, "symbolic-ref", "--short", "HEAD"}, &branch) ||
-        branch != "main\n") {
-        why = old + " is not a clean checkout of main";
+        branch != p.branch + "\n") {
+        why = old + " is not a clean checkout of " + p.branch;
         return false;
     }
-    if (!git_clean(r, p.candidate, head) || head != p.request.commit) {
+    if (p.candidate.empty()) {
+        head = previous;
+        previous = p.deployed;
+        if (head != p.request.commit) {
+            why = p.branch + " is not on the commit";
+            return false;
+        }
+        if (!valid_commit(previous)) {
+            why = "the commit that is deployed is not known: name it with --previous";
+            return false;
+        }
+    } else if (!git_clean(r, p.candidate, head) || head != p.request.commit) {
         why = p.candidate + " is not a clean checkout of the commit";
         return false;
     }
     if (!r.run({git, "-C", old, "merge-base", "--is-ancestor", previous, head})) {
-        why = "the commit does not descend from main";
+        why = "the commit does not descend from the one that is deployed";
         return false;
     }
     return check_containers(p, r, p.container, why);
@@ -472,8 +487,8 @@ static bool copy_source(Context &c)
 
         // A worktree may be on a commit no branch holds.
 
-        c.r.run({git, "-C", c.source(), "fetch", "--quiet", "--no-tags", c.p().candidate,
-                 "HEAD"}) &&
+        c.r.run({git, "-C", c.source(), "fetch", "--quiet", "--no-tags",
+                 c.p().candidate.empty() ? c.checkout() : c.p().candidate, "HEAD"}) &&
         c.r.run({git, "-C", c.source(), "checkout", "--quiet", "--detach",
                  c.p().request.commit}) &&
         git_clean(c.r, c.source(), head) && head == c.p().request.commit;
@@ -534,7 +549,7 @@ static bool revalidate(Context &c)
     if (!preflight(c.p(), c.r, head, c.why))
         return false;
     if (head != c.j.previous)
-        c.why = "main has moved";
+        c.why = "the version deployed has changed";
     return head == c.j.previous;
 }
 
@@ -621,6 +636,9 @@ static bool rename_directories(Context &c)
 
 /**
  * @brief Step: moves main to the commit.
+ *
+ * In place it is there already: the sessions may have worked until they were
+ * suspended, and what they left must be the commit and nothing else.
  *
  * @param c  The run.
  * @return true on success.
@@ -806,7 +824,10 @@ static bool restore_binaries(Context &c)
 }
 
 /**
- * @brief Puts main back on its former commit.
+ * @brief Puts the checkout back on the former commit.
+ *
+ * In place the branch is left alone, with the work it holds: the checkout is
+ * detached from it.
  *
  * @param c  The run.
  * @return true on success.
@@ -821,8 +842,10 @@ static bool restore_main(Context &c)
     if (head == c.j.previous)
         return true;
 
-    // --keep refuses rather than lose a local change.
+    // Either refuses rather than lose a local change.
 
+    if (c.p().candidate.empty())
+        return c.r.run({git, "-C", at, "switch", "--quiet", "--detach", c.j.previous});
     return head == c.p().request.commit &&
         c.r.run({git, "-C", at, "reset", "--keep", c.j.previous});
 }
@@ -838,18 +861,23 @@ static bool restore_main(Context &c)
 
 static bool roll_back(Context &c)
 {
-    bool started = step_of(c.j.step) >= step_of("start");
-    if (started && !launcher(c, {"--stop"})) {
+    if (step_of(c.j.step) >= step_of("start") && !launcher(c, {"--stop"})) {
         c.why = "the new container does not stop";
         return false;
     }
-    if (step_of(c.j.step) >= step_of("rename directories")) {
+    bool running = false;
+    if (!c.p().container.empty() && !is_running(c.r, c.p().container, running))
+        return false;
+
+    // While the former container runs, nothing was changed under it yet.
+
+    if (!running) {
         if (!restore_binaries(c)) {
             c.why = "the former binaries are not back";
             return false;
         }
         if (!restore_main(c)) {
-            c.why = "main is not back on its former commit";
+            c.why = "the checkout is not back on its former commit";
             return false;
         }
         std::error_code ec;
@@ -861,9 +889,6 @@ static bool roll_back(Context &c)
     }
     if (c.p().container.empty())
         return true;
-    bool running = false;
-    if (!is_running(c.r, c.p().container, running))
-        return false;
     if (!running && !start(c)) {
         c.why = "the former version is back in place, but does not start";
         return false;
@@ -917,6 +942,11 @@ bool execute(Journal &j, Runner &r, std::string &why)
             cause = std::string(steps[i].name) + (c.why.empty() ? " failed" : ": " + c.why);
             break;
         }
+        if (cause.empty() || j.step == "resume sessions") {
+            if (!save_deployed(j.plan))
+                std::fputs("The commit deployed is not recorded: name it with --previous next time.\n",
+                           stderr);
+        }
         if (cause.empty()) {
             j.state = COMPLETE;
             return save_journal(j);
@@ -949,6 +979,9 @@ bool execute(Journal &j, Runner &r, std::string &why)
     j.state = ROLLED_BACK;
     save_journal(j);
     why = cause + (cause.empty() ? "" : "; ") + "the former version is back";
+    if (j.plan.candidate.empty())
+        why += "; when the checkout is detached, \"git switch " + j.plan.branch +
+            "\" returns to the work";
     return false;
 }
 

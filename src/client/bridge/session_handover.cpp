@@ -488,7 +488,8 @@ static char *resume_message(const char *former, const char *request, const char 
 {
 	const char *what = rolled_back ?
 		sp_fmt("The deployment of the SPEARKA harness at commit %s failed and the former "
-		       "version is back.", commit) :
+		       "version is back. The checkout may be detached on the former commit: the "
+		       "work is on its branch.", commit) :
 		sp_fmt("The SPEARKA harness was redeployed at commit %s.", commit);
 
 	return sp_fmt("%s Session %s was interrupted for it while it worked on the request below; "

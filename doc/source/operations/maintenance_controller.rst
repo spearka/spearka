@@ -4,10 +4,11 @@ Maintenance Controller
 ======================
 
 The Maintenance Controller redeploys SPEARKA from outside the container it
-runs in: it updates ``main`` to one reviewed commit, rebuilds, restarts the
-container with its bridge and tunnel, and lets the sessions continue. Where
-the directories still have their ``spear*`` names, it renames them on the way;
-where they are renamed, that step is left out. It is a host program in C++20, under
+runs in: it builds one reviewed commit, restarts the container with its bridge
+and tunnel, and lets the sessions continue. The commit is the head of the
+working branch, ``develop``, in the checkout itself. It can also come from a
+candidate worktree, to which ``main`` is then moved; that form also renames
+directories that still have their ``spear*`` names. It is a host program in C++20, under
 ``src/client/maintenance``. It is not a privileged helper, a network service,
 a shell or a remote-execution tool.
 
@@ -42,17 +43,25 @@ Build it from the reviewed commit, outside of any mounted directory::
     cmake -S src/client/maintenance -B ~/.local/state/spearka-maintenance-build
     cmake --build ~/.local/state/spearka-maintenance-build -j 4
 
-Back up the directories, then read the plan, which changes nothing::
+Commit the work on ``develop``, then read the plan, which changes nothing::
 
-    spearka-maintenance plan \
-      --parent /opt/llm --candidate /opt/llm/WORKTREE \
-      --commit FULL_REVIEWED_GIT_COMMIT --container FULL_CONTAINER_ID
+    cd /opt/llm
+    A="--parent /opt/llm --commit $(git -C spearka rev-parse develop)"
+    C=$(docker ps -q --no-trunc --filter volume=/opt/llm/spearka-state)
+    spearka-maintenance plan $A ${C:+--container $C}
 
-``docker ps --no-trunc`` gives the identifier. The container must bind the
-checkout and the state directory of the parent; no other running container may
-use the directories. Without ``--container``, all of them must be stopped
-already. ``--include-data`` renames the state and image directories too, and
-goes with the renaming only.
+``--branch NAME`` names another branch. The checkout must be on it, clean, and
+the commit must descend from the one that is deployed, which the controller
+records at the end of each run. The first time, name it with ``--previous
+COMMIT``.
+
+The container must bind the checkout and the state directory of the parent; no
+other running container may use the directories. Without ``--container``, all
+of them must be stopped already.
+
+With ``--candidate WORKTREE``, a clean worktree beside the checkout holds the
+commit and the checkout is on ``main``. ``--include-data`` renames the state
+and image directories too, and goes with the renaming only.
 
 ``apply`` with the same options asks for one confirmation, then runs to the
 end. To run without a question or a terminal, authorize the plan beforehand::
@@ -61,7 +70,7 @@ end. To run without a question or a terminal, authorize the plan beforehand::
     spearka-maintenance apply ... --preauthorized
 
 An authorization serves once, for the same options, the same container and the
-same commit of ``main``, for 24 hours unless told otherwise.
+same version deployed, for 24 hours unless told otherwise.
 
 The container is stopped: run the controller from another terminal than the
 one of the container, and close the other jobs that use the directories.
@@ -76,9 +85,10 @@ What it does
    put in a checkpoint (``CheckpointManager``).
 #. Stop the bridge, the tunnel and the container, and check that no container
    uses the directories.
-#. Rename with ``scripts/rename-checkouts.py`` (see
-   :ref:`checkout_migration`), fast-forward ``main``, build and test, publish
-   the binaries.
+#. Check that the checkout is still the commit and nothing else, build and
+   test, publish the binaries. With a candidate, rename first with
+   ``scripts/rename-checkouts.py`` where it is still to do (see
+   :ref:`checkout_migration`), and fast-forward ``main``.
 #. Start a background container of the parent directory with its bridge and
    tunnel (``spearka --attach spearka-connect start``), and check their status.
    The launcher used is the one of the commit, also for a rollback.
@@ -98,8 +108,10 @@ Rollback and resume
 
 A failure from the second stage on is rolled back: the new container is
 stopped, the former binaries, commit and names are put back, the former
-version is started and its sessions continue. ``git reset --keep`` is used,
-which refuses rather than lose a local change; no file is deleted from a
+version is started and its sessions continue. The working branch is never
+moved: the checkout is detached on the former commit, and ``git switch
+develop`` returns to the work. With a candidate, ``main`` goes back with ``git
+reset --keep``. Both refuse rather than lose a local change; no file is deleted from a
 checkout, and what is in the way is renamed ``*.aside-TIME``. A session left
 behind does not cause a rollback: the exit status is then 3.
 

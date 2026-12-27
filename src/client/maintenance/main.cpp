@@ -133,11 +133,15 @@ static bool read_request(const std::string &path, Request &request)
 static int usage()
 {
     std::fputs("spearka-maintenance request FULL_COMMIT [--include-data]\n"
-        "spearka-maintenance plan|authorize|apply --parent ABS --candidate ABS --commit FULL_COMMIT\n"
+        "spearka-maintenance plan|authorize|apply --parent ABS --commit FULL_COMMIT\n"
+        "    [--branch NAME] [--previous FULL_COMMIT] | --candidate ABS\n"
         "    [--include-data] [--container FULL_CONTAINER_ID] [--request FILE]\n"
         "    authorize: [--hours N]     how long apply --preauthorized may use it (default 24)\n"
         "    apply:     [--preauthorized]  no question asked, no terminal needed\n"
         "spearka-maintenance resume|status --commit FULL_COMMIT\n"
+        "The commit is the head of the branch (default develop) in the checkout, or that\n"
+        "of a candidate worktree, to which main is then moved. --previous names the\n"
+        "commit that is deployed, when no run of this program recorded it.\n"
         "Without --container, all affected containers must already be stopped.\n"
         "The journal, the authorizations and the copy that is built are kept under\n"
         "~/.local/state/spearka-maintenance, which no container may mount.\n", stderr);
@@ -295,7 +299,7 @@ int main(int argc, char **argv)
     if (!known && action != "plan" && action != "authorize" && action != "apply")
         return usage();
     Plan plan;
-    std::string request_file, hours;
+    std::string request_file, hours, branch, deployed;
     bool preauthorized = false;
     for (int i = 2; i < argc; ++i) {
         std::string opt(argv[i]);
@@ -313,6 +317,8 @@ int main(int argc, char **argv)
             if (opt == "--parent") field = &plan.parent;
             if (opt == "--candidate") field = &plan.candidate;
             if (opt == "--container") field = &plan.container;
+            if (opt == "--branch") field = &branch;
+            if (opt == "--previous") field = &deployed;
             if (opt == "--request") field = &request_file;
         }
         if (opt == "--hours" && action == "authorize") field = &hours;
@@ -320,7 +326,12 @@ int main(int argc, char **argv)
             return usage();
         *field = argv[++i];
     }
-    if (!valid_commit(plan.request.commit) || (!known && !validate_plan(plan)))
+    if (!plan.candidate.empty() && !(branch.empty() && deployed.empty()))
+        return usage();
+    if (plan.candidate.empty())
+        plan.branch = branch.empty() ? "develop" : branch;
+    if (!valid_commit(plan.request.commit) || (!known && !validate_plan(plan)) ||
+        (!deployed.empty() && !valid_commit(deployed)))
         return usage();
     if (hours.empty())
         hours = "24";
@@ -390,19 +401,33 @@ int main(int argc, char **argv)
     HostRunner runner;
     std::string previous, why;
     plan.rename = needs_rename(plan.parent);
+    plan.deployed = load_deployed(plan);
+    if (plan.deployed.empty())
+        plan.deployed = deployed;
+    if (!deployed.empty() && deployed != plan.deployed) {
+        std::fprintf(stderr, "--previous is not the commit recorded as deployed, %s.\n",
+            plan.deployed.c_str());
+        return 1;
+    }
+    if (plan.rename && plan.candidate.empty()) {
+        std::fputs("The directories still have their former names: the renaming needs --candidate.\n",
+                   stderr);
+        return 1;
+    }
     if (chdir(plan.parent.c_str()) != 0 || !preflight(plan, runner, previous, why)) {
         std::fprintf(stderr, "Preflight refused: %s.\n", why.c_str());
         return 1;
     }
     std::fprintf(stderr, "Plan: %s %s\n"
-        "  candidate: %s\n  previous:  %s\n  approved:  %s\n"
+        "  from:      %s\n  previous:  %s\n  approved:  %s\n"
         "  data directories: %s\n  container: %s\n"
-        "  copy; build/test; suspend sessions; stop; %sfast-forward; build/test;\n"
+        "  copy; build/test; suspend sessions; stop; %s%sbuild/test;\n"
         "  publish; start/status; resume sessions. A failure after the stop is rolled back.\n",
-        plan.rename ? "rename and redeploy" : "redeploy", plan.parent.c_str(), plan.candidate.c_str(), previous.c_str(),
+        plan.rename ? "rename and redeploy" : "redeploy", plan.parent.c_str(),
+        plan.candidate.empty() ? ("branch " + plan.branch).c_str() : plan.candidate.c_str(), previous.c_str(),
         plan.request.commit.c_str(), plan.request.include_data ? "renamed too" : "left as they are",
         plan.container.empty() ? "already offline" : plan.container.c_str(),
-        plan.rename ? "rename; " : "");
+        plan.rename ? "rename; " : "", plan.candidate.empty() ? "" : "fast-forward; ");
     if (action == "plan")
         return 0;
     if (!private_directory(plan.work)) {
