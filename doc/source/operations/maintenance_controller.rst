@@ -142,6 +142,28 @@ rest, and the former version runs.
 The chat can still only write the proposal. It cannot set the policy, choose
 the corpora, the entity or the directories, or run any of this.
 
+The unprivileged inbox
+----------------------
+
+The chat writes a proposal with ``propose``, on a channel it cannot make
+privileged::
+
+    spearka-maintenance propose [--rebuild-base] FULL_COMMIT
+
+It prints one proposal of a closed operation, ``redeploy`` (the default, what
+every version reads) or ``rebuild_base``. The operator drops it into
+``~/.local/state/spearka-maintenance/proposal``, the inbox no container reaches.
+
+The automatic run (``auto run``) reads the inbox before the mailbox. A proposal
+is taken when it is exactly one proposal, names exactly the head of the branch,
+and, for a rebuild, is covered by a whole policy of the host read again then. A
+proposal that is refused — malformed, naming another commit, a rebuild with no
+policy — stops the run and deploys nothing; a proposal that is taken only names
+what is asked for, and a rebuild still runs against the policy of the host. A
+proposal is never a permission: it confers no authorisation, and the host
+policy, the corpora and the directories stay the operator's alone. Every
+proposal, taken or refused, is moved aside, so it is read once.
+
 Step by step
 ------------
 
