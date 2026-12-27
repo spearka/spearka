@@ -616,16 +616,20 @@ enum execution_mode session_workspace_execution_mode_from_argv(const Strv *argv)
 }
 
 /**
- * @brief Applies the capability restriction flag, `--no-network`.
+ * @brief Applies operator SSH targets and the capability restriction flag, `--no-network`.
  *
  * @param argv  Program arguments.
- * @return The default capability policy, without the network when asked.
+ * @return The launch-time capability policy, without the network when asked.
  */
 
 CapabilityPolicy *session_workspace_capability_policy_from_argv(const Strv *argv)
 {
 	CapabilityPolicy *policy =
 		(CapabilityPolicy *)tool_primitives_default_capability_policy();
+	const char *targets = getenv("SPEARKA_SSH_TARGETS");
+
+	if (!sp_empty(targets))
+		policy = policy->with_ssh_targets(sp_split(targets, ","));
 
 	if (argv && argv->contains("--no-network"))
 		policy = policy->without_network();
@@ -750,16 +754,17 @@ const char *session_workspace_outside_read(const char *path)
  *
  * @param prompt     The question.
  * @param safe_asks  Safe mode asks too, instead of refusing.
+ * @param force      Require an actual answer even in AUTO.
  * @return True when approved.
  */
 
-static bool confirm(const char *prompt, bool safe_asks)
+static bool confirm(const char *prompt, bool safe_asks, bool force = false)
 {
 	const char *last;
 	char *answer;
 	int64_t n;
 
-	if (st.execution_mode == EXECUTION_MODE_AUTO) {
+	if (st.execution_mode == EXECUTION_MODE_AUTO && !force) {
 		printf("  %s " C_DIM "— auto-accepted (bypass permissions)" C_RST "\n", prompt);
 
 		return true;
@@ -772,7 +777,7 @@ static bool confirm(const char *prompt, bool safe_asks)
 		return event_stream_confirm(prompt);
 
 	printf("  %s\n", prompt);
-	printf("  " C_ACCENT "❯" C_RST " 1. Yes " C_DIM "(Enter)" C_RST "\n");
+	printf("  " C_ACCENT "❯" C_RST " 1. Yes %s\n", force ? "" : C_DIM "(Enter)" C_RST);
 	printf("    2. No\n");
 	answer = sp_term_input("  ");
 
@@ -794,7 +799,7 @@ static bool confirm(const char *prompt, bool safe_asks)
 	    sp_term_history_remove(n - 1) < 0)
 		sp_err_clear();
 
-	return sp_streq(answer, "") || sp_streq(answer, "1") || sp_streq(answer, "o") ||
+	return (!force && sp_streq(answer, "")) || sp_streq(answer, "1") || sp_streq(answer, "o") ||
 	       sp_streq(answer, "oui") || sp_streq(answer, "y") || sp_streq(answer, "yes");
 }
 
@@ -843,6 +848,19 @@ bool session_workspace_confirm_remote_write(const char *prompt)
 static bool approve_cb(void *ctx, const char *prompt)
 {
 	return session_workspace_confirm(prompt);
+}
+
+/**
+ * @brief Asks for explicit approval of a remote SSH command, also in AUTO.
+ *
+ * @param ctx     Unused.
+ * @param prompt  The question.
+ * @return The operator's answer.
+ */
+
+static bool approve_ssh_cb(void *ctx, const char *prompt)
+{
+	return confirm(prompt, false, true);
 }
 
 /**
@@ -2167,7 +2185,7 @@ session_workspace_run_cmd_result(const char *cmd,
 	ToolResult *result;
 	const char *exec_cmd, *cwd, *start_bind = NULL, *recognised, *base_cwd, *kind, *reason;
 	enum execution_mode mode;
-	bool read_only_test = false, builds;
+	bool read_only_test = false, builds, ssh;
 
 	ensure_init();
 
@@ -2211,8 +2229,9 @@ session_workspace_run_cmd_result(const char *cmd,
 		assessment = st.command_policy->with_host_reads(assessment, reads);
 	}
 
-	authorization = st.command_policy->authorize(assessment, mode, approve_cb,
-						 NULL);
+	ssh = Set::has(assessment->required_capabilities, cap(TOOL_PRIMITIVES_CAPABILITY_SSH));
+	authorization = st.command_policy->authorize(assessment, mode,
+						 ssh ? approve_ssh_cb : approve_cb, NULL);
 
 	if (!authorization)
 		return NULL;
@@ -2250,10 +2269,11 @@ session_workspace_run_cmd_result(const char *cmd,
 	 * under the session's own mode.
 	 */
 
-	if (!authorization->allowed() && sp_streq(kind, "request") &&
+	if (!ssh && !authorization->allowed() && sp_streq(kind, "request") &&
 	    st.execution_mode != EXECUTION_MODE_SAFE &&
 	    subset(missing, Set::of(cap(TOOL_PRIMITIVES_CAPABILITY_WORKSPACE_WRITE), NULL))) {
-		AuthorizationResult *widened = st.command_policy->authorize(assessment, st.execution_mode, approve_cb, NULL);
+		AuthorizationResult *widened = st.command_policy->authorize(assessment, st.execution_mode,
+									ssh ? approve_ssh_cb : approve_cb, NULL);
 
 		if (!widened)
 			return NULL;
@@ -2357,7 +2377,12 @@ session_workspace_run_cmd_result(const char *cmd,
 		Strv *argv;
 		bool named_ok = false;
 
-		if (!sp_empty(exec_cmd))
+		if (Set::has(granted, cap(TOOL_PRIMITIVES_CAPABILITY_SSH))) {
+			argv = st.command_policy->ssh_execution_argv(assessment);
+
+			if (!argv)
+				return ToolResult::create("denied", "unsupported SSH command");
+		} else if (!sp_empty(exec_cmd))
 			argv = tool_primitives_shell_argv(exec_cmd, true);
 		else if (assessment->classification != COMMAND_CLASSIFICATION_SHELL_COMPLEX)
 			argv = assessment->argv->copy();

@@ -1600,6 +1600,9 @@ if [ -n "$GITLAB_TOKEN_FILE" ]; then
     esac
 fi
 
+# An operator's explicit SSH destination policy, fixed when the container starts.
+[ -z "${SPEARKA_SSH_TARGETS:-}" ] || ENVS+=(-e "SPEARKA_SSH_TARGETS=$SPEARKA_SSH_TARGETS")
+
 # git in the container: the host's ssh-agent by its socket (never a key),
 # the host's known hosts read-only, and the host's git identity unless the
 # environment names one. SPEARKA_DOCKER_SSH_AGENT=0 keeps the agent out.

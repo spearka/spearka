@@ -3679,6 +3679,54 @@ Set *CommandPolicy::available_capabilities(enum execution_mode mode) const
 }
 
 /**
+ * @brief Constructs a direct, noninteractive SSH command.
+ *
+ * No user-supplied SSH options, connection sharing, forwarding, config,
+ * shell wrappers or interactive login. Remote words are quoted individually.
+ * Authorization and operator confirmation are still required.
+ *
+ * @param assessment_in  Classified command.
+ * @return Fixed client argv, or NULL for a command outside the SSH policy.
+ */
+
+Strv *CommandPolicy::ssh_execution_argv(const CommandAssessment *assessment_in) const
+{
+	const Strv *words = assessment_in->argv;
+	const Strv *targets = this->capability_policy->ssh_targets;
+	Strv *remote, *argv;
+
+	if (assessment_in->classification != COMMAND_CLASSIFICATION_READ_ONLY ||
+	    !Set::has(assessment_in->required_capabilities, CAP(SSH)) ||
+	    !Set::has(assessment_in->required_capabilities, CAP(NETWORK)) ||
+	    !Set::has(assessment_in->required_capabilities, CAP(REMOTE_WRITE)) ||
+	    !words || words->len < 3 || !sp_streq(words->items[0], "ssh") ||
+	    !targets || !targets->contains(words->items[1]) ||
+	    !Re::fullmatch_p("[A-Za-z0-9_./][A-Za-z0-9_./+-]*", 0, words->items[2]))
+		return NULL;
+
+	remote = from(words, 2);
+	argv = Strv::of("/usr/bin/ssh", "-F", "/dev/null", "-n", "-T",
+		       "-o", "BatchMode=yes", "-o", "StrictHostKeyChecking=yes",
+		       "-o", "ConnectTimeout=10", "-o", "ForwardAgent=no",
+		       "-o", "ClearAllForwardings=yes", "-o", "UpdateHostKeys=no", NULL);
+
+	/* The launcher binds the operator's known hosts read-only for containers. */
+
+	if (sp_fs_is_file("/run/spearka/known_hosts")) {
+		argv->push("-o");
+		argv->push("GlobalKnownHostsFile=/run/spearka/known_hosts");
+		argv->push("-o");
+		argv->push("UserKnownHostsFile=/dev/null");
+	}
+
+	argv->push("--");
+	argv->push(words->items[1]);
+	argv->push(sp_shlex_join(remote));
+
+	return argv;
+}
+
+/**
  * @brief Grants a classified command its capabilities, or refuses it.
  *
  * ASK confirms whatever is not read-only or needs a sensitive capability.
@@ -3698,7 +3746,7 @@ AuthorizationResult *CommandPolicy::authorize(const CommandAssessment *assessmen
 {
 	enum command_classification kind = assessment_in->classification;
 	Set *unavailable;
-	bool requires_confirmation;
+	bool requires_confirmation, ssh;
 
 	if (kind == COMMAND_CLASSIFICATION_DANGEROUS)
 		return AuthorizationResult::create(
@@ -3734,12 +3782,19 @@ AuthorizationResult *CommandPolicy::authorize(const CommandAssessment *assessmen
 			NULL);
 	}
 
+	ssh = Set::has(assessment_in->required_capabilities, CAP(SSH));
+
+	if (ssh && (mode == EXECUTION_MODE_SAFE || !this->ssh_execution_argv(assessment_in)))
+		return AuthorizationResult::create(ToolResult::create("denied",
+			"SSH requires a direct ssh user@hostname command to an operator-configured destination"),
+			NULL);
+
 	/* SAFE grants neither write nor network: nothing sensitive is left to confirm. */
 
 	if (mode == EXECUTION_MODE_SAFE)
 		return AuthorizationResult::create(NULL, assessment_in->required_capabilities);
 
-	if (mode == EXECUTION_MODE_AUTO &&
+	if (!ssh && mode == EXECUTION_MODE_AUTO &&
 	    (kind == COMMAND_CLASSIFICATION_READ_ONLY ||
 	     kind == COMMAND_CLASSIFICATION_WORKSPACE_MUTATING ||
 	     kind == COMMAND_CLASSIFICATION_SHELL_COMPLEX))
@@ -3748,14 +3803,15 @@ AuthorizationResult *CommandPolicy::authorize(const CommandAssessment *assessmen
 	/* ASK: a sensitive capability is confirmable even for a read-only command. */
 
 	requires_confirmation =
-		kind != COMMAND_CLASSIFICATION_READ_ONLY ||
+		ssh || kind != COMMAND_CLASSIFICATION_READ_ONLY ||
 		!assessment_in->required_capabilities->isdisjoint(S(sensitive_capabilities));
 
 	if (!requires_confirmation)
 		return AuthorizationResult::create(NULL, assessment_in->required_capabilities);
 
 	if (approve) {
-		bool approved = approve(approve_ctx, sp_fmt("Run: %s ?", assessment_in->command));
+		bool approved = approve(approve_ctx, sp_fmt(ssh ? "Run remote SSH command: %s ?" :
+							"Run: %s ?", assessment_in->command));
 
 		if (sp_err())
 			return NULL;

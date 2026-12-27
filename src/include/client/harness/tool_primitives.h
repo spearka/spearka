@@ -129,6 +129,7 @@ public:
 	Set *safe;
 	Set *ask;
 	Set *auto_; /**< The AUTO mode's set; `auto` is a keyword. */
+	Strv *ssh_targets; /**< Operator-configured SSH destinations; empty by default. */
 
 	/**
 	 * @brief Gives the capabilities a mode grants.
@@ -150,6 +151,15 @@ public:
 	 */
 
 	CapabilityPolicy *without_network() const;
+
+	/**
+	 * @brief Adds direct SSH access to exact destinations when network is allowed.
+	 * Invalid entries fail closed. SAFE remains unchanged.
+	 *
+	 * @param targets  Literal user@hostname destinations, copied.
+	 * @return A new policy; this policy is unchanged.
+	 */
+	CapabilityPolicy *with_ssh_targets(const Strv *targets) const;
 };
 
 /**

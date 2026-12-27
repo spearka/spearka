@@ -11,6 +11,7 @@
 #include <unistd.h>
 
 #include <common/sp.h>
+#include <common/sp_re.h>
 
 static const char *const execution_mode_values[] = { "safe", "ask", "auto" };
 
@@ -96,7 +97,7 @@ Set *CapabilityPolicy::for_mode(enum execution_mode mode) const
 /**
  * @brief The same policy with the network taken out of every mode.
  *
- * remote:write, gitlab:merge, github:merge and browser go with the network
+ * ssh, remote:write, gitlab:merge, github:merge and browser go with the network
  * they work over: a session with no network must not push a change or merge
  * either.
  *
@@ -108,6 +109,7 @@ CapabilityPolicy *CapabilityPolicy::without_network() const
 	const Set *dropped = Set::of(
 		tool_primitives_capability_str(TOOL_PRIMITIVES_CAPABILITY_NETWORK),
 		tool_primitives_capability_str(TOOL_PRIMITIVES_CAPABILITY_REMOTE_WRITE),
+		tool_primitives_capability_str(TOOL_PRIMITIVES_CAPABILITY_SSH),
 		tool_primitives_capability_str(TOOL_PRIMITIVES_CAPABILITY_GITLAB_MERGE),
 		tool_primitives_capability_str(TOOL_PRIMITIVES_CAPABILITY_GITHUB_MERGE),
 		tool_primitives_capability_str(TOOL_PRIMITIVES_CAPABILITY_BROWSER), NULL);
@@ -116,6 +118,55 @@ CapabilityPolicy *CapabilityPolicy::without_network() const
 	out->safe = this->safe->difference(dropped);
 	out->ask = this->ask->difference(dropped);
 	out->auto_ = this->auto_->difference(dropped);
+	out->ssh_targets = Strv::create();
+
+	return out;
+}
+
+/**
+ * @brief Adds direct SSH access to literal destinations supplied by the operator.
+ *
+ * Malformed configuration fails closed. Network and remote:write must already
+ * be granted, so this cannot restore network access to an offline policy.
+ *
+ * @param targets  Literal user@hostname destinations.
+ * @return A new policy with SSH limited to those destinations.
+ */
+
+CapabilityPolicy *CapabilityPolicy::with_ssh_targets(const Strv *targets) const
+{
+	CapabilityPolicy *out = SP_NEW(CapabilityPolicy);
+	const char *ssh = tool_primitives_capability_str(TOOL_PRIMITIVES_CAPABILITY_SSH);
+	const char *net = tool_primitives_capability_str(TOOL_PRIMITIVES_CAPABILITY_NETWORK);
+	const char *write = tool_primitives_capability_str(TOOL_PRIMITIVES_CAPABILITY_REMOTE_WRITE);
+	size_t i;
+
+	out->safe = this->safe->copy();
+	out->ask = this->ask->copy();
+	out->auto_ = this->auto_->copy();
+	out->ssh_targets = Strv::create();
+
+	Set::del(out->safe, ssh);
+	Set::del(out->ask, ssh);
+	Set::del(out->auto_, ssh);
+
+	for (i = 0; targets && i < targets->len; i++) {
+		if (!Re::fullmatch_p("[A-Za-z0-9_][A-Za-z0-9_.-]*@[A-Za-z0-9]"
+		                     "[A-Za-z0-9.-]*", 0, targets->items[i]))
+			return out;
+	}
+
+	if (!targets || !targets->len)
+		return out;
+
+	if (Set::has(out->ask, net) && Set::has(out->ask, write))
+		Set::add(out->ask, ssh);
+
+	if (Set::has(out->auto_, net) && Set::has(out->auto_, write))
+		Set::add(out->auto_, ssh);
+
+	if (Set::has(out->ask, ssh) || Set::has(out->auto_, ssh))
+		out->ssh_targets = targets->copy();
 
 	return out;
 }
@@ -149,6 +200,7 @@ const CapabilityPolicy *tool_primitives_default_capability_policy(void)
 					 "shell:complex", "network", "remote:write",
 					 "gitlab:merge",
 					 "github:merge", "browser", NULL);
+		built->ssh_targets = Strv::create();
 		policy = built;
 	}
 

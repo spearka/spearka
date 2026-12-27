@@ -514,6 +514,61 @@ static void test_authorize(void)
 }
 
 /**
+ * @brief Checks operator-scoped SSH without making network connections.
+ */
+
+static void test_ssh_operator_policy(void)
+{
+	const CapabilityPolicy *base = tool_primitives_default_capability_policy();
+	const CapabilityPolicy *policy = base->with_ssh_targets(Strv::of("svc@host.example", NULL));
+	CommandPolicy *p = CommandPolicy::create(policy, NULL);
+	CommandAssessment *a = p->classify("ssh svc@host.example echo 'two words'");
+	AuthorizationResult *r;
+	const char *prompt = NULL;
+	Strv *argv;
+	const char *const denied[] = {
+		"ssh svc@other.example hostname", "ssh root@host.example hostname",
+		"ssh -J other svc@host.example hostname", "ssh svc@host.example",
+		"ssh svc@host.example -oProxyCommand=test", "ssh svc@host.example hostname | cat",
+		"scp file svc@host.example:file", "sftp svc@host.example", NULL
+	};
+
+	SP_EXPECT(!Set::has(base->for_mode(EXECUTION_MODE_AUTO), "ssh"));
+	SP_EXPECT(!Set::has(policy->for_mode(EXECUTION_MODE_SAFE), "ssh"));
+	SP_EXPECT(Set::has(policy->for_mode(EXECUTION_MODE_ASK), "ssh"));
+	SP_EXPECT(Set::has(policy->for_mode(EXECUTION_MODE_AUTO), "ssh"));
+	SP_EXPECT(!Set::has(policy->without_network()->for_mode(EXECUTION_MODE_AUTO), "ssh"));
+	SP_EXPECT(!Set::has(base->without_network()->with_ssh_targets(
+		Strv::of("svc@host.example", NULL))->for_mode(EXECUTION_MODE_AUTO), "ssh"));
+	SP_EXPECT(!Set::has(base->with_ssh_targets(Strv::of("svc@host.example", "svc@*", NULL))
+		->for_mode(EXECUTION_MODE_AUTO), "ssh"));
+
+	SP_EXPECT(!p->authorize(a, EXECUTION_MODE_SAFE, accept, NULL)->allowed());
+	SP_EXPECT(!p->authorize(a, EXECUTION_MODE_ASK, refuse, &prompt)->allowed());
+	SP_EXPECT_STR(prompt, "Run remote SSH command: ssh svc@host.example echo 'two words' ?");
+	SP_EXPECT(p->authorize(a, EXECUTION_MODE_ASK, accept, NULL)->allowed());
+	SP_EXPECT(!p->authorize(a, EXECUTION_MODE_AUTO, NULL, NULL)->allowed());
+	SP_EXPECT(!p->authorize(a, EXECUTION_MODE_AUTO, refuse, &prompt)->allowed());
+	r = p->authorize(a, EXECUTION_MODE_AUTO, accept, NULL);
+	SP_EXPECT(r->allowed());
+	SP_EXPECT(Set::has(r->granted_capabilities, "remote:write"));
+	argv = p->ssh_execution_argv(a);
+	SP_EXPECT(argv != NULL);
+	if (argv) {
+		SP_EXPECT_STR(argv->items[0], "/usr/bin/ssh");
+		SP_EXPECT(argv->contains("StrictHostKeyChecking=yes"));
+		SP_EXPECT(argv->contains("ForwardAgent=no"));
+		SP_EXPECT(argv->contains("ClearAllForwardings=yes"));
+		SP_EXPECT_STR(Strv::at(argv, -2), "svc@host.example");
+		SP_EXPECT_STR(Strv::at(argv, -1), "echo 'two words'");
+	}
+
+	for (size_t i = 0; denied[i]; i++)
+		SP_EXPECT(!p->authorize(p->classify(denied[i]), EXECUTION_MODE_AUTO,
+					accept, NULL)->allowed());
+}
+
+/**
  * @brief Runs the checks.
  *
  * @return 0 when every check passed.
@@ -557,6 +612,7 @@ int main(void)
 	SP_RUN(test_readers);
 	SP_RUN(test_git_table);
 	SP_RUN(test_authorize);
+	SP_RUN(test_ssh_operator_policy);
 	SP_RUN(test_browser_policy);
 	SP_RUN(test_image_login);
 

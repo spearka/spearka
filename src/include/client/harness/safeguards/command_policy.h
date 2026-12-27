@@ -350,6 +350,14 @@ public:
 	Set *available_capabilities(enum execution_mode mode) const;
 
 	/**
+	 * @brief Constructs the fixed OpenSSH invocation for a direct, approved target.
+	 *
+	 * @param assessment  Classified command.
+	 * @return Literal argv for the hardened client, or NULL for an unsupported form.
+	 */
+	Strv *ssh_execution_argv(const CommandAssessment *assessment) const;
+
+	/**
 	 * @brief Grants a classified command its capabilities, or refuses it.
 	 *
 	 * ASK confirms whatever is not read-only or needs a sensitive capability.

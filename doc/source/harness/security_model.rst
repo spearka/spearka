@@ -347,11 +347,12 @@ Why AUTO has the network, and how to take it away
 ``AUTO`` is ``ASK`` without the prompt, so it cannot grant *less* than
 ``ASK``: network access, whose consequences leave the machine and cannot be
 reviewed afterwards from the workspace diff, is confirmed in ``ASK`` and
-granted in ``AUTO``.
+granted in ``AUTO``. Direct operator-enabled SSH is the exception: each
+remote command requires explicit confirmation even in AUTO.
 
 ``--no-network`` is the way to an offline session, and it means the whole
 session: ``CapabilityPolicy::without_network()`` drops it from every mode,
-with ``remote:write``, the two merges and ``browser``, and the chat (``spearka-chat/chat.cpp``) also withholds ``search_internet`` and ``fetch_url``.
+with ``ssh``, ``remote:write``, the two merges and ``browser``, and the chat (``spearka-chat/chat.cpp``) also withholds ``search_internet`` and ``fetch_url``.
 Those two reach the internet from the chat process, outside the capability
 policy entirely, so a flag that only emptied the execution modes would have
 read as offline without being it.
@@ -362,19 +363,44 @@ http/https only, public addresses re-checked at every redirect, a byte cap
 enforced while streaming.  Saving one to disk is a mutation and goes through
 the ordinary write authorization, so ``SAFE`` refuses it.
 
+Operator-controlled SSH
+-----------------------
+
+Direct SSH is denied by default. To enable a trusted destination, the operator
+sets ``SPEARKA_SSH_TARGETS`` in the environment of a new client process (or its
+container launcher), as a comma-separated list of literal ``user@hostname``
+destinations. Each command requires approval, including in AUTO. SAFE and
+``--no-network`` never grant SSH.
+
+The accepted form is ``ssh user@hostname command argument ...``, with an
+explicit remote command. The harness runs the fixed system OpenSSH client
+directly, with batch mode, strict known-host verification, no forwarding,
+no interactive login, no SSH configuration files and no user-supplied client
+options. Remote arguments are shell-quoted individually. Local pipes,
+redirections, substitutions, SCP and SFTP are not part of this capability.
+The container uses the operator's existing read-only known-hosts mount
+when present. The operator must provision the correct host key and agent
+before starting the session; SPEARKA does not copy private keys or accept
+unknown host keys.
+
+This is an authorization boundary, not a sandbox on the remote host:
+approved commands run with that SSH account's privileges. Use a dedicated
+least-privilege account. The connection and its output are audited by the
+normal command audit path; do not put credentials in command arguments.
+
 Declared but not implemented
 ----------------------------
 
-``gpu``, ``ssh``, ``container-runtime`` and ``secrets`` are named in the enum
-but no mode grants them, so a command classified as needing one is refused
-by the authorization like any other missing capability.
+``gpu``, ``container-runtime`` and ``secrets`` are named in the enum but no
+mode grants them, so a command classified as needing one is refused by
+the authorization like any other missing capability.
 
 Command classification
 ======================
 
 ``CommandPolicy::classify()`` maps a command to one of the classes below
-(``CommandPolicy::classify_script()`` judges a coding-core ``terminal`` command, which always
-runs as a bash script, as that script); ``CommandPolicy::authorize()`` then
+(``CommandPolicy::classify_script()`` judges a coding-core ``terminal`` command, normally run
+as a bash script, as that script; authorized direct SSH instead uses fixed argv); ``CommandPolicy::authorize()`` then
 checks the class and its required capabilities against the mode:
 
 ``READ_ONLY``
