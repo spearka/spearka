@@ -15,25 +15,6 @@
 
 namespace sp_maintenance {
 
-/**
- * @brief Gives the directory of the journals and authorizations.
- *
- * @return The real path of ~/.local/state/spearka-maintenance; "" when it is not
- *         private to this user.
- */
-
-static std::string state_directory()
-{
-    const char *home = getenv("HOME");
-    if (!home || home[0] != '/')
-        return "";
-    const std::string path = std::string(home) + "/.local/state/spearka-maintenance";
-    struct stat st{};
-    if (stat(path.c_str(), &st) != 0 || !S_ISDIR(st.st_mode) || st.st_uid != getuid() ||
-        st.st_mode & 077)
-        return "";
-    return path;
-}
 
 /**
  * @brief Writes a proposal in the form the operator's inbox receives.
@@ -172,22 +153,12 @@ int proposal_command(int argc, char **argv)
 
 int inbox_command(int argc, char **argv)
 {
-    // The chat side reads the operator's inbox configuration from the state
-    // directory no container reaches. It writes only into the one private
-    // directory that configuration names, and never into the state directory.
-
-    const std::string state = state_directory();
-    if (state.empty()) {
-        std::fputs("~/.local/state/spearka-maintenance is not a private directory.\n", stderr);
-        return 1;
-    }
-    InboxConfig config;
-    std::string why;
-    const std::string error = load_inbox_config(state + "/inbox-config", config, why);
-    if (!error.empty()) {
-        std::fprintf(stderr, "No inbox is configured: %s.\n", why.c_str());
-        return 1;
-    }
+	// The producer knows only the launcher-provided inbox, never host state.
+	const char *inbox = getenv("SPEARKA_PROPOSAL_INBOX");
+	if (!inbox || !*inbox) {
+		std::fputs("No proposal inbox has been exposed by the host.\n", stderr);
+		return 1;
+	}
 
     Proposal proposal;
     int i = 1;
@@ -223,7 +194,7 @@ int inbox_command(int argc, char **argv)
             "Usage: %s inbox [--rebuild-base] FULL_COMMIT [--include-data]\n", argv[0]);
         return 2;
     }
-    const std::string refused = submit_proposal(config.inbox, text);
+	const std::string refused = submit_proposal(inbox, text);
     if (!refused.empty()) {
         std::fprintf(stderr, "The proposal was not submitted: %s.\n", refused.c_str());
         return 1;

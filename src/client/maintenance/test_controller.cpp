@@ -1,4 +1,5 @@
 /* SPDX-License-Identifier: Apache-2.0 */
+/* Copyright (c) 2026 REDS Institute (HEIG-VD), Author: daniel.rossier@heig-vd.ch */
 #include "controller.h"
 #include <client/maintenance/inbox.h>
 #include "test_former_parser.h"
@@ -959,67 +960,128 @@ static void test_proposal()
 
 static void test_unprivileged_inbox()
 {
-    Fixture f(IN_PLACE);
-    const std::string top = f.top;
-    const std::string inbox = top + "/inbox";
-    std::string why;
+	Fixture f(IN_PLACE);
+	const std::string top = f.top;
+	const std::string inbox = top + "/inbox";
+	const std::string state = f.m.p.work;
+	const std::string text = format_proposal(Proposal{new_commit, false, "redeploy"});
+	const std::string path = inbox + "/proposal";
+	const std::string config_path = state + "/inbox-config";
+	std::string why;
+	InboxConfig config;
+	Proposal received;
 
-    // Without an operator configuration there is no inbox, and nothing is read.
+	require(!load_inbox_config(config_path, config, why).empty(), "no configuration");
+	require(take_inbox_proposal(config, new_commit, received, why) == InboxStatus::refused,
+		"no inbox is taken");
+	require(!submit_proposal(inbox, text).empty() && !fs::exists(inbox),
+		"producer cannot create the inbox");
+	fs::create_directory(inbox);
+	chmod(inbox.c_str(), 0700);
+	require(submit_proposal(inbox, text).empty(), "proposal is submitted");
+	require(!take_proposal(state, new_commit, why).present && fs::exists(path),
+		"host does not read without opt-in");
+	require(!submit_proposal(inbox, text).empty(), "second pending submission refused");
 
-    InboxConfig config;
-    why.clear();
-    require(!load_inbox_config(top + "/absent", config, why).empty(), "no configuration");
-    require(!take_inbox_proposal(config, new_commit, why).empty(), "no inbox is taken");
+	std::ofstream(config_path) << inbox << "\n";
+	chmod(config_path.c_str(), 0600);
+	require(load_inbox_config(config_path, config, why).empty(), "host configures");
+	require(config.inbox == inbox, "config names the inbox");
+	require(take_inbox_proposal(config, new_commit, received, why) == InboxStatus::received &&
+		received.commit == new_commit && received.operation == "redeploy",
+		"host receives exact proposal");
+	require(take_inbox_proposal(config, new_commit, received, why) == InboxStatus::empty &&
+		received.commit.empty(), "empty is distinct from reception");
 
-    // The operator configures the inbox once, in the host's own state.
+	require(submit_proposal(inbox, format_proposal(Proposal{old_commit, false, "redeploy"})).empty(),
+		"stale proposal is submitted");
+	require(take_inbox_proposal(config, new_commit, received, why) == InboxStatus::refused,
+		"another commit is refused");
+	require(take_inbox_proposal(config, new_commit, received, why) == InboxStatus::empty,
+		"inbox empty after refusal");
 
-    std::ofstream(top + "/inbox-config") << inbox << "\n";
-    chmod((top + "/inbox-config").c_str(), 0600);
-    require(load_inbox_config(top + "/inbox-config", config, why).empty(), "the operator configures");
-    require(config.inbox == inbox, "and it names the inbox");
+	require(submit_proposal(inbox, "not a proposal\n").empty(), "malformed submission");
+	require(take_inbox_proposal(config, new_commit, received, why) == InboxStatus::refused,
+		"malformed proposal refused");
 
-    // The chat submits a proposal; a second one for a pending proposal is a
-    // refusal, not a replacement.
+	fs::create_symlink("/etc/passwd", path);
+	require(take_inbox_proposal(config, new_commit, received, why) == InboxStatus::refused,
+		"symlink refused");
+	require(!fs::is_symlink(path), "symlink removed without following it");
 
-    const std::string text = format_proposal(Proposal{new_commit, false, "redeploy"});
-    require(submit_proposal(inbox, text).empty(), "the proposal is submitted");
-    require(!submit_proposal(inbox, text).empty(), "a second submission is refused");
+	const std::string target = top + "/target";
+	std::ofstream(target) << text;
+	chmod(target.c_str(), 0600);
+	fs::create_hard_link(target, path);
+	require(take_inbox_proposal(config, new_commit, received, why) == InboxStatus::refused,
+		"actual hard link refused");
+	require(fs::exists(target) && !fs::exists(path), "hard link target preserved");
 
-    // The host takes it, and takes it once: a replay finds nothing.
+	std::ofstream(inbox + "/.proposal.tmp") << text;
+	require(!submit_proposal(inbox, text).empty(), "unfinished staging is not overwritten");
+	require(take_inbox_proposal(config, new_commit, received, why) == InboxStatus::empty,
+		"staging is not visible to consumer");
+	fs::remove(inbox + "/.proposal.tmp");
+	require(submit_proposal(inbox, text).empty(), "valid proposal submitted after cleanup");
+	std::ofstream(inbox + "/.proposal.claimed") << "existing claim";
+	require(take_inbox_proposal(config, new_commit, received, why) == InboxStatus::refused &&
+		fs::exists(path), "existing claim is not overwritten");
+	fs::remove(inbox + "/.proposal.claimed");
 
-    require(take_inbox_proposal(config, new_commit, why).empty(), "the host takes the proposal");
-    require(take_inbox_proposal(config, new_commit, why).empty(), "and takes it once");
+	// Exercise the host's actual proposal intake, not just the file transport.
+	ProposalOutcome outcome = take_proposal(state, new_commit, why);
+	require(outcome.present && outcome.taken && outcome.proposal.commit == new_commit,
+		"host intake accepts proposal with protected opt-in");
+	require(!take_proposal(state, new_commit, why).present, "no repeated read");
+	require(submit_proposal(inbox, text).empty(), "same proposal resubmitted");
+	outcome = take_proposal(state, new_commit, why);
+	require(outcome.present && !outcome.taken && why.find("receipt") != std::string::npos,
+		"protected receipt rejects duplicate submission");
 
-    // A proposal for another commit is refused, and leaves the inbox empty.
+	require(submit_proposal(inbox, format_proposal(Proposal{new_commit, false, "rebuild_base"})).empty(),
+		"rebuild proposed");
+	outcome = take_proposal(state, new_commit, why);
+	require(outcome.present && !outcome.taken && why.find("policy") != std::string::npos,
+		"host policy independently required");
 
-    require(submit_proposal(inbox, format_proposal(Proposal{old_commit, false, "redeploy"})).empty(),
-        "a proposal is submitted");
-    require(!take_inbox_proposal(config, new_commit, why).empty(), "another commit is refused");
-    require(take_inbox_proposal(config, new_commit, why).empty(), "the inbox is empty again");
+	BasePolicy policy;
+	policy.entity = "reds";
+	policy.corpora = "so3";
+	policy.checkout = f.m.p.parent + "/spearka";
+	policy.image = "spearka:1-base";
+	require(save_base_policy(state + "/base-policy", policy), "host installs base policy");
+	require(submit_proposal(inbox, format_proposal(Proposal{new_commit, false, "rebuild_base"})).empty(),
+		"rebuild proposed with host policy");
+	outcome = take_proposal(state, new_commit, why);
+	require(outcome.present && outcome.taken && outcome.proposal.operation == "rebuild_base" &&
+		outcome.base.entity == "reds" && outcome.base.corpora == "so3",
+		"rebuild intake carries independent host policy");
 
-    // A malformed proposal, a symlink and a hard link are all refused.
+	require(submit_proposal(inbox, format_proposal(Proposal{new_commit, true, "redeploy"})).empty(),
+		"data-bearing proposal submitted");
+	outcome = take_proposal(state, new_commit, why);
+	require(outcome.present && !outcome.taken && why.find("data") != std::string::npos,
+		"unprivileged transport cannot grant data access");
 
-    require(submit_proposal(inbox, "not a proposal\n").empty(), "a malformed proposal is submitted");
-    require(!take_inbox_proposal(config, new_commit, why).empty(), "a malformed proposal is refused");
-    require(take_inbox_proposal(config, new_commit, why).empty(), "and leaves the inbox empty");
+	const std::string foreign = top + "/foreign";
+	fs::create_directory(foreign);
+	chmod(foreign.c_str(), 0777);
+	require(!submit_proposal(foreign, text).empty(), "public directory refused");
+	fs::create_symlink(inbox, top + "/alias");
+	require(!submit_proposal(top + "/alias", text).empty(), "symlinked inbox refused");
+	require(!inbox_error(inbox + "/..").empty() && !inbox_error(inbox + "/.").empty(),
+		"terminal dot segments refused");
+	require(!inbox_error(inbox + "/").empty() && !inbox_error("relative/path").empty(),
+		"noncanonical paths refused");
+	require(!submit_proposal(inbox, std::string(256, 'x') + "\n").empty(),
+		"oversized submission refused");
 
-    const std::string path = inbox + "/proposal";
-    fs::create_symlink("/etc/passwd", path);
-    require(!take_inbox_proposal(config, new_commit, why).empty(), "a symlink is refused");
-    fs::remove(path);
-
-    fs::copy_file(top + "/inbox-config", path);
-    require(!take_inbox_proposal(config, new_commit, why).empty(), "a hard link is refused");
-    fs::remove(path);
-
-    // The chat never writes into the state directory: an inbox that is not one
-    // of this user's, private, is refused at submission.
-
-    const std::string foreign = top + "/foreign";
-    fs::create_directory(foreign);
-    chmod(foreign.c_str(), 0777);
-    require(!submit_proposal(foreign, text).empty(), "a public directory is refused");
-    require(!submit_proposal("relative/path", text).empty(), "a relative inbox is refused");
+	std::ofstream(config_path) << state << "\n";
+	outcome = take_proposal(state, new_commit, why);
+	require(outcome.present && !outcome.taken, "protected state cannot be configured as inbox");
+	std::ofstream(config_path) << "relative\n";
+	require(!load_inbox_config(config_path, config, why).empty() && config.inbox.empty(),
+		"invalid config clears previous opt-in");
 }
 
 /**

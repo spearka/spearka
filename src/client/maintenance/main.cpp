@@ -1,4 +1,5 @@
 /* SPDX-License-Identifier: Apache-2.0 */
+/* Copyright (c) 2026 REDS Institute (HEIG-VD), Author: daniel.rossier@heig-vd.ch */
 #include "controller.h"
 #include <client/maintenance/inbox.h>
 #include <cerrno>
@@ -406,47 +407,48 @@ static int deploy(Plan plan, const std::string &state, bool automatic, bool mail
         std::fprintf(stderr, "%s is deployed already (%.12s).\n", plan.branch.c_str(), text.c_str());
         return 0;
     }
-    if (mailbox) {
-        // The unprivileged inbox is read before the mailbox: a proposal the
-        // chat left is never a permission, so a refused one stops the run and
-        // deploys nothing. A taken one only names what is asked for; a rebuild
-        // still runs against the policy of the host, read again here.
+	if (automatic) {
+		if (load_journal(plan.work, journal) && journal.state != COMPLETE) {
+			std::fprintf(stderr, "%.12s failed before (%s): it is not tried again.\n", text.c_str(),
+				journal.state.c_str());
+			return 0;
+		}
+		std::string date;
+		if (!runner.run({"/usr/bin/git", "-C", plan.parent + "/spearka", "log", "-1", "--format=%ct",
+						 text}, &date) || time(nullptr) - std::atoll(date.c_str()) < 120)
+			return 0;
+	}
+	if (mailbox) {
+		// The unprivileged inbox is read before the mailbox: a proposal the
+		// chat left is never a permission, so a refused one stops the run and
+		// deploys nothing. A taken one only names what is asked for; a rebuild
+		// still runs against the policy of the host, read again here.
 
-        const ProposalOutcome proposal = take_proposal(state, text, why);
-        if (proposal.present && !proposal.taken) {
-            std::fprintf(stderr, "A proposal was refused: %s. Nothing was deployed.\n",
-                why.c_str());
-            return refused;
-        }
-        if (proposal.taken) {
-            plan.request.commit = proposal.proposal.commit;
-            plan.request.include_data = proposal.proposal.include_data;
-            plan.base = proposal.base;
-        }
+		const ProposalOutcome proposal = take_proposal(state, text, why);
+		if (proposal.present && !proposal.taken) {
+			std::fprintf(stderr, "A proposal was refused: %s. Nothing was deployed.\n",
+				why.c_str());
+			return refused;
+		}
+		if (proposal.taken) {
+			plan.request.commit = proposal.proposal.commit;
+			plan.request.include_data = proposal.proposal.include_data;
+			plan.request.operation = proposal.proposal.operation;
+			plan.base = proposal.base;
+		}
 
-        const RequestOutcome outcome = take_request(state, text, why);
-        if (outcome.present && !outcome.taken) {
-            std::fprintf(stderr, "A request was refused: %s. Nothing was deployed.\n", why.c_str());
-            return refused;
-        }
-        if (outcome.taken) {
-            plan.request = outcome.request;
-            plan.base = outcome.base;
-            if (!plan.base.entity.empty())
-                std::fprintf(stderr, "A rebuild was asked for, against the base policy of the host.\n");
-        }
-    }
-    if (automatic) {
-        if (load_journal(plan.work, journal) && journal.state != COMPLETE) {
-            std::fprintf(stderr, "%.12s failed before (%s): it is not tried again.\n", text.c_str(),
-                journal.state.c_str());
-            return 0;
-        }
-        std::string date;
-        if (!runner.run({"/usr/bin/git", "-C", plan.parent + "/spearka", "log", "-1", "--format=%ct",
-                         text}, &date) || time(nullptr) - std::atoll(date.c_str()) < 120)
-            return 0;
-    }
+		const RequestOutcome outcome = take_request(state, text, why);
+		if (outcome.present && !outcome.taken) {
+			std::fprintf(stderr, "A request was refused: %s. Nothing was deployed.\n", why.c_str());
+			return refused;
+		}
+		if (outcome.taken) {
+			plan.request = outcome.request;
+			plan.base = outcome.base;
+			if (!plan.base.entity.empty())
+				std::fprintf(stderr, "A rebuild was asked for, against the base policy of the host.\n");
+		}
+	}
     plan.image = configured_image(runner);
     if (!usable_image(plan, runner)) {
         std::fprintf(stderr, "The image is left as it is: %s is not one of this machine.\n",

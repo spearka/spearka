@@ -2,6 +2,8 @@
 /* Copyright (c) 2026 REDS Institute (HEIG-VD), Author: daniel.rossier@heig-vd.ch */
 #pragma once
 
+#include <client/maintenance/propose.h>
+
 #include <string>
 
 namespace sp_maintenance {
@@ -18,7 +20,7 @@ struct InboxConfig {
     // chosen by the operator, once, in the host's own configuration; no
     // proposal and no chat can change it.
 
-    std::string inbox;
+	std::string inbox;
 };
 
 /**
@@ -72,12 +74,15 @@ std::string submit_proposal(const std::string &inbox, const std::string &text);
  *
  * @param config  The configuration read from the host state.
  * @param head    The exact commit the branch is on.
- * @param why     Receives the reason of a refusal.
- * @return "" when a proposal was taken, else the reason.
+ * @param proposal Receives a validated proposal, only on receipt.
+ * @param why      Receives the reason of a refusal.
+ * @return The explicit outcome of the read.
  */
 
-std::string take_inbox_proposal(const InboxConfig &config, const std::string &head,
-    std::string &why);
+enum class InboxStatus { empty, received, refused };
+
+InboxStatus take_inbox_proposal(const InboxConfig &config, const std::string &head,
+				Proposal &proposal, std::string &why);
 
 /**
  * @brief Runs "maintenance inbox": submits a proposal to the configured inbox.

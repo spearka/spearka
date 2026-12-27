@@ -1,5 +1,7 @@
 /* SPDX-License-Identifier: Apache-2.0 */
+/* Copyright (c) 2026 REDS Institute (HEIG-VD), Author: daniel.rossier@heig-vd.ch */
 #include "controller.h"
+#include <client/maintenance/inbox.h>
 #include <cerrno>
 #include <cstdio>
 #include <ctime>
@@ -489,18 +491,102 @@ RequestOutcome take_request(const std::string &state, const std::string &head, s
     return outcome;
 }
 
+/**
+ * @brief Takes a proposal only from the independently configured host inbox.
+ *
+ * @param state The protected host state directory.
+ * @param head The exact commit.
+ * @param why Receives the reason of refusal.
+ * @return An explicit receipt or refusal; neither authorizes deployment.
+ */
+
+static ProposalOutcome take_external_proposal(const std::string &state,
+					       const std::string &head, std::string &why)
+{
+	ProposalOutcome outcome;
+	const std::string path = state + "/inbox-config";
+	struct stat st{};
+	if (lstat(path.c_str(), &st) != 0 && errno == ENOENT)
+		return outcome;
+
+	outcome.present = true;
+	InboxConfig config;
+	if (!load_inbox_config(path, config, why).empty())
+		return outcome;
+
+	// No ancestor or descendant of protected host state may be exposed.
+	std::error_code ec;
+	const std::string protected_path = fs::canonical(state, ec).string();
+	if (ec || config.inbox == protected_path ||
+	    config.inbox.starts_with(protected_path + "/") ||
+	    protected_path.starts_with(config.inbox + "/")) {
+		why = "the configured inbox overlaps protected state";
+		return outcome;
+	}
+
+	Proposal proposal;
+	const InboxStatus status = take_inbox_proposal(config, head, proposal, why);
+	if (status == InboxStatus::empty) {
+		outcome.present = false;
+		return outcome;
+	}
+	if (status == InboxStatus::refused)
+		return outcome;
+
+	if (proposal.include_data) {
+		why = "an inbox proposal cannot enable data access";
+		return outcome;
+	}
+	if (proposal.operation == "rebuild_base" &&
+	    !load_base_policy(state + "/base-policy", outcome.base, why))
+		return outcome;
+
+	// A protected, exclusive receipt prevents duplicate submissions for the
+	// same commit and operation. The shared directory contains no authority.
+	const std::string receipt = state + "/proposal-received-" + proposal.commit +
+				    "-" + proposal.operation;
+	const int fd = open(receipt.c_str(), O_WRONLY | O_CREAT | O_EXCL |
+			    O_NOFOLLOW | O_CLOEXEC, 0600);
+	if (fd < 0) {
+		why = "the protected receipt already exists or cannot be recorded";
+		return outcome;
+	}
+	bool saved = fsync(fd) == 0;
+	if (close(fd) != 0)
+		saved = false;
+	const int dir = open(state.c_str(), O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+	if (dir < 0)
+		saved = false;
+	else {
+		if (fsync(dir) != 0)
+			saved = false;
+		close(dir);
+	}
+	if (!saved) {
+		why = "the protected receipt could not be persisted";
+		return outcome;
+	}
+
+	outcome.taken = true;
+	outcome.proposal = proposal;
+	return outcome;
+}
+
 ProposalOutcome take_proposal(const std::string &state, const std::string &head, std::string &why)
 {
     ProposalOutcome outcome;
+    why.clear();
     const std::string path = state + "/proposal";
     std::string text;
 
     // Nothing is there to read: the inbox is empty, and that is not a refusal.
 
     if (!read_file(path, text)) {
-        if (fs::exists(path) && !fs::is_symlink(path))
+        if (fs::exists(path) && !fs::is_symlink(path)) {
             why = "the proposal cannot be read";
-        return outcome;
+            return outcome;
+        }
+        return take_external_proposal(state, head, why);
     }
     outcome.present = true;
 

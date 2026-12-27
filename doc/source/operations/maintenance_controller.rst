@@ -145,24 +145,38 @@ the corpora, the entity or the directories, or run any of this.
 The unprivileged inbox
 ----------------------
 
-The chat writes a proposal with ``propose``, on a channel it cannot make
-privileged::
+A separate, private, pre-existing directory can carry inert proposals from
+the chat to the host. This is disabled unless the operator creates
+``~/.local/state/spearka-maintenance/inbox-config`` (mode 0600), containing
+one canonical absolute host path to a directory (mode 0700) outside that
+protected state. The launcher must expose only that directory and set
+``SPEARKA_PROPOSAL_INBOX`` to its corresponding container path. The producer
+never reads the host configuration. Native launcher wiring and laptop
+end-to-end validation are separate bootstrap steps; the standalone fixture
+does not test a laptop mount.
 
-    spearka-maintenance propose [--rebuild-base] FULL_COMMIT
+Once that transport is exposed, the producer uses::
 
-It prints one proposal of a closed operation, ``redeploy`` (the default, what
-every version reads) or ``rebuild_base``. The operator drops it into
-``~/.local/state/spearka-maintenance/proposal``, the inbox no container reaches.
+    spearka-maintenance inbox [--rebuild-base] FULL_COMMIT
 
-The automatic run (``auto run``) reads the inbox before the mailbox. A proposal
-is taken when it is exactly one proposal, names exactly the head of the branch,
-and, for a rebuild, is covered by a whole policy of the host read again then. A
-proposal that is refused — malformed, naming another commit, a rebuild with no
-policy — stops the run and deploys nothing; a proposal that is taken only names
-what is asked for, and a rebuild still runs against the policy of the host. A
-proposal is never a permission: it confers no authorisation, and the host
-policy, the corpora and the directories stay the operator's alone. Every
-proposal, taken or refused, is moved aside, so it is read once.
+Only the two closed operations ``redeploy`` and ``rebuild_base`` are accepted.
+A proposal is published only when its complete bytes have been written. The
+host claims it exclusively, distinguishes no pending proposal from refusal
+and receipt, rejects links and oversize files, and checks the exact branch
+head. Data migration is not enabled through this channel.
+
+The existing protected operator mailbox takes precedence. The host consumes
+the external inbox only with protected opt-in, revalidates the base policy
+for a rebuild, and creates an exclusive receipt in protected state keyed by
+commit and operation. A repeated submission for that pair is refused. A
+receipt proves local intake, not deployment or health checks. The existing
+auto-deployment switch, preflight, authorization, rollback and host executable
+boundary remain independent of proposals. A proposal cannot confer permission.
+
+The manual ``spearka-maintenance propose`` command remains available and
+prints a proposal for the operator's protected mailbox. Neither the host
+state directory, its parent, the controller executable, Docker socket nor
+SSH credentials may be exposed by the inbox.
 
 Step by step
 ------------
