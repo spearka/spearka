@@ -72,6 +72,11 @@ if(SPEARKA_BUILD_TESTS)
       COMMAND ${PYTHON3_PROGRAM} ${CMAKE_CURRENT_SOURCE_DIR}/src/client/tests/test_checkout_migration.py)
   endif()
 
+  # The standalone maintenance validator: its PASS, FAIL, SKIP and timeout
+  # verdicts, on the real script and a deliberately broken component.
+  add_test(NAME shell_validate_maintenance
+    COMMAND bash ${CMAKE_CURRENT_SOURCE_DIR}/src/client/tests/test_validate_maintenance.sh)
+
   # The VS Code extension, where this machine has a Node recent enough.
 
   find_program(NODE_PROGRAM node)

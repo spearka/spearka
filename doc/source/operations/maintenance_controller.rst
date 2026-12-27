@@ -32,6 +32,29 @@ included. The controller therefore:
 * builds and runs a fresh clone of the commit, never the candidate's files;
 * turns off the git hooks and the file-system monitor a checkout may name.
 
+Verifying the component on its own
+----------------------------------
+
+The maintenance component is standalone: it configures, builds and tests
+against the standard library alone. A host that cannot build the whole
+harness -- the libraries it links are missing -- can still check a
+maintenance change in that scope, and a maintenance-only change should be
+checked there rather than against a build that cannot run:
+
+    scripts/validate-maintenance.sh          # fresh build, test, then remove
+    scripts/validate-maintenance.sh --keep   # keep the build directory
+
+Every step runs under a timeout, its real exit status is reported as a
+structured line (``step``, ``status``, log path), and the run ends on one
+verdict -- ``PASS``, ``FAIL`` or ``SKIP`` -- then stops: a SKIP is a missing
+toolchain, never a PASS, and a run is never repeated with the same inputs.
+
+**A PASS here is the standalone component only.** It is not a
+whole-harness validation, which stays separate and necessary before a
+deployment: ``cmake -S . -B build && cmake --build build && ctest
+--test-dir build``, needing libcurl, libpcre2-8, sqlite3, libxml-2.0,
+openssl and bdw-gc. The validator never runs it and never reports for it.
+
 The commit itself is what the operator approves: review it. The confirmation
 typed in the terminal is a step of the procedure, not an isolation.
 
