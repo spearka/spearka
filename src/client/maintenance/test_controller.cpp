@@ -777,6 +777,96 @@ static void test_rebuild_base()
 }
 
 /**
+ * @brief The mailbox is read by the automatic run, once per request.
+ */
+
+static void test_mailbox()
+{
+    Fixture f(IN_PLACE);
+    const std::string state = f.m.p.work;
+    const std::string path = state + "/request";
+    std::string why;
+
+    // Nothing is there to begin with.
+
+    RequestOutcome outcome = take_request(state, new_commit, why);
+    require(!outcome.present, "an empty mailbox");
+    require(!take_request(state, new_commit, why).present, "still empty");
+
+    // A request that is not exactly one request is refused and moved aside.
+
+    std::ofstream(path) << "not a request\n";
+    chmod(path.c_str(), 0600);
+    outcome = take_request(state, new_commit, why);
+    require(outcome.present && !outcome.taken && !why.empty(), "a malformed request");
+    require(!fs::exists(path), "and it is moved aside");
+    require(!take_request(state, new_commit, why).present, "the mailbox is empty again");
+
+    // A request for another commit is refused.
+
+    std::ofstream(path) << format_request(Request{old_commit, false, "redeploy"});
+    chmod(path.c_str(), 0600);
+    outcome = take_request(state, new_commit, why);
+    require(outcome.present && !outcome.taken && why.find("head") != std::string::npos,
+        "a request for another commit");
+    require(!fs::exists(path), "and it is moved aside");
+
+    // A redeploy request naming the head is taken.
+
+    std::ofstream(path) << format_request(Request{new_commit, false, "redeploy"});
+    chmod(path.c_str(), 0600);
+    outcome = take_request(state, new_commit, why);
+    require(outcome.present && outcome.taken && outcome.request.commit == new_commit,
+        "a redeploy is taken");
+    require(outcome.request.operation == "redeploy", "and it is a redeploy");
+    require(!fs::exists(path), "and the request is moved aside");
+
+    // A rebuild request with no policy is refused.
+
+    std::ofstream(path) << format_request(Request{new_commit, false, "rebuild_base"});
+    chmod(path.c_str(), 0600);
+    outcome = take_request(state, new_commit, why);
+    require(outcome.present && !outcome.taken && why.find("policy") != std::string::npos,
+        "a rebuild with no policy");
+    require(!fs::exists(path), "and it is moved aside");
+
+    // A rebuild request with a policy is taken, and carries the policy.
+
+    BasePolicy policy;
+    policy.entity = "reds";
+    policy.corpora = "so3";
+    policy.checkout = f.m.p.parent + "/spearka";
+    policy.image = "spearka:1-base";
+    require(save_base_policy(state + "/base-policy", policy), "a policy is written");
+    std::ofstream(path) << format_request(Request{new_commit, false, "rebuild_base"});
+    chmod(path.c_str(), 0600);
+    outcome = take_request(state, new_commit, why);
+    require(outcome.present && outcome.taken, "a rebuild with a policy is taken");
+    require(outcome.request.operation == "rebuild_base", "and it is a rebuild");
+    require(outcome.base.entity == "reds" && outcome.base.corpora == "so3",
+        "and it carries the policy");
+
+    // The policy is read again for every run: taking it away ends the permission.
+
+    require(save_base_policy(state + "/base-policy", {}), "the policy is taken away");
+    std::ofstream(path) << format_request(Request{new_commit, false, "rebuild_base"});
+    chmod(path.c_str(), 0600);
+    outcome = take_request(state, new_commit, why);
+    require(outcome.present && !outcome.taken, "a rebuild after the policy is taken away");
+    require(!fs::exists(path), "and it is moved aside");
+
+    // The mailbox is a regular file of this user: a symlink is not read as one.
+
+    std::string link = state + "/request-symlink";
+    require(!fs::exists(path), "the mailbox is free");
+    fs::create_symlink("/etc/passwd", path);
+    outcome = take_request(state, new_commit, why);
+    require(!outcome.present, "a symlink is not a request");
+    fs::remove(path);
+    fs::remove(link);
+}
+
+/**
  * @brief Runs every test of this file.
  *
  * @return 0; the first failure ends the program with 1.
@@ -818,5 +908,6 @@ int main()
     test_authorization();
     test_base_policy();
     test_rebuild_base();
+    test_mailbox();
     std::puts("Maintenance controller fixture: OK");
 }

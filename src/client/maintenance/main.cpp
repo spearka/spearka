@@ -362,8 +362,11 @@ static std::string configured_image(Runner &runner)
 /**
  * @brief Deploys the head of the branch, when it is not deployed yet.
  *
- * On its own it leaves an open terminal alone, waits for the commit to be two
- * minutes old, and does not try again a commit that failed.
+ * on its own it leaves an open terminal alone, waits for the commit to be two
+ * minutes old, and does not try again a commit that failed. The one request
+ * the operator left in the mailbox is read only once the plan is known to run:
+ * a rebuild is then run against the policy of the host, and a request that is
+ * refused or stale is moved aside without deploying anything.
  *
  * @param plan       Its parent, branch and program.
  * @param state      The state directory.
@@ -371,7 +374,7 @@ static std::string configured_image(Runner &runner)
  * @return The exit status.
  */
 
-static int deploy(Plan plan, const std::string &state, bool automatic)
+static int deploy(Plan plan, const std::string &state, bool automatic, bool mailbox = false)
 {
     HostRunner runner;
     Journal journal;
@@ -398,6 +401,19 @@ static int deploy(Plan plan, const std::string &state, bool automatic)
     if (text == plan.deployed) {
         std::fprintf(stderr, "%s is deployed already (%.12s).\n", plan.branch.c_str(), text.c_str());
         return 0;
+    }
+    if (mailbox) {
+        const RequestOutcome outcome = take_request(state, text, why);
+        if (outcome.present && !outcome.taken) {
+            std::fprintf(stderr, "A request was refused: %s. Nothing was deployed.\n", why.c_str());
+            return refused;
+        }
+        if (outcome.taken) {
+            plan.request = outcome.request;
+            plan.base = outcome.base;
+            if (!plan.base.entity.empty())
+                std::fprintf(stderr, "A rebuild was asked for, against the base policy of the host.\n");
+        }
     }
     if (automatic) {
         if (load_journal(plan.work, journal) && journal.state != COMPLETE) {
@@ -782,7 +798,7 @@ int main(int argc, char **argv)
         }
         if (take_lock(state) < 0)
             return automatic ? 0 : 2;
-        return deploy(plan, state, automatic);
+        return deploy(plan, state, automatic, true);
     }
 
     Journal journal;

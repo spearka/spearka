@@ -103,6 +103,13 @@ runs it as any other::
     spearka-maintenance plan   --parent /opt/llm --commit FULL_COMMIT --rebuild-base
     spearka-maintenance apply  --parent /opt/llm --commit FULL_COMMIT --rebuild-base
 
+The automatic deployment (``auto run``) reads the mailbox: a request the
+operator drops in ``~/.local/state/spearka-maintenance/request`` is taken when
+it names exactly the head of the branch and, for a rebuild, is covered by a
+whole policy of the host. A request that is refused or stale is moved aside
+without deploying anything; a request that is taken deploys or rebuilds as
+asked, and the journal records what it was allowed to do.
+
 The base is built **before** anything is stopped, from the corpora and the
 knowledge the policy names, under a name of its own; it is given the name of
 the one in use only once the code is built and tested, and the former one stays

@@ -213,6 +213,42 @@ bool save_deployed(const Plan &plan);
 
 std::string load_deployed(const Plan &plan);
 
+// What a pending request of the mailbox made of the read.
+
+struct RequestOutcome {
+    // Whether a request file was there at all.
+    bool present = false;
+
+    // Whether it was taken: well formed, naming exactly the head, and, for a
+    // rebuild, covered by a whole policy of the host.
+    bool taken = false;
+
+    // What it asked for, when taken; for a rebuild, the policy it runs against.
+    Request request;
+    BasePolicy base;
+
+    // Why it was refused, when present but not taken.
+    std::string why;
+};
+
+/**
+ * @brief Reads the one pending request of the mailbox of a state directory.
+ *
+ * The mailbox is the narrow channel the operator drops a request into, in the
+ * state directory no container reaches; an agent cannot write it. A request is
+ * taken when it is exactly one request of a closed operation, names exactly
+ * the head given, and, for a rebuild, is covered by a whole policy of the host
+ * read again here. A request that is refused, and one that is taken, are moved
+ * aside, so that neither is read twice.
+ *
+ * @param state  The state directory.
+ * @param head   The exact commit the branch is on.
+ * @param why    Receives the reason of a refusal.
+ * @return What the read made of it.
+ */
+
+RequestOutcome take_request(const std::string &state, const std::string &head, std::string &why);
+
 /**
  * @brief Checks that a plan may be applied, without changing anything.
  *

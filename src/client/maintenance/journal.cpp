@@ -2,6 +2,7 @@
 #include "controller.h"
 #include <cerrno>
 #include <cstdio>
+#include <ctime>
 #include <fcntl.h>
 #include <filesystem>
 #include <map>
@@ -419,6 +420,73 @@ bool load_base_policy(const std::string &path, BasePolicy &policy, std::string &
         return false;
     }
     return true;
+}
+
+/**
+ * @brief Moves a request aside, so that it is not read twice.
+ *
+ * The moved request is kept under a name of the state directory that nothing
+ * else writes; a failed move leaves the request where it is, to be refused
+ * again rather than lost.
+ *
+ * @param path  The request.
+ * @return true when it is moved.
+ */
+
+static bool move_request(const std::string &path)
+{
+    const std::string aside = path + ".handled-" + std::to_string(time(nullptr));
+    return rename(path.c_str(), aside.c_str()) == 0 || errno == ENOENT;
+}
+
+RequestOutcome take_request(const std::string &state, const std::string &head, std::string &why)
+{
+    RequestOutcome outcome;
+    const std::string path = state + "/request";
+    std::string text;
+
+    // Nothing is there to read: the mailbox is empty, and that is not a refusal.
+
+    if (!read_file(path, text)) {
+        std::error_code ec;
+        if (fs::exists(path) && !fs::is_symlink(path))
+            why = "the request cannot be read";
+        return outcome;
+    }
+    outcome.present = true;
+
+    Request request;
+    if (!parse_request(text, request)) {
+        why = "the request is not one request of a closed operation";
+        move_request(path);
+        return outcome;
+    }
+
+    // It must name exactly the head given: a request for another commit is
+    // refused rather than taken for this one's.
+
+    if (request.commit != head) {
+        why = "the request does not name the head of the branch";
+        move_request(path);
+        return outcome;
+    }
+
+    // A rebuild runs against what the operator allowed on this host, never
+    // against what a request named: no policy, no rebuild.
+
+    if (request.operation == "rebuild_base") {
+        BasePolicy policy;
+        if (!load_base_policy(state + "/base-policy", policy, why)) {
+            move_request(path);
+            return outcome;
+        }
+        outcome.base = policy;
+    }
+
+    outcome.taken = true;
+    outcome.request = request;
+    move_request(path);
+    return outcome;
 }
 
 }
