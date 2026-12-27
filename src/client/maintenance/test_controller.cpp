@@ -734,6 +734,8 @@ static void test_rebuild_base()
 
     Fixture h(IN_PLACE);
     h.m.p.base.entity = "reds";
+    h.m.p.base.corpora = "so3";
+    h.m.p.base.checkout = h.m.p.parent + "/spearka";
     h.m.p.base.image = "spearka:1-base";
     h.m.p.request.operation = "rebuild_base";
     h.j.plan.request.operation = "rebuild_base";
@@ -747,6 +749,31 @@ static void test_rebuild_base()
     require(load_journal(h.m.p.work, again), "its journal reads back");
     require(again.plan.request.operation == "rebuild_base", "and names the operation");
     require(again.plan.base.entity == "reds", "and the policy it was allowed");
+
+    // A rebuild plan is rejected when its policy is not whole: an image or a
+    // path left empty never reaches a docker tag.
+
+    for (const char *field : {"image", "corpora", "checkout"}) {
+        Fixture k(IN_PLACE);
+        k.m.p.request.operation = "rebuild_base";
+        k.j.plan.request.operation = "rebuild_base";
+        k.m.p.base.entity = "reds";
+        k.m.p.base.corpora = "so3";
+        k.m.p.base.checkout = k.m.p.parent + "/spearka";
+        k.m.p.base.image = "spearka:1-base";
+        k.j.plan.base = k.m.p.base;
+        if (std::string(field) == "image")
+            k.m.p.base.image = "";
+        else if (std::string(field) == "corpora")
+            k.m.p.base.corpora = "";
+        else
+            k.m.p.base.checkout = "";
+        k.j.plan.base = k.m.p.base;
+        std::string why_k;
+        require(!validate_plan(k.m.p), std::string("reject an empty base ") + field);
+        require(!execute(k.j, k.m, why_k) && !why_k.empty() && k.m.bases_built == 0,
+            std::string("an empty base ") + field + " is refused");
+    }
 }
 
 /**

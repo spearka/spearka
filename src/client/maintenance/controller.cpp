@@ -51,6 +51,28 @@ bool image_ok(const std::string &image)
 }
 
 /**
+ * @brief Tells whether a base policy is whole, or none at all.
+ *
+ * A rebuild runs against what the operator allowed, never against what a
+ * request or a checkout named: an empty entity means no rebuild was allowed
+ * and the plan stays a redeploy, and any policy that is there must name every
+ * directory and image the rebuild builds from. A half policy is refused, so
+ * that no run can reach a docker tag with an empty name.
+ *
+ * @param base  The policy.
+ * @return true when it is whole or none.
+ */
+
+static bool base_policy_ok(const BasePolicy &base)
+{
+    if (base.entity.empty())
+        return true;
+    return !base.corpora.empty() && !base.checkout.empty() && !base.image.empty() &&
+        path_ok(base.checkout) &&
+        (base.private_dir.empty() || path_ok(base.private_dir)) && image_ok(base.image);
+}
+
+/**
  * @brief Checks the form of a plan, without looking at the machine.
  *
  * @param p  The plan.
@@ -67,7 +89,8 @@ bool validate_plan(const Plan &p)
         p.branch.find_first_not_of("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz"
                                    "0123456789._/-") == std::string::npos &&
         (p.image.empty() || image_ok(p.image)) && valid_commit(p.request.commit) &&
-        (p.container.empty() || (p.container.size() == 64 && valid_commit(p.container)));
+        (p.container.empty() || (p.container.size() == 64 && valid_commit(p.container))) &&
+        base_policy_ok(p.base);
 }
 
 /**
@@ -1178,6 +1201,16 @@ bool execute(Journal &j, Runner &r, std::string &why)
     Context c{j, r, ""};
     const size_t disruptive = step_of("suspend sessions");
     std::string cause;
+
+    // A rebuild runs against a policy the operator left whole. A half policy
+    // is refused before any step runs, so that no command can reach a docker
+    // tag with an empty name.
+    if (j.plan.request.operation == "rebuild_base" && !base_policy_ok(j.plan.base)) {
+        j.state = REFUSED;
+        save_journal(j);
+        why = "the rebuild plan names a base policy that is not whole";
+        return false;
+    }
 
     if (j.state != ROLLING_BACK) {
         size_t i = step_of(j.step);
