@@ -52,6 +52,11 @@
 #               Without one SPEARKA can edit a kernel but not build it.
 #   --state     where conversations, knowledge, audit and the logins land on
 #               this machine (default ~/.local/state/spearka)
+#   --keep-awake  keep this machine awake for as long as this run's container
+#               lives: a sleep inhibitor (systemd/logind) taken when the
+#               container starts and released when it ends, stopped or crashes
+#               -- never beyond it. A machine without a session bus is said
+#               so; nothing else changes on this run.
 #   --list      print the image's corpora and exit
 #   --build     make a new image, TAG, out of the image and your state: the
 #               corpora you registered, their index and the knowledge you
@@ -306,6 +311,7 @@ MODEL_NAME="${SPEARKA_MODEL_NAME:-qwen4}"
 PROVIDER="${SPEARKA_PROVIDER:-}"
 MODEL="${SPEARKA_MODEL:-}"
 STATE="${SPEARKA_STATE_DIR:-$(spearka_user_dir "${XDG_STATE_HOME:-$HOME/.local/state}")}"
+KEEP_AWAKE=0
 CORPUS=""
 TREE=""
 PULL=0
@@ -319,7 +325,7 @@ IMPORT_FILES=()
 TOOLCHAINS=()
 ARGS=()
 
-usage() { sed -n '2,102p' "$0" | sed 's/^# \{0,1\}//'; exit "${1:-0}"; }
+usage() { sed -n '2,103p' "$0" | sed 's/^# \{0,1\}//'; exit "${1:-0}"; }
 die() { flush_notices; echo "spearka: $*" >&2; exit 1; }
 
 # named_image WORD sets IMAGE to what SPEARKA_IMAGE_<WORD> says, for a WORD that
@@ -362,6 +368,7 @@ while [ $# -gt 0 ]; do
             IMPORT_FILES+=("$2"); shift 2 ;;
         --toolchains) TOOLCHAINS+=("$2"); shift 2 ;;
         --state)    STATE="$2"; shift 2 ;;
+        --keep-awake) KEEP_AWAKE=1; shift ;;
         --list)     LIST=1; shift ;;
         --install)  INSTALL=1; shift ;;
         --vscode|--background|--stop) EDITOR_MODE="${1#--}"; shift ;;
@@ -1832,12 +1839,93 @@ if [ -n "${WAYLAND_DISPLAY:-}" ] && [[ "${XDG_CURRENT_DESKTOP:-}" == *GNOME* ]] 
         >/dev/null 2>&1 || true
 fi
 
+# Keeping the machine awake is a host-side decision, taken here and never
+# from inside the container: a systemd/logind sleep inhibitor for exactly as
+# long as this run's container lives. The inhibitor is a child of this
+# script: when the script ends -- normally, on Ctrl-C, or on a signal -- the
+# inhibitor ends with it, and logind releases the lock, so a crash of either
+# releases the machine instead of blocking sleep for good. It blocks only
+# what the operator asked not to happen (sleep); it changes no power
+# profile, and a machine with no session bus keeps running with a line said
+# once, which is how a container or a WSL shell meets this path.
+
+AWAKE_PID=""
+inhibitor_cleanup() {
+    if [ -n "$AWAKE_PID" ] && kill -0 "$AWAKE_PID" 2>/dev/null; then
+        kill "$AWAKE_PID" 2>/dev/null || true
+    fi
+}
+
+start_keep_awake() {
+    [ "$KEEP_AWAKE" = 1 ] || return 0
+
+    # A session attached to a container already running does not keep the
+    # machine awake: that container has no end this launcher could wait
+    # for, and holding the lock until the session detaches would be the
+    # indefinite block asked against. Only a run this launcher ends with
+    # the machine takes the inhibitor.
+
+    case "$EDITOR_MODE" in
+        attach|chat)
+            echo "spearka: --keep-awake applies to a run this launcher starts: an attached session takes no inhibitor" >&2
+            return 0 ;;
+    esac
+
+    # One inhibitor, held by this script's lifetime: what=sleep, the mode
+    # that keeps the machine awake without dimming the screen or grabbing
+    # keys. block-mode inhibitors die with their process, so the release
+    # needs no cleanup beyond ending this script.
+    #
+    # systemd-inhibit exits nonzero right away when it cannot reach logind
+    # (no session bus, as in a container): that failure is watched for, and
+    # the run keeps going with the line said, rather than pretending the
+    # machine is held awake.
+    #
+    # INHIBIT_CMD names the tool, and exists for the test that drives this
+    # function against a stand-in; on a machine it is always systemd-inhibit.
+
+    inhibit="${INHIBIT_CMD:-systemd-inhibit}"
+
+    if ! command -v "$inhibit" >/dev/null 2>&1; then
+        echo "spearka: --keep-awake: no systemd-inhibit on this machine: the machine may still suspend" >&2
+        return 0
+    fi
+
+    "$inhibit" --what=sleep --mode=block \
+        --who=spearka --why="SPEARKA run is active (container $NAME)" \
+        sleep infinity >/dev/null 2>&1 &
+    AWAKE_PID=$!
+
+    sleep 0.2
+    if kill -0 "$AWAKE_PID" 2>/dev/null; then
+        add_exit_cleanup inhibitor_cleanup
+        echo "spearka: the machine stays awake while this run lives (released on stop, exit or crash)" >&2
+    else
+        wait "$AWAKE_PID" 2>/dev/null
+        echo "spearka: --keep-awake: no session bus to hold an inhibitor on: the machine may still suspend" >&2
+        AWAKE_PID=""
+    fi
+}
+
 # Automatic browser pairing is an optional operator-side transport. The
 # native host is temporary, and its registry never enters a container bind.
 NATIVE_SESSION=""
 NATIVE_WATCH_PID=""
 NATIVE_HOST=""
 NATIVE_ARGS=()
+
+# The two EXIT handlers chain: whoever registers last runs first and
+# re-arms the other's handler, so neither drops the other's work.
+
+add_exit_cleanup() {
+    local handler="$1"
+    if [ -n "${EXIT_CLEANUP:-}" ]; then
+        handler="$handler; $EXIT_CLEANUP"
+    fi
+    EXIT_CLEANUP="$handler"
+    trap "$EXIT_CLEANUP" EXIT
+}
+
 native_cleanup() {
     if [ -n "$NATIVE_WATCH_PID" ]; then
         kill "$NATIVE_WATCH_PID" 2>/dev/null || true
@@ -1846,6 +1934,14 @@ native_cleanup() {
     if [ -n "$NATIVE_SESSION" ] && [ -x "$NATIVE_HOST" ]; then
         "$NATIVE_HOST" cleanup "$NATIVE_SESSION" >/dev/null 2>&1 || true
     fi
+}
+
+# The two EXIT traps chain: whoever registered last runs first and re-arms
+# the other, so neither drops the other's work.
+
+chain_exit_trap() {
+    local handler="$1"
+    trap "$handler; $2" EXIT
 }
 
 # The host requires only the system Python and the existing Docker CLI.
@@ -1877,7 +1973,7 @@ else
     NATIVE_SOURCE=""
 fi
 if [ -n "$NATIVE_SOURCE" ]; then
-    trap native_cleanup EXIT
+    add_exit_cleanup native_cleanup
     trap 'exit 130' INT
     trap 'exit 143' TERM
     trap 'exit 129' HUP
@@ -1892,6 +1988,11 @@ if [ -n "$NATIVE_SOURCE" ]; then
     fi
 fi
 
+# The inhibitor is taken here, beside the container it serves: taken once
+# the container's own registration is settled, released by the EXIT trap
+# whenever the container ends -- stop, exit or crash.
+
+start_keep_awake
 
 docker run --rm --name "$NAME" "${NATIVE_ARGS[@]}" "${TTY[@]}" \
     "${TERMINAL_ENV[@]}" \
