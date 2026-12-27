@@ -51,6 +51,7 @@
 #include <client/learning/strategy_learning.h>
 #include <client/learning/trajectory_learning.h>
 #include <client/models/model_backend.h>
+#include <client/maintenance/request.h>
 #include <client/normative/requirement_set.h>
 #include <client/retrieval/embedding.h>
 #include <client/runtime/budgets.h>
@@ -4045,6 +4046,7 @@ static int claude(int argc, char **argv)
 }
 
 static const struct sp_command commands[] = {
+	{ "maintenance", sp_maintenance::request_command, "prepare a host maintenance request (no host execution)" },
 	{ "corpus", corpus, "corpora and their index: registry, indexing, status, MCP server" },
 	{ "eval", eval, "evaluations and benchmarks" },
 	{ "setup", setup, "machine and image set-up" },

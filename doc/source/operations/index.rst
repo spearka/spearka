@@ -14,3 +14,4 @@ test suites, and where every file lives.
    testing
    directory_layout
    checkout_migration
+   maintenance_controller

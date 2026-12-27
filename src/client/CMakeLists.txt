@@ -22,10 +22,12 @@ add_subdirectory(training)
 add_subdirectory(eval)
 add_subdirectory(benchmarks)
 
+add_subdirectory(maintenance)
 add_subdirectory(spearka-chat)
 add_subdirectory(spearka-network-watch)
 
 spearka_component(client)
+target_link_libraries(spearkaclient PUBLIC spearka_maintenance_request)
 
 if(SPEARKA_BUILD_SNR)
   add_subdirectory(snr)
