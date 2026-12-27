@@ -38,6 +38,7 @@ class AuditReader;
 class Bridge;
 class Cond;
 class EventService;
+class HostSession;
 class Lock;
 class Reply;
 class SpearkaProcess;
@@ -621,6 +622,7 @@ struct bridge_opts {
 	bridge_events_sink_fn event_sink;	/**< Takes every turn's end; NULL: none. */
 	void *event_sink_ctx;
 	EventService *event_service;	/**< NULL: events are off. */
+	HostSession *host_session;	/**< NULL: no host_command tool. */
 };
 
 /**
@@ -639,6 +641,7 @@ public:
 	Set *allowed;
 	sp_val *env;				/**< Dict of name to text. */
 	EventService *event_service;
+	HostSession *host_session;	/**< NULL without --host-session. */
 	Set *groups;			/**< The service's groups; empty without one. */
 	bridge_events_sink_fn event_sink;	/**< Fans out to the service and opts' sink. */
 	void *event_sink_ctx;
@@ -841,9 +844,28 @@ public:
 	static sp_val *model_turns(Bridge *self, const sp_val *arguments);
 
 	/**
+	 * @brief Tells whether this bridge has a tool.
+	 *
+	 * @param name  The name; NULL for none.
+	 * @return True for one of chatgpt_bridge_tool_names(), and for host_command
+	 *         when the operator gave a session host.
+	 */
+
+	bool has_tool(const char *name) const;
+
+	/**
+	 * @brief Gives the tool definitions of this bridge.
+	 *
+	 * @return A new list: chatgpt_bridge_tools(), then host_command when the
+	 *         operator gave a session host.
+	 */
+
+	sp_val *tools() const;
+
+	/**
 	 * @brief Runs one tool by name.
 	 *
-	 * @param name       One of chatgpt_bridge_tool_names().
+	 * @param name       One of the bridge's tools, as has_tool().
 	 * @param arguments  The tool's arguments; must be a dict.
 	 * @return What the tool answers; NULL with a pending error.
 	 * @exception chatgpt_bridge_ToolError for an unknown tool, arguments that
@@ -1005,6 +1027,7 @@ struct chatgpt_bridge_options {
 	Strv *event_callback_host;
 	bool event_allow_private;		/**< Test receivers only. */
 	const char *event_ca_file;		/**< Test receivers only; NULL when not given. */
+	const char *host_session;		/**< NULL when not given: off. */
 };
 
 /**
@@ -1049,7 +1072,7 @@ ThinkingPolicy *chatgpt_bridge_operator_thinking(const char *profile,
  *              [--launcher PATH] [--thinking PROFILE] [--thinking-budget N]
  *              [--new-token] [--event-group NAME]...
  *              [--event-callback-host HOST]... [--event-allow-private]
- *              [--event-ca-file FILE].
+ *              [--event-ca-file FILE] [--host-session SOCKET].
  * @return 0 once stopped; 2 on a usage or configuration error.
  */
 

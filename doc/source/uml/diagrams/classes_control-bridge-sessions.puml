@@ -26,6 +26,7 @@ package "bridge" <<Frame>> {
     + thinking : ThinkingPolicy*
     + event_sink : bridge_events_sink_fn
     + event_service : EventService*
+    + host_session : HostSession*
   }
   class chatgpt_bridge_options <<struct>> {
     + host : const char*
@@ -94,6 +95,12 @@ package "bridge" <<Frame>> {
     + log : sp_val*
     + {static} create(int64_t, sp_val*, sp_val*) : Reply*
   }
+  class HostSession {
+    + socket_path : const char*
+    + {static} create(const char*, const char*) : HostSession*
+    + {static} definition() : sp_val*
+    + command(const sp_val*) : sp_val*
+  }
   class EventService
 }
 
@@ -110,6 +117,7 @@ chatgpt_bridge_options ..> Bridge : chatgpt_bridge_main()
 Bridge *--> "*" SpearkaProcess : sessions
 Bridge *--> "1" AuditReader : audit
 Bridge o--> "0..1" EventService : event_service
+Bridge o--> "0..1" HostSession : host_session
 Bridge o--> "0..1" ThinkingPolicy : thinking
 Bridge *--> "1" Lock : lock
 Bridge ..> Reply : chatgpt_bridge_respond()

@@ -88,6 +88,9 @@ Tools
        each item's id, state and turn — never the plan's text
    * - ``supervisor_start``
      - start the local supervisor over an explicit plan (below)
+   * - ``host_command``
+     - run one shell command on the operator's machine; only with
+       ``--host-session`` (below)
 
 Each tool carries the MCP annotations that tell a client whether it mutates
 (``readOnlyHint``, ``destructiveHint``, ``openWorldHint``); the readers are
@@ -101,6 +104,36 @@ a bridge starts is the operator's — ``spearka-connect start --safe|--ask|--aut
 — and a client cannot change it.  The thinking profile is the operator's too:
 ``--thinking`` / ``--thinking-budget`` are checked when the bridge starts, and
 a client cannot pass them.
+
+.. _bridge_host_session:
+
+Commands on the host
+--------------------
+
+``host_command`` gives the client a shell of the operator's account, outside
+any container, through the :ref:`dedicated session host <session_host>`.  It
+is off: the tool is not listed and its name is unknown until the operator does
+both of these, on the host itself:
+
+.. code-block:: console
+
+   $ spearka-session --auto
+   $ spearka-chat bridge serve --port 8766 \
+         --host-session ~/.local/state/spearka-maintenance/session/host.sock
+
+The socket is the one ``spearka-session`` prints.  The flag alone runs
+nothing: the host's activation is checked for each command, and Ctrl-C on the
+host ends the access at once while the bridge goes on.  The flag is refused as
+root, in a container, and for a bridge that listens beyond the loopback.  So
+the bridge ``spearka-connect`` runs in the container cannot have it: no mount,
+privilege or socket is added to the container, and none must be.
+
+The answer gives the stage the command reached, its real exit code or signal,
+and both outputs, each cut to ``max_chars`` and marked when it is.  A command
+runs 60 seconds by default and 110 at most.  There is no sandbox, no filter
+and no question for each command: who holds the bridge's token has the
+operator's rights for as long as both programs run.  The bridge logs that the
+tool was called, never the command.
 
 Reaching it from ChatGPT
 ------------------------

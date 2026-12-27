@@ -27,7 +27,7 @@ add_subdirectory(spearka-chat)
 add_subdirectory(spearka-network-watch)
 
 spearka_component(client)
-target_link_libraries(spearkaclient PUBLIC spearka_maintenance_request)
+target_link_libraries(spearkaclient PUBLIC spearka_maintenance_request spearka_maintenance_session)
 
 if(SPEARKA_BUILD_SNR)
   add_subdirectory(snr)

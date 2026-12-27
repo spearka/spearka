@@ -130,7 +130,8 @@ classes are written.
    * - ``cli/``
      - Interactive REPL, startup, operator commands and UI adapters.
    * - ``bridge/``
-     - MCP session bridge, event delivery, subscriptions and bridge client.
+     - MCP session bridge, event delivery, subscriptions, bridge client and
+       the client of the host session.
    * - ``supervisor/``
      - Local plan execution, acceptance review and supervisor journal.
    * - ``task/``

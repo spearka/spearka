@@ -25,6 +25,7 @@
 #include <common/sp_time.h>
 
 #include <client/agent/integration/agent_context.h>
+#include <client/bridge/bridge_host_session.h>
 #include <client/bridge/bridge_subscriptions.h>
 #include <client/bridge/bridge_webhooks.h>
 #include <client/models/thinking.h>
@@ -2048,6 +2049,7 @@ Bridge *Bridge::create(const char *launcher, const Strv *roots,
 	 */
 
 	self->event_service = opts ? opts->event_service : NULL;
+	self->host_session = opts ? opts->host_session : NULL;
 	self->groups = self->event_service ? self->event_service->groups->copy() :
 					     Set::create();
 
@@ -3278,9 +3280,43 @@ sp_val *Bridge::model_turns(Bridge *self, const sp_val *arguments)
 typedef sp_val *(*bridge_tool_fn)(Bridge *self, const sp_val *arguments);
 
 /**
+ * @brief Tells whether this bridge has a tool.
+ *
+ * @param name  The name; NULL for none.
+ * @return True for one of chatgpt_bridge_tool_names(), and for host_command
+ *         when the operator gave a session host.
+ */
+
+bool Bridge::has_tool(const char *name) const
+{
+	if (!name)
+		return false;
+
+	return Set::has(chatgpt_bridge_tool_names(), name) ||
+	       (this->host_session && sp_streq(name, HOST_SESSION_TOOL));
+}
+
+/**
+ * @brief Gives the tool definitions of this bridge.
+ *
+ * @return A new list: chatgpt_bridge_tools(), then host_command when the
+ *         operator gave a session host.
+ */
+
+sp_val *Bridge::tools() const
+{
+	sp_val *all = spv_copy(chatgpt_bridge_tools());
+
+	if (this->host_session)
+		spv_append(all, HostSession::definition());
+
+	return all;
+}
+
+/**
  * @brief Runs one tool by name.
  *
- * @param name       One of chatgpt_bridge_tool_names().
+ * @param name       One of the bridge's tools, as has_tool().
  * @param arguments  The tool's arguments; must be a dict.
  * @return What the tool answers; NULL with a pending error.
  * @exception chatgpt_bridge_ToolError for an unknown tool, arguments that
@@ -3309,7 +3345,7 @@ sp_val *Bridge::call(const char *name, const sp_val *arguments)
 		{ "supervisor_start", Bridge::supervisor_start },
 	};
 
-	if (!name || !Set::has(chatgpt_bridge_tool_names(), name))
+	if (!has_tool(name))
 		return static_cast<sp_val*>(sp_raise(&chatgpt_bridge_ToolError, "unknown tool: %s", name ? name : "None"));
 
 	if (!spv_is_dict(arguments))
@@ -3319,6 +3355,9 @@ sp_val *Bridge::call(const char *name, const sp_val *arguments)
 		if (sp_streq(table[i].name, name))
 			return table[i].run(this, arguments);
 	}
+
+	if (this->host_session && sp_streq(name, HOST_SESSION_TOOL))
+		return this->host_session->command(arguments);
 
 	return static_cast<sp_val*>(sp_raise(&chatgpt_bridge_ToolError, "unknown tool: %s", name));
 }
@@ -3785,9 +3824,10 @@ static sp_val *dispatch(Bridge *bridge, const char *method, const sp_val *ident,
 		return rpc_result(ident, spv_dict(), modern);
 
 	if (sp_streq(method, "tools/list")) {
-		sp_val *listed = spv_dict_of("tools", spv_copy(chatgpt_bridge_tools()), NULL);
+		sp_val *tools = bridge->tools();
+		sp_val *listed = spv_dict_of("tools", tools, NULL);
 
-		spv_set_int(log, "tools", (int64_t)spv_len(chatgpt_bridge_tools()));
+		spv_set_int(log, "tools", (int64_t)spv_len(tools));
 
 		if (modern) {
 			spv_set_int(listed, "ttlMs", CHATGPT_BRIDGE_LIST_TTL_MS);
@@ -3803,7 +3843,7 @@ static sp_val *dispatch(Bridge *bridge, const char *method, const sp_val *ident,
 
 		spv_set_str(log, "tool", printable(name, 64));
 
-		if (!spv_is_str(name) || !Set::has(chatgpt_bridge_tool_names(), spv_as_str(name)))
+		if (!spv_is_str(name) || !bridge->has_tool(spv_as_str(name)))
 			return rpc_error(ident, CHATGPT_BRIDGE_INVALID_PARAMS,
 					 sp_cat("Unknown tool: ", printable(name, 64), NULL), NULL);
 
@@ -4602,7 +4642,7 @@ static int failed(void)
  *              [--launcher PATH] [--thinking PROFILE] [--thinking-budget N]
  *              [--new-token] [--event-group NAME]...
  *              [--event-callback-host HOST]... [--event-allow-private]
- *              [--event-ca-file FILE].
+ *              [--event-ca-file FILE] [--host-session SOCKET].
  * @return 0 once stopped; 2 on a usage or configuration error.
  */
 
@@ -4616,6 +4656,7 @@ int chatgpt_bridge_main(int argc, char **argv)
 	struct chatgpt_bridge_options options = { 0 };
 	ThinkingPolicy *thinking;
 	EventService *events;
+	HostSession *host_session = NULL;
 	struct chatgpt_bridge_handler *handler;
 	Strv *origins, *roots;
 	Set *groups;
@@ -4667,6 +4708,10 @@ int chatgpt_bridge_main(int argc, char **argv)
 		.help = "test receivers only: allow callbacks to private and loopback addresses" }));
 	parser->add("--event-ca-file", SP_TEMP(struct sp_args_opt, {
 		.help = "test receivers only: the CA their certificate is checked against" }));
+	parser->add("--host-session", SP_TEMP(struct sp_args_opt, {
+		.help = "the socket of a spearka-session host of this account: offers the "
+			"host_command tool, an unconfined shell on this machine (default: off; "
+			"refused in a container and off the loopback)" }));
 	args = parser->parse_argv(argc, argv);
 
 	if (!args)
@@ -4687,6 +4732,7 @@ int chatgpt_bridge_main(int argc, char **argv)
 	options.event_callback_host = list_option(args, "event_callback_host");
 	options.event_allow_private = spv_truthy(Args::get(args, "event_allow_private"));
 	options.event_ca_file = Args::get_str(args, "event_ca_file");
+	options.host_session = Args::get_str(args, "host_session");
 
 	thinking = chatgpt_bridge_operator_thinking(options.thinking, options.thinking_budget,
 						    NULL);
@@ -4702,6 +4748,19 @@ int chatgpt_bridge_main(int argc, char **argv)
 		parser->error("%s", reason);
 
 		return Args::exit_code();
+	}
+
+	if (options.host_session) {
+		host_session = HostSession::create(options.host_session, options.host);
+
+		if (!host_session) {
+			char *reason = sp_strdup(sp_err_msg());
+
+			sp_err_clear();
+			parser->error("%s", reason);
+
+			return Args::exit_code();
+		}
 	}
 
 	state_dir = sp_path_pure(options.state_dir);
@@ -4749,6 +4808,7 @@ int chatgpt_bridge_main(int argc, char **argv)
 				    .allowed = options.allow_arg,
 				    .thinking = thinking,
 				    .event_service = events,
+				    .host_session = host_session,
 			    }));
 	origins = chatgpt_bridge_default_origins()->copy();
 	origins->extend(options.allow_origin);
@@ -4775,6 +4835,7 @@ int chatgpt_bridge_main(int argc, char **argv)
 	       Set::len(groups) ? sp_join(", ", groups->sorted()) : "off",
 	       events && options.event_allow_private ? " (private callbacks allowed: test only)" :
 						       "");
+	printf("  host shell : %s\n", host_session ? host_session->socket_path : "off");
 	printf("  For ChatGPT, expose this port through an HTTPS tunnel and add "
 	       "https://<tunnel>/mcp/<token> as a connector (no authentication).\n");
 	fflush(stdout);

@@ -191,6 +191,8 @@ prints a proposal for the operator's protected mailbox. Neither the host
 state directory, its parent, the controller executable, Docker socket nor
 SSH credentials may be exposed by the inbox.
 
+.. _session_host:
+
 The dedicated session host
 --------------------------
 
@@ -257,15 +259,15 @@ account that reaches the socket can run commands through it. A container that
 was given the session directory could too, whatever the client refuses there,
 so that directory, like the state above it, must never be mounted.
 
-Bootstrap still to do
----------------------
+Checking it on a machine
+------------------------
 
 The standalone fixture covers the framing, both peer checks, refusals, bad and
 truncated replies, the real exit and signal, the time limits and the
 activation, over a private socket served by the function the host uses. The
 listening loop of the host itself is not covered: the host refuses to run in
-the container the fixture runs in. The fixture is **not** a laptop end-to-end
-run. That is for the operator, outside any container:
+the container the fixture runs in. The fixture is **not** an end-to-end run.
+On a new machine, do one outside any container:
 
 #. Install from a reviewed commit, as in *Running it* above, which also
    installs ``spearka-session``.
@@ -276,10 +278,10 @@ run. That is for the operator, outside any container:
    stderr 0 bytes``.
 #. End the host with Ctrl-C: the same client must then be refused.
 
-Neither the launcher nor the harness uses this channel: no command typed in a
-SPEARKA terminal and no tool call reaches it. A SPEARKA in a container cannot
-be its client, by the rule above. Wiring one means running a harness on the
-host, or deciding on another boundary; neither is done here.
+One part of the harness uses this channel: a session bridge the operator runs
+on the host with ``--host-session`` (:ref:`bridge_host_session`). The launcher
+does not, and no command typed in a SPEARKA terminal reaches it. A SPEARKA in a
+container cannot be its client, by the rule above.
 
 Step by step
 ------------
