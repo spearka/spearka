@@ -133,6 +133,17 @@ whole policy of the host. A request that is refused or stale is moved aside
 without deploying anything; a request that is taken deploys or rebuilds as
 asked, and the journal records what it was allowed to do.
 
+The inbox is **not** a second mailbox. It is an opt-in channel for inert
+proposals only. With no ``~/.local/state/spearka-maintenance/inbox-config``
+the channel does not exist. With a private, canonical, absolute configuration
+naming ``~/.local/state/spearka-proposals``, the launcher exposes that one
+directory to the container and sets ``SPEARKA_PROPOSAL_INBOX`` to
+``/run/spearka-maintenance-inbox``. It exposes neither the protected state,
+its parent, a credential nor an executable, and a proposal still grants no
+permission. The standalone fixture proves the launcher's opt-in and refusals,
+not a laptop end-to-end run: that validation is still a separate bootstrap
+step on real hardware.
+
 The base is built **before** anything is stopped, from the corpora and the
 knowledge the policy names, under a name of its own; it is given the name of
 the one in use only once the code is built and tested, and the former one stays

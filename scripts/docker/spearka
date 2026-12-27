@@ -1409,6 +1409,70 @@ fi
 BINDS=()
 [ -n "$SOURCE" ] && BINDS+=(-v "$SOURCE:$SOURCE_AT")
 
+# The unprivileged proposal inbox: absent means no channel. An explicit opt-in
+# names the one dedicated private directory it is bound to. Nothing else is
+# exposed through this path, and a proposal authorises nothing.
+maintenance_inbox() {
+    local home state inbox config uid want
+
+    home="${HOME:-}"
+    [ -n "$home" ] || return 0
+    case "$home" in /*) ;; *) return 0 ;; esac
+
+    state="$home/.local/state/spearka-maintenance"
+    inbox="$home/.local/state/spearka-proposals"
+    config="$state/inbox-config"
+
+    # No configuration means no channel; this is the default.
+    [ -e "$config" ] || [ -L "$config" ] || return 0
+
+    uid="$(id -u)"
+
+    # The protected state directory must be a real directory private to this
+    # user; the inbox directory is its dedicated sibling, and must be the same.
+    for want in "$state" "$inbox"; do
+        [ -d "$want" ] || die "maintenance directory is missing: $want"
+        [ ! -L "$want" ] || die "maintenance directory must not be a link: $want"
+        [ "$(stat -c '%u' -- "$want")" = "$uid" ] ||
+            die "maintenance directory is not owned by this user: $want"
+        [ "$(stat -c '%a' -- "$want")" = "700" ] ||
+            die "maintenance directory must be mode 700: $want"
+    done
+    [ "$(readlink -f "$state")" = "$state" ] ||
+        die "maintenance state directory is not canonical: $state"
+    [ "$(readlink -f "$inbox")" = "$inbox" ] ||
+        die "maintenance inbox directory is not canonical: $inbox"
+
+    # The configuration is a regular file, private to this user, naming the
+    # dedicated inbox directory and nothing else.
+    [ -f "$config" ] || die "maintenance inbox-config is not a regular file"
+    [ ! -L "$config" ] || die "maintenance inbox-config must not be a link"
+    [ "$(stat -c '%u' -- "$config")" = "$uid" ] ||
+        die "maintenance inbox-config is not owned by this user"
+    [ "$(stat -c '%a' -- "$config")" = "600" ] ||
+        die "maintenance inbox-config must be mode 600"
+
+    # Read exactly one line, the canonical absolute path to the dedicated
+    # inbox directory. A different path, a link, a missing directory, a
+    # directory not private to this user: all are refusals.
+    want="$(cat -- "$config")" || die "maintenance inbox-config cannot be read"
+    case "$want" in
+        /*) ;;
+        *) die "maintenance inbox-config must name an absolute path" ;;
+    esac
+    case "$want" in
+        *,*) die "maintenance inbox path contains a comma" ;;
+    esac
+
+    # The configuration names the dedicated sibling of the protected state,
+    # nothing else. Any other path is a refusal.
+    [ "$want" = "$inbox" ] ||
+        die "maintenance inbox-config must name the dedicated directory: $inbox"
+
+    BINDS+=(--mount "type=bind,source=$want,target=/run/spearka-maintenance-inbox")
+    ENVS+=(-e "SPEARKA_PROPOSAL_INBOX=/run/spearka-maintenance-inbox")
+}
+
 # The checkout's own spearka-connect over the image's copy, read-only: the
 # container's shell runs spearka-connect from PATH, and a launch against a
 # checkout must connect with the checkout's version, never the copy the
@@ -1573,6 +1637,10 @@ if [ "$EDITOR_MODE" = background ] && [ -n "$PROJECT_PRIVATE" ]; then
 fi
 
 ENVS=()
+
+# The opt-in inbox, once the arrays it adds to exist.
+
+maintenance_inbox
 
 # The project's knowledge layer is read in place, in the mounted tree; its
 # published knowledge is merged over the image's by the entrypoint.
