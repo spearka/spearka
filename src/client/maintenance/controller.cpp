@@ -41,7 +41,7 @@ bool path_ok(const std::string &s)
  * @return true when it is well formed.
  */
 
-static bool image_ok(const std::string &image)
+bool image_ok(const std::string &image)
 {
     const auto colon = image.rfind(':'), slash = image.rfind('/');
     return !image.empty() && image[0] != '-' && image[0] != ':' && colon != std::string::npos &&
@@ -940,6 +940,75 @@ static void clean_images(Context &c)
             c.r.run({docker, "image", "rm", "--no-prune", name});
 }
 
+/**
+ * @brief Step: rebuilds the entity base the operator allowed, while everything runs.
+ *
+ * The base is built from the corpora, the entity and the private knowledge the
+ * policy names, never from anything a request or a checkout chose. It is given
+ * a name of its own; the image in use does not change until publish_base().
+ *
+ * @param c  The run.
+ * @return true on success.
+ */
+
+static bool build_base(Context &c)
+{
+    const Plan &p = c.p();
+    if (p.request.operation != "rebuild_base")
+        return true;
+    if (p.base.entity.empty()) {
+        c.why = "a rebuild was asked for and the operator allowed none on this host";
+        return false;
+    }
+    std::vector<std::string> args{c.source() + "/scripts/docker/build-tiered.sh", "base",
+                                  "--base-corpora", p.base.corpora, "--entity", p.base.entity,
+                                  "--tag", p.base.image + "-next"};
+    if (!p.base.private_dir.empty()) {
+        args.push_back("--private");
+        args.push_back(p.base.private_dir);
+    }
+    if (!c.r.run(args))
+        return false;
+    return !image_id(c.r, p.base.image + "-next").empty();
+}
+
+/**
+ * @brief Step: gives the base just built the name of the one in use.
+ *
+ * @param c  The run.
+ * @return true on success.
+ */
+
+static bool publish_base(Context &c)
+{
+    const Plan &p = c.p();
+    if (p.request.operation != "rebuild_base")
+        return true;
+    const std::string next = p.base.image + "-next", id = image_id(c.r, next);
+    if (id.empty())
+        return false;
+    return id == image_id(c.r, p.base.image) ||
+        (c.r.run({docker, "tag", p.base.image, p.base.image + "-previous"}) &&
+         c.r.run({docker, "tag", next, p.base.image}));
+}
+
+/**
+ * @brief Gives the former base its name back.
+ *
+ * @param c  The run.
+ * @return true on success.
+ */
+
+static bool restore_base(Context &c)
+{
+    const Plan &p = c.p();
+    if (p.request.operation != "rebuild_base")
+        return true;
+    const std::string id = image_id(c.r, p.base.image + "-next");
+    return id.empty() || id != image_id(c.r, p.base.image) ||
+        c.r.run({docker, "tag", p.base.image + "-previous", p.base.image});
+}
+
 struct Step {
     const char *name;
     bool (*run)(Context &);
@@ -949,6 +1018,7 @@ static const Step steps[] = {
     {"copy source", copy_source},
     {"migration plan", migration_plan},
     {"prebuild and tests", prebuild},
+    {"build base", build_base},
     {"build image", build_image},
     {"revalidate", revalidate},
     {"suspend sessions", suspend_sessions},
@@ -958,6 +1028,7 @@ static const Step steps[] = {
     {"fast-forward main", fast_forward},
     {"build checkout", build_checkout},
     {"publish binaries", publish},
+    {"publish base", publish_base},
     {"publish image", publish_image},
     {"start", start},
     {"verify status", verify_status},
@@ -1061,6 +1132,10 @@ static bool roll_back(Context &c)
         }
         if (step_of(c.j.step) >= step_of("publish image") && !restore_image(c)) {
             c.why = "the former image does not have its name back";
+            return false;
+        }
+        if (step_of(c.j.step) >= step_of("publish base") && !restore_base(c)) {
+            c.why = "the former base does not have its name back";
             return false;
         }
         if (!restore_main(c)) {

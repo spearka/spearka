@@ -75,6 +75,43 @@ checkout is clean, leaves SPEARKA alone while it is open in a terminal, and
 does not try again a commit that failed. Each outcome is a desktop
 notification, and ``journalctl --user -u spearka-deploy`` has the log.
 
+Rebuilding the entity base
+--------------------------
+
+A redeploy renews the code of the image, not its corpora, index, standards or
+knowledge. To renew those too, the operator allows a rebuild **once**, on the
+host, and names what it may run against::
+
+    spearka-maintenance base-policy on --entity reds --corpora so3,so3-doc \
+        --private /opt/llm/spearka-private --checkout /opt/llm/spearka \
+        [--image spearka:1-base]
+
+The operator types ``BASE-POLICY reds``. What is written goes to
+``~/.local/state/spearka-maintenance/base-policy``, which no container reaches,
+and is read again for every run: ``base-policy off`` ends the permission at
+once, and ``base-policy show`` tells what it is.
+
+The policy names the entity, the corpora, the private knowledge directory and
+the checkout the base is built from. **None of these is taken from a request.**
+A request names an operation and a commit; the controller decides what that
+operation may do, and refuses a rebuild when no policy is there.
+
+A request then asks for the rebuild with ``--rebuild-base``, and the operator
+runs it as any other::
+
+    spearka-chat maintenance request --rebuild-base FULL_COMMIT
+    spearka-maintenance plan   --parent /opt/llm --commit FULL_COMMIT --rebuild-base
+    spearka-maintenance apply  --parent /opt/llm --commit FULL_COMMIT --rebuild-base
+
+The base is built **before** anything is stopped, from the corpora and the
+knowledge the policy names, under a name of its own; it is given the name of
+the one in use only once the code is built and tested, and the former one stays
+as ``spearka-previous``. A failure at any point rolls the base back with the
+rest, and the former version runs.
+
+The chat can still only write the proposal. It cannot set the policy, choose
+the corpora, the entity or the directories, or run any of this.
+
 Step by step
 ------------
 

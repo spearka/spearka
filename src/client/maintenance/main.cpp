@@ -133,15 +133,21 @@ static bool read_request(const std::string &path, Request &request)
 
 static int usage()
 {
-    std::fputs("spearka-maintenance request FULL_COMMIT [--include-data]\n"
+    std::fputs("spearka-maintenance request [--rebuild-base] FULL_COMMIT [--include-data]\n"
         "spearka-maintenance deploy --parent ABS [--branch NAME]\n"
         "    shows the commits that are not deployed, asks once, deploys them\n"
         "spearka-maintenance auto on|off|status|run --parent ABS [--branch NAME]\n"
         "    whether each commit is deployed without a question (off by default)\n"
+        "spearka-maintenance base-policy show|off\n"
+        "    what the operator allowed a rebuild to run against, and taking that away\n"
+        "spearka-maintenance base-policy on --entity NAME --corpora a,b [--private DIR]\n"
+        "    [--checkout DIR] [--image NAME:TAG]\n"
+        "    what a rebuild_base request may do on this host; the operator types it\n"
         "spearka-maintenance plan|authorize|apply --parent ABS --commit FULL_COMMIT\n"
         "    [--branch NAME] [--previous FULL_COMMIT] | --candidate ABS\n"
         "    [--image NAME:TAG]         an image of this machine to bring to the commit too\n"
         "    [--include-data] [--container FULL_CONTAINER_ID] [--request FILE]\n"
+        "    [--rebuild-base]           rebuild the entity base first, as the policy allows\n"
         "    authorize: [--hours N]     how long apply --preauthorized may use it (default 24)\n"
         "    apply:     [--preauthorized]  no question asked, no terminal needed\n"
         "spearka-maintenance resume|status --commit FULL_COMMIT\n"
@@ -530,6 +536,111 @@ static int set_automatic(const Plan &plan, bool on)
 }
 
 /**
+ * @brief Shows, changes or takes away what the operator allowed a rebuild to do.
+ *
+ * The policy is the operator's alone: it is written and read in the state
+ * directory no container reaches, and turning it off ends the permission at
+ * once. Nothing here is taken from a request.
+ *
+ * @param state  The state directory.
+ * @param argc   Argument count.
+ * @param argv   Argument vector.
+ * @return The exit status.
+ */
+
+static int base_policy(const std::string &state, int argc, char **argv)
+{
+    const std::string path = state + "/base-policy";
+    BasePolicy policy;
+    std::string why;
+    const std::string what = argc >= 3 ? argv[2] : "";
+    if (what == "show") {
+        if (!load_base_policy(path, policy, why)) {
+            std::printf("base-policy: none\n  %s\n", why.c_str());
+            return 1;
+        }
+        std::printf("entity:  %s\ncorpora: %s\nprivate: %s\ncheckout: %s\nimage: %s\n",
+            policy.entity.c_str(), policy.corpora.c_str(),
+            policy.private_dir.empty() ? "(none)" : policy.private_dir.c_str(),
+            policy.checkout.c_str(), policy.image.empty() ? "(none)" : policy.image.c_str());
+        return 0;
+    }
+    if (what == "off") {
+        if (!save_base_policy(path, {})) {
+            std::fputs("The policy cannot be taken away.\n", stderr);
+            return 1;
+        }
+        std::fputs("A rebuild is no longer allowed on this host.\n", stderr);
+        return 0;
+    }
+    if (what != "on")
+        return usage();
+
+    BasePolicy next;
+    for (int i = 3; i < argc; ++i) {
+        std::string opt(argv[i]);
+        std::string *field = nullptr;
+        if (opt == "--entity") field = &next.entity;
+        if (opt == "--corpora") field = &next.corpora;
+        if (opt == "--private") field = &next.private_dir;
+        if (opt == "--checkout") field = &next.checkout;
+        if (opt == "--image") field = &next.image;
+        if (!field || !field->empty() || i + 1 >= argc || !argv[i + 1][0])
+            return usage();
+        *field = argv[++i];
+    }
+    if (next.entity.empty() || next.corpora.empty()) {
+        std::fputs("base-policy on needs --entity and --corpora.\n", stderr);
+        return 2;
+    }
+    if (next.checkout.empty()) {
+        std::fputs("base-policy on needs --checkout: the operator names the directory the\n"
+                   "base is built from, and no request or checkout chooses it.\n",
+            stderr);
+        return 2;
+    }
+    if (next.entity.find_first_not_of("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ"
+                                      "0123456789._-") != std::string::npos) {
+        std::fputs("The entity is a name of letters, digits, dots, underscores or hyphens.\n",
+            stderr);
+        return 2;
+    }
+    if (next.corpora.find_first_not_of("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ"
+                                       "0123456789._,-") != std::string::npos) {
+        std::fputs("The corpora are names of letters, digits, dots, underscores, hyphens and commas.\n",
+            stderr);
+        return 2;
+    }
+    if (!path_ok(next.checkout) || (!next.private_dir.empty() && !path_ok(next.private_dir))) {
+        std::fputs("The directories are absolute, normalized and free of blanks.\n", stderr);
+        return 2;
+    }
+    if (!next.image.empty() && !image_ok(next.image)) {
+        std::fputs("The image is a name with a tag, such as spearka:1-base.\n", stderr);
+        return 2;
+    }
+    if (!isatty(STDIN_FILENO) || !isatty(STDERR_FILENO)) {
+        std::fputs("base-policy on needs a terminal.\n", stderr);
+        return 1;
+    }
+    std::fprintf(stderr, "A rebuild_base request will then rebuild the base of entity %s from\n"
+        "the corpora %s, on this host, with your rights, without another question.\n"
+        "Type BASE-POLICY %s\n> ", next.entity.c_str(), next.corpora.c_str(), next.entity.c_str());
+    std::string answer;
+    if (!std::getline(std::cin, answer) || answer != "BASE-POLICY " + next.entity) {
+        std::fputs("Cancelled: nothing was changed.\n", stderr);
+        return 1;
+    }
+    if (!save_base_policy(path, next)) {
+        std::fputs("The policy cannot be written.\n", stderr);
+        return 1;
+    }
+    std::fputs("A rebuild_base request is now allowed on this host, until base-policy off.\n",
+        stderr);
+    return 0;
+}
+
+/**
  * @brief Runs the controller.
  *
  * @param argc  Argument count.
@@ -547,15 +658,36 @@ int main(int argc, char **argv)
     const std::string what = action == "auto" && argc >= 3 ? argv[2] : "";
     if (action == "auto" && what != "on" && what != "off" && what != "status" && what != "run")
         return usage();
+
+    // The policy is the operator's alone and is read and written in the state
+    // directory no container reaches, so it is handled before anything a
+    // request or a checkout could influence.
+
+    if (action == "base-policy") {
+        if (!host_context()) {
+            std::fputs("Refusing maintenance outside an unprivileged host session.\n", stderr);
+            return 2;
+        }
+        const std::string state = state_directory();
+        if (state.empty() || !set_environment()) {
+            std::fputs("~/.local/state/spearka-maintenance is not a private directory.\n", stderr);
+            return 2;
+        }
+        return base_policy(state, argc, argv);
+    }
     if (!known && !head && action != "plan" && action != "authorize" && action != "apply")
         return usage();
     Plan plan;
     std::string request_file, hours, branch, deployed;
-    bool preauthorized = false;
+    bool preauthorized = false, rebuild = false;
     for (int i = action == "auto" ? 3 : 2; i < argc; ++i) {
         std::string opt(argv[i]);
         if (opt == "--include-data" && !known && !head && !plan.request.include_data) {
             plan.request.include_data = true;
+            continue;
+        }
+        if (opt == "--rebuild-base" && !known && !head && !rebuild) {
+            rebuild = true;
             continue;
         }
         if (opt == "--preauthorized" && action == "apply" && !preauthorized) {
@@ -578,6 +710,8 @@ int main(int argc, char **argv)
             return usage();
         *field = argv[++i];
     }
+    if (rebuild)
+        plan.request.operation = "rebuild_base";
     if (!plan.candidate.empty() && !(branch.empty() && deployed.empty()))
         return usage();
     if (plan.candidate.empty())
@@ -600,7 +734,8 @@ int main(int argc, char **argv)
     if (!request_file.empty()) {
         Request request;
         if (!read_request(request_file, request) || request.commit != plan.request.commit ||
-            request.include_data != plan.request.include_data) {
+            request.include_data != plan.request.include_data ||
+            request.operation != plan.request.operation) {
             std::fputs("Request does not match the independently supplied operator parameters.\n", stderr);
             return 2;
         }
@@ -624,6 +759,8 @@ int main(int argc, char **argv)
         std::fputs("~/.local/state/spearka-maintenance is not a private directory.\n", stderr);
         return 2;
     }
+    if (action == "base-policy")
+        return base_policy(state, argc, argv);
     plan.work = state + "/" + plan.request.commit;
     if (action == "auto" && what == "status") {
         const std::string deployed_now = load_deployed(plan);
@@ -700,6 +837,23 @@ int main(int argc, char **argv)
     if (chdir(plan.parent.c_str()) != 0 || !preflight(plan, runner, previous, why)) {
         std::fprintf(stderr, "Preflight refused: %s.\n", why.c_str());
         return 1;
+    }
+
+    // A rebuild runs against what the operator allowed on this host, never
+    // against what a request or a checkout named. No policy, no rebuild.
+
+    if (plan.request.operation == "rebuild_base" &&
+        !load_base_policy(state + "/base-policy", plan.base, why)) {
+        std::fprintf(stderr, "A rebuild was asked for: %s.\n", why.c_str());
+        return 1;
+    }
+    if (!plan.base.image.empty()) {
+        Plan probe = plan;
+        probe.image = plan.base.image;
+        if (!usable_image(probe, runner)) {
+            std::fprintf(stderr, "There is no base image %s here.\n", plan.base.image.c_str());
+            return 1;
+        }
     }
     std::fprintf(stderr, "Plan: %s %s\n"
         "  from:      %s\n  previous:  %s\n  approved:  %s\n"

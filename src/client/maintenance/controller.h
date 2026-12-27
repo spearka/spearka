@@ -7,6 +7,22 @@
 
 namespace sp_maintenance {
 
+/**
+ * @brief What the operator allowed the host to rebuild.
+ *
+ * Every field is chosen on the host, by the operator, and nothing here is
+ * taken from a request: a request names an operation and a commit, and the
+ * controller decides what that operation may run against.
+ */
+
+struct BasePolicy {
+    std::string entity;
+    std::string corpora;
+    std::string private_dir;
+    std::string checkout;
+    std::string image;
+};
+
 struct Plan {
     std::string parent;
     std::string candidate;
@@ -26,6 +42,11 @@ struct Plan {
     // The directories still have their former names.
 
     bool rename = false;
+
+    // What the operator allowed, when the request asks for a base rebuild.
+    // Empty leaves the plan a redeploy, however the request reads.
+
+    BasePolicy base;
 
     // Private to the host operator: no container may see these paths.
 
@@ -77,6 +98,18 @@ inline constexpr const char *ROLLED_BACK = "rolled-back";
 bool path_ok(const std::string &path);
 
 /**
+ * @brief Tells whether a name is that of an image, with its tag.
+ *
+ * The form is checked here; whether the image is on this machine is asked of
+ * docker, by usable_image().
+ *
+ * @param image  The name.
+ * @return true when it is well formed.
+ */
+
+bool image_ok(const std::string &image);
+
+/**
  * @brief Tells whether an image is one the controller can bring to a commit.
  *
  * @param plan    Its image.
@@ -117,6 +150,32 @@ bool save_automatic(const Plan &plan, bool on);
  */
 
 bool load_automatic(const Plan &plan);
+
+/**
+ * @brief Reads a rebuild policy of the host, or none.
+ *
+ * The policy is written by the operator, in the state directory the controller
+ * keeps private, and is read again for every run: taking it away ends the
+ * permission at once. It names the entity and the directories the base is
+ * built from, and never anything the agent chose.
+ *
+ * @param path     The file.
+ * @param policy   Receives it.
+ * @param why      Receives the reason of a refusal.
+ * @return true when the operator allowed a base rebuild on this host.
+ */
+
+bool load_base_policy(const std::string &path, BasePolicy &policy, std::string &why);
+
+/**
+ * @brief Writes a rebuild policy, and takes it away.
+ *
+ * @param path    The file.
+ * @param policy  What to write; an empty entity takes it away.
+ * @return true on success.
+ */
+
+bool save_base_policy(const std::string &path, const BasePolicy &policy);
 
 /**
  * @brief Checks the form of a plan, without looking at the machine.

@@ -13,10 +13,15 @@ namespace sp_maintenance {
 
 namespace fs = std::filesystem;
 
-static const char *journal_header = "SPEARKA-JOURNAL/1";
-static const char *authorization_header = "SPEARKA-AUTHORIZATION/1";
+static const char *journal_header = "SPEARKA-JOURNAL/2";
+static const char *authorization_header = "SPEARKA-AUTHORIZATION/2";
 static const char *deployed_header = "SPEARKA-DEPLOYED/1";
 static const char *automatic_header = "SPEARKA-AUTOMATIC/1";
+static const char *base_policy_header = "SPEARKA-BASE-POLICY/1";
+
+// The journal and the authorization carry what a run was allowed to do, which
+// a version that does not know an operation must refuse rather than misread.
+// Their header says the version; a journal of version 1 is read as it was.
 
 /**
  * @brief Replaces a file as a whole, and returns once it would survive a power cut.
@@ -95,11 +100,21 @@ static bool read_file(const std::string &path, std::string &text)
 
 static std::string plan_fields(const Plan &p, const std::string &previous)
 {
-    return "parent=" + p.parent + "\ncandidate=" + p.candidate + "\nbranch=" + p.branch +
-        "\nimage=" + p.image + "\ncontainer=" + p.container +
-        "\ncommit=" + p.request.commit + "\ninclude_data=" +
-        (p.request.include_data ? "1" : "0") + "\nrename=" +
-        (p.rename ? "1" : "0") + "\nprevious=" + previous + "\n";
+    std::string lines = "parent=" + p.parent + "\ncandidate=" + p.candidate + "\nbranch=" +
+        p.branch + "\nimage=" + p.image + "\ncontainer=" + p.container + "\ncommit=" +
+        p.request.commit + "\ninclude_data=" + (p.request.include_data ? "1" : "0") + "\nrename=" +
+        (p.rename ? "1" : "0") + "\noperation=" +
+        (p.request.operation.empty() ? std::string("redeploy") : p.request.operation) +
+        "\nprevious=" + previous + "\n";
+
+    // What the operator allowed is recorded so a run cut short rebuilds the
+    // same base, and so the journal says what it was allowed to do.
+
+    if (!p.base.entity.empty())
+        lines += "base_entity=" + p.base.entity + "\nbase_corpora=" + p.base.corpora +
+            "\nbase_private=" + p.base.private_dir + "\nbase_checkout=" + p.base.checkout +
+            "\nbase_image=" + p.base.image + "\n";
+    return lines;
 }
 
 /**
@@ -128,6 +143,39 @@ static bool parse_fields(const std::string &text, const std::string &header,
 }
 
 /**
+ * @brief Tells whether a set of fields is exactly the one a journal may hold.
+ *
+ * A journal of version 1 names no operation and no policy. This version names
+ * the operation, and carries the five fields of the policy when the operator
+ * allowed one. Any other combination is refused rather than read as something
+ * it is not.
+ *
+ * @param f         The fields.
+ * @param version1  Whether this is a journal of version 1.
+ * @return true when the set is one this reads.
+ */
+
+static bool journal_fields_known(const std::map<std::string, std::string> &f, bool version1)
+{
+    static const std::vector<std::string> plan = {"parent", "candidate", "branch", "image",
+        "container", "commit", "include_data", "rename", "previous"};
+    static const std::vector<std::string> base = {"base_entity", "base_corpora", "base_private",
+        "base_checkout", "base_image"};
+    static const std::vector<std::string> state = {"state", "step"};
+    std::vector<std::string> expected = plan;
+    if (!version1) {
+        expected.push_back("operation");
+        if (f.count("base_entity"))
+            expected.insert(expected.end(), base.begin(), base.end());
+    }
+    expected.insert(expected.end(), state.begin(), state.end());
+    for (const std::string &name : expected)
+        if (!f.count(name))
+            return false;
+    return f.size() == expected.size();
+}
+
+/**
  * @brief Writes the journal in the working directory of its plan.
  *
  * @param j  The journal.
@@ -152,8 +200,16 @@ bool load_journal(const std::string &work, Journal &j)
 {
     std::string text;
     std::map<std::string, std::string> f;
-    if (!read_file(work + "/journal", text) || !parse_fields(text, journal_header, f) ||
-        f.size() != 11)
+    if (!read_file(work + "/journal", text))
+        return false;
+
+    // A journal of version 1 is read as the redeploy it is, so that a run cut
+    // short before the operation was named can still be resumed or rolled back.
+    // A journal of a version this does not know is refused rather than misread.
+
+    const bool version_one = text.starts_with("SPEARKA-JOURNAL/1\n");
+    if (!parse_fields(text, version_one ? "SPEARKA-JOURNAL/1" : journal_header, f) ||
+        !journal_fields_known(f, version_one))
         return false;
     j.plan.parent = f["parent"];
     j.plan.candidate = f["candidate"];
@@ -164,6 +220,14 @@ bool load_journal(const std::string &work, Journal &j)
     j.plan.request.commit = f["commit"];
     j.plan.request.include_data = f["include_data"] == "1";
     j.plan.rename = f["rename"] == "1";
+    j.plan.request.operation = f.count("operation") ? f["operation"] : std::string("redeploy");
+    if (f.count("base_entity")) {
+        j.plan.base.entity = f["base_entity"];
+        j.plan.base.corpora = f["base_corpora"];
+        j.plan.base.private_dir = f["base_private"];
+        j.plan.base.checkout = f["base_checkout"];
+        j.plan.base.image = f["base_image"];
+    }
     j.plan.work = work;
     j.previous = f["previous"];
     j.state = f["state"];
@@ -290,6 +354,68 @@ bool take_authorization(const Plan &p, const std::string &previous, long long no
 
     if (rename(path.c_str(), (path + ".used").c_str()) != 0) {
         why = "the authorization cannot be marked as used";
+        return false;
+    }
+    return true;
+}
+
+/**
+ * @brief Writes a rebuild policy of the host.
+ *
+ * @param path    The file.
+ * @param policy  What to write; an empty entity takes the policy away.
+ * @return true on success.
+ */
+
+bool save_base_policy(const std::string &path, const BasePolicy &policy)
+{
+    if (policy.entity.empty()) {
+        std::error_code ec;
+        fs::remove(path, ec);
+        return !ec;
+    }
+    return write_file(path, std::string(base_policy_header) + "\nentity=" + policy.entity +
+        "\ncorpora=" + policy.corpora + "\nprivate_dir=" + policy.private_dir +
+        "\ncheckout=" + policy.checkout + "\nimage=" + policy.image + "\n");
+}
+
+/**
+ * @brief Reads a rebuild policy of the host, or none.
+ *
+ * The file is read by the same rules as every other file of the state
+ * directory: a regular file of this user, that nobody else may read or write,
+ * and that is not a link. A policy naming a path that is not one of the host's
+ * own is not a policy this will run.
+ *
+ * @param path     The file.
+ * @param policy   Receives it.
+ * @param why      Receives the reason of a refusal.
+ * @return true when the operator allowed a base rebuild on this host.
+ */
+
+bool load_base_policy(const std::string &path, BasePolicy &policy, std::string &why)
+{
+    std::string text;
+    std::map<std::string, std::string> f;
+    if (!read_file(path, text) || !parse_fields(text, base_policy_header, f) || f.size() != 5) {
+        why = "no base policy: the operator has not allowed a rebuild on this host";
+        return false;
+    }
+    policy.entity = f["entity"];
+    policy.corpora = f["corpora"];
+    policy.private_dir = f["private_dir"];
+    policy.checkout = f["checkout"];
+    policy.image = f["image"];
+    if (policy.entity.empty() || policy.corpora.empty() || policy.checkout.empty()) {
+        why = "the base policy is incomplete";
+        return false;
+    }
+    if (!path_ok(policy.checkout) || (!policy.private_dir.empty() && !path_ok(policy.private_dir))) {
+        why = "the base policy names a path that is not one of the host's own";
+        return false;
+    }
+    if (!image_ok(policy.image) && !policy.image.empty()) {
+        why = "the base policy names an image that is not one of this machine's";
         return false;
     }
     return true;

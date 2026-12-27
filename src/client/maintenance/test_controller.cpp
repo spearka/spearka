@@ -1,5 +1,6 @@
 /* SPDX-License-Identifier: Apache-2.0 */
 #include "controller.h"
+#include "test_former_parser.h"
 #include <cstdio>
 #include <cstdlib>
 #include <filesystem>
@@ -50,7 +51,7 @@ public:
     std::string mounts, other_mounts;
     std::map<std::string, std::string> images{{"spearka:1-project", "old"},
                                               {"spearka:1-project-content", "content"}};
-    int suspended = 0, resumed = 0, resumed_rolled_back = 0;
+    int suspended = 0, resumed = 0, resumed_rolled_back = 0, bases_built = 0;
 
     /**
      * @brief Simulates a command, or its failure, or the end of the controller after it.
@@ -164,6 +165,14 @@ private:
         }
         if (a[0] == p.work + "/source/scripts/docker/build-tiered.sh") {
             require(running || p.container.empty(), "the image is built before anything stops");
+            if (a[1] == "base") {
+                require(running || p.container.empty(), "the base is built before anything stops");
+                require(a[2] == "--base-corpora", "the corpora come from the policy");
+                bases_built++;
+                images[a[7]] = "new-base";
+                images[a[7] + "-content"] = "base-content";
+                return true;
+            }
             require(images[a[3] + "-content"] == "content", "laid on the content");
             images[a[3]] = "new";
             return true;
@@ -245,7 +254,7 @@ struct Fixture {
             fs::create_directory_symlink("spearka", parent + "/spear");
         }
         m.p = {parent, parent + "/candidate", id, {new_commit, false}, "main", "", "", !renamed,
-               top + "/work", ""};
+               {}, top + "/work", ""};
         m.p.image = "spearka:1-project";
         if (layout == IN_PLACE) {
             m.p.candidate = "";
@@ -566,6 +575,181 @@ static void test_authorization()
 }
 
 /**
+ * @brief What each side makes of what the other writes.
+ *
+ * The operator may run the controller of the host, which is an earlier commit,
+ * on a request this one printed. A redeploy must read the same on both sides;
+ * a rebuild must be refused by the earlier one rather than taken for a
+ * redeploy, which would leave the base it was asked for unbuilt and say so
+ * nowhere.
+ */
+
+static void test_request_compatibility()
+{
+    const std::string commit(40, 'a');
+    Request request;
+
+    // A plain redeploy is written without an operation line, as every
+    // version writes it, and reads the same on both sides.
+
+    request = Request{commit, false, "redeploy"};
+    require(parse_request(format_request(request), request), "a plain redeploy reads back");
+    require(request.operation == "redeploy", "and it is a redeploy");
+    require(format_request(request) == "SPEARKA-MAINTENANCE/1\noperation=redeploy\ncommit=" +
+                                   commit + "\ninclude_data=0\n",
+        "and it is written the way every version writes it");
+    std::string former_commit;
+    bool former_include = false;
+    require(former_parse(format_request(request), former_commit, former_include),
+        "the earlier controller reads a plain redeploy");
+    require(former_commit == commit && !former_include, "with the same fields");
+
+    // A rebuild is read by this one and refused by the earlier one.
+
+    request = Request{commit, false, "rebuild_base"};
+    const std::string rebuild = format_request(request);
+    require(!rebuild.empty(), "a rebuild is written");
+    require(parse_request(rebuild, request) && request.operation == "rebuild_base",
+        "and read back as a rebuild");
+    require(!former_parse(rebuild, former_commit, former_include),
+        "the earlier controller refuses it rather than redeploying");
+
+    // An unknown operation is refused on both sides, and so is every shape
+    // that is not exactly one request.
+
+    require(!parse_request("SPEARKA-MAINTENANCE/1\noperation=shell\ncommit=" + commit +
+                               "\ninclude_data=0\n",
+        request),
+        "an unknown operation");
+    require(!parse_request("SPEARKA-MAINTENANCE/1\noperation=rebuild_base\ncommit=" + commit +
+                               "\ncommand=rm\ninclude_data=0\n",
+        request),
+        "no command beside the closed operations");
+    require(!parse_request("SPEARKA-MAINTENANCE/1\noperation=rebuild_base\ncommit=" + commit,
+        request),
+        "the flag is not optional");
+    require(!parse_request("SPEARKA-MAINTENANCE/2\ncommit=" + commit + "\ninclude_data=0\n",
+        request),
+        "a later version");
+
+    // --include-data stays bound to the renaming, whatever the operation.
+
+    request = Request{commit, true, "rebuild_base"};
+    require(parse_request(format_request(request), request) && request.include_data,
+        "a rebuild may carry the data");
+    require(parse_request(format_request(Request{commit, true}), request) &&
+        request.include_data && request.operation == "redeploy", "a plain one may too");
+}
+
+/**
+ * @brief The policy is the operator's, is read again every run, and is refused
+ *        when it is not one of this host's.
+ */
+
+static void test_base_policy()
+{
+    Fixture f(IN_PLACE);
+    const std::string path = f.m.p.work + "/base-policy";
+    BasePolicy policy;
+    std::string why;
+    require(!load_base_policy(path, policy, why) && !why.empty(), "none to begin with");
+    require(save_base_policy(path, {}), "and taking one away");
+
+    policy.entity = "reds";
+    policy.corpora = "so3,so3-doc";
+    policy.private_dir = f.m.p.parent + "/spearka-private";
+    policy.checkout = f.m.p.parent + "/spearka";
+    require(save_base_policy(path, policy), "written");
+    require(load_base_policy(path, policy, why) && policy.entity == "reds", "read back");
+
+    // Revoked: the run that follows must not find it.
+
+    require(save_base_policy(path, {}), "revoked");
+    require(!load_base_policy(path, policy, why), "and gone");
+
+    // A policy is read with the same rules as every other file of the state
+    // directory: private to this user, a regular file, not a link.
+
+    policy.entity = "reds";
+    require(save_base_policy(path, policy), "written again");
+    chmod(path.c_str(), 0644);
+    require(!load_base_policy(path, policy, why), "a file others can read");
+    chmod(path.c_str(), 0600);
+    require(load_base_policy(path, policy, why), "private again");
+
+    // What the policy names is checked, so that a policy cannot point the
+    // rebuild somewhere the operator did not choose.
+
+    BasePolicy bad = policy;
+    bad.checkout = "/opt/llm/../etc";
+    require(save_base_policy(path, bad) && !load_base_policy(path, bad, why), "a path that leaves");
+    bad = policy;
+    bad.checkout = "relative/path";
+    require(save_base_policy(path, bad) && !load_base_policy(path, bad, why), "a relative path");
+    bad = policy;
+    bad.image = "--rm:x";
+    require(save_base_policy(path, bad) && !load_base_policy(path, bad, why), "an option as image");
+    bad = policy;
+    bad.corpora = "";
+    require(save_base_policy(path, bad) && !load_base_policy(path, bad, why), "no corpora");
+    bad = policy;
+    bad.entity = "";
+    require(save_base_policy(path, bad) && !load_base_policy(path, bad, why), "no entity");
+    save_base_policy(path, {});
+}
+
+/**
+ * @brief A rebuild runs before anything stops, and is rolled back like the rest.
+ */
+
+static void test_rebuild_base()
+{
+    Fixture f(IN_PLACE);
+    f.m.p.request.operation = "rebuild_base";
+    f.j.plan.request.operation = "rebuild_base";
+    f.m.p.base.entity = "reds";
+    f.m.p.base.corpora = "so3";
+    f.m.p.base.checkout = f.m.p.parent + "/spearka";
+    f.m.p.base.image = "spearka:1-base";
+    f.j.plan.base = f.m.p.base;
+    f.m.images["spearka:1-base"] = "old-base";
+    f.m.images["spearka:1-base-content"] = "base-content";
+    f.m.images["spearka:1-base-next"] = "old-base";
+    std::string why;
+    require(execute(f.j, f.m, why) && why.empty() && f.j.state == COMPLETE, "a rebuild runs");
+    require(f.m.bases_built == 1, "the base was built");
+    require(f.m.suspended == 1 && f.m.resumed == 1, "and the sessions carried over");
+
+    // Without a policy the request names an operation nothing may run.
+
+    Fixture g(IN_PLACE);
+    g.m.p.request.operation = "rebuild_base";
+    g.j.plan.request.operation = "rebuild_base";
+    std::string why_g;
+    require(!execute(g.j, g.m, why_g) && g.m.bases_built == 0, "no policy, no rebuild");
+    require(g.m.suspended == 0, "and nothing was stopped for it");
+
+    // What a run was allowed is kept in its journal, so that a run cut short
+    // rebuilds the same base and resumes on the same permission.
+
+    Fixture h(IN_PLACE);
+    h.m.p.base.entity = "reds";
+    h.m.p.base.image = "spearka:1-base";
+    h.m.p.request.operation = "rebuild_base";
+    h.j.plan.request.operation = "rebuild_base";
+    h.j.plan.base = h.m.p.base;
+    h.m.images["spearka:1-base"] = "old-base";
+    h.m.images["spearka:1-base-content"] = "base-content";
+    h.m.images["spearka:1-base-next"] = "old-base";
+    std::string why_h;
+    require(execute(h.j, h.m, why_h), "a rebuild with a policy runs");
+    Journal again;
+    require(load_journal(h.m.p.work, again), "its journal reads back");
+    require(again.plan.request.operation == "rebuild_base", "and names the operation");
+    require(again.plan.base.entity == "reds", "and the policy it was allowed");
+}
+
+/**
  * @brief Runs every test of this file.
  *
  * @return 0; the first failure ends the program with 1.
@@ -581,7 +765,9 @@ int main()
     require(!parse_request(wire + "\n", r), "reject trailing data");
     require(!parse_request("SPEARKA-MAINTENANCE/2\n", r), "reject version");
     require(format_request({"main", false}).empty(), "reject branch names");
-    Plan invalid{"/opt/llm", "/opt/llm/../candidate", id, original, "main", "", "", false, "", ""};
+    test_request_compatibility();
+    Plan invalid{"/opt/llm", "/opt/llm/../candidate", id, original, "main", "", "", false, {},
+                 "", ""};
     require(!validate_plan(invalid), "reject path traversal");
     invalid.candidate = "";
     invalid.branch = "--orphan";
@@ -603,5 +789,7 @@ int main()
     test_offline();
     test_automatic();
     test_authorization();
+    test_base_policy();
+    test_rebuild_base();
     std::puts("Maintenance controller fixture: OK");
 }
