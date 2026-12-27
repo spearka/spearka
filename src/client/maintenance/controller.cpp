@@ -449,6 +449,11 @@ static bool copy_source(Context &c)
     return !ec &&
         c.r.run({git, "clone", "--quiet", "--no-local", "--no-checkout",
                  c.p().parent + "/spear", c.source()}) &&
+
+        // A worktree may be on a commit no branch holds.
+
+        c.r.run({git, "-C", c.source(), "fetch", "--quiet", "--no-tags", c.p().candidate,
+                 "HEAD"}) &&
         c.r.run({git, "-C", c.source(), "checkout", "--quiet", "--detach",
                  c.p().request.commit}) &&
         git_clean(c.r, c.source(), head) && head == c.p().request.commit;
