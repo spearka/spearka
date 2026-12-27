@@ -3746,7 +3746,7 @@ AuthorizationResult *CommandPolicy::authorize(const CommandAssessment *assessmen
 {
 	enum command_classification kind = assessment_in->classification;
 	Set *unavailable;
-	bool requires_confirmation, ssh;
+	bool requires_confirmation, ssh, unattended;
 
 	if (kind == COMMAND_CLASSIFICATION_DANGEROUS)
 		return AuthorizationResult::create(
@@ -3789,12 +3789,17 @@ AuthorizationResult *CommandPolicy::authorize(const CommandAssessment *assessmen
 			"SSH requires a direct ssh user@hostname command to an operator-configured destination"),
 			NULL);
 
+	/* The operator named this destination as one that is not asked about. */
+
+	unattended = ssh && this->capability_policy->ssh_unattended->contains(
+				    assessment_in->argv->items[1]);
+
 	/* SAFE grants neither write nor network: nothing sensitive is left to confirm. */
 
 	if (mode == EXECUTION_MODE_SAFE)
 		return AuthorizationResult::create(NULL, assessment_in->required_capabilities);
 
-	if (!ssh && mode == EXECUTION_MODE_AUTO &&
+	if ((!ssh || unattended) && mode == EXECUTION_MODE_AUTO &&
 	    (kind == COMMAND_CLASSIFICATION_READ_ONLY ||
 	     kind == COMMAND_CLASSIFICATION_WORKSPACE_MUTATING ||
 	     kind == COMMAND_CLASSIFICATION_SHELL_COMPLEX))

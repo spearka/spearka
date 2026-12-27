@@ -627,9 +627,13 @@ CapabilityPolicy *session_workspace_capability_policy_from_argv(const Strv *argv
 	CapabilityPolicy *policy =
 		(CapabilityPolicy *)tool_primitives_default_capability_policy();
 	const char *targets = getenv("SPEARKA_SSH_TARGETS");
+	const char *unattended = getenv("SPEARKA_SSH_UNATTENDED");
 
 	if (!sp_empty(targets))
 		policy = policy->with_ssh_targets(sp_split(targets, ","));
+
+	if (!sp_empty(unattended))
+		policy = policy->with_ssh_unattended(sp_split(unattended, ","));
 
 	if (argv && argv->contains("--no-network"))
 		policy = policy->without_network();

@@ -348,7 +348,8 @@ Why AUTO has the network, and how to take it away
 ``ASK``: network access, whose consequences leave the machine and cannot be
 reviewed afterwards from the workspace diff, is confirmed in ``ASK`` and
 granted in ``AUTO``. Direct operator-enabled SSH is the exception: each
-remote command requires explicit confirmation even in AUTO.
+remote command requires explicit confirmation even in AUTO, unless the
+operator waived it for that destination.
 
 ``--no-network`` is the way to an offline session, and it means the whole
 session: ``CapabilityPolicy::without_network()`` drops it from every mode,
@@ -371,6 +372,11 @@ sets ``SPEARKA_SSH_TARGETS`` in the environment of a new client process (or its
 container launcher), as a comma-separated list of literal ``user@hostname``
 destinations. Each command requires approval, including in AUTO. SAFE and
 ``--no-network`` never grant SSH.
+
+``SPEARKA_SSH_UNATTENDED``, a list of the same form, names the destinations
+AUTO reaches without a question; ASK still confirms each command. One that is
+not in ``SPEARKA_SSH_TARGETS`` voids the list. Nothing then stands between
+the model, or a text it was misled by, and that account.
 
 The accepted form is ``ssh user@hostname command argument ...``, with an
 explicit remote command. The harness runs the fixed system OpenSSH client

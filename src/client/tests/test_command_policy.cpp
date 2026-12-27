@@ -569,6 +569,39 @@ static void test_ssh_operator_policy(void)
 }
 
 /**
+ * @brief A destination the operator waived is not asked about, in AUTO only.
+ */
+
+static void test_ssh_unattended(void)
+{
+	const CapabilityPolicy *granted = tool_primitives_default_capability_policy()
+		->with_ssh_targets(Strv::of("svc@host.example", "svc@other.example", NULL));
+	CommandPolicy *p = CommandPolicy::create(
+		granted->with_ssh_unattended(Strv::of("svc@host.example", NULL)), NULL);
+	CommandAssessment *waived = p->classify("ssh svc@host.example hostname");
+	CommandAssessment *other = p->classify("ssh svc@other.example hostname");
+	CommandAssessment *unknown = p->classify("ssh root@host.example hostname");
+	CommandAssessment *options = p->classify("ssh -J x svc@host.example hostname");
+
+	SP_EXPECT(p->authorize(waived, EXECUTION_MODE_AUTO, NULL, NULL)->allowed());
+	SP_EXPECT(!p->authorize(waived, EXECUTION_MODE_ASK, NULL, NULL)->allowed());
+	SP_EXPECT(!p->authorize(waived, EXECUTION_MODE_SAFE, accept, NULL)->allowed());
+	SP_EXPECT(!p->authorize(other, EXECUTION_MODE_AUTO, NULL, NULL)->allowed());
+	SP_EXPECT(!p->authorize(unknown, EXECUTION_MODE_AUTO, accept, NULL)->allowed());
+	SP_EXPECT(!p->authorize(options, EXECUTION_MODE_AUTO, accept, NULL)->allowed());
+
+	/* A destination that was not granted voids the list, and grants nothing. */
+
+	p = CommandPolicy::create(granted->with_ssh_unattended(
+		Strv::of("svc@host.example", "root@host.example", NULL)), NULL);
+	SP_EXPECT(!p->authorize(waived, EXECUTION_MODE_AUTO, NULL, NULL)->allowed());
+	SP_EXPECT(!p->authorize(unknown, EXECUTION_MODE_AUTO, accept, NULL)->allowed());
+	p = CommandPolicy::create(granted->with_ssh_unattended(
+		Strv::of("svc@host.example", NULL))->without_network(), NULL);
+	SP_EXPECT(!p->authorize(waived, EXECUTION_MODE_AUTO, accept, NULL)->allowed());
+}
+
+/**
  * @brief Runs the checks.
  *
  * @return 0 when every check passed.
@@ -613,6 +646,7 @@ int main(void)
 	SP_RUN(test_git_table);
 	SP_RUN(test_authorize);
 	SP_RUN(test_ssh_operator_policy);
+	SP_RUN(test_ssh_unattended);
 	SP_RUN(test_browser_policy);
 	SP_RUN(test_image_login);
 

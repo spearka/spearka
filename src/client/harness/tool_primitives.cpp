@@ -119,6 +119,7 @@ CapabilityPolicy *CapabilityPolicy::without_network() const
 	out->ask = this->ask->difference(dropped);
 	out->auto_ = this->auto_->difference(dropped);
 	out->ssh_targets = Strv::create();
+	out->ssh_unattended = Strv::create();
 
 	return out;
 }
@@ -145,6 +146,7 @@ CapabilityPolicy *CapabilityPolicy::with_ssh_targets(const Strv *targets) const
 	out->ask = this->ask->copy();
 	out->auto_ = this->auto_->copy();
 	out->ssh_targets = Strv::create();
+	out->ssh_unattended = Strv::create();
 
 	Set::del(out->safe, ssh);
 	Set::del(out->ask, ssh);
@@ -167,6 +169,34 @@ CapabilityPolicy *CapabilityPolicy::with_ssh_targets(const Strv *targets) const
 
 	if (Set::has(out->ask, ssh) || Set::has(out->auto_, ssh))
 		out->ssh_targets = targets->copy();
+
+	return out;
+}
+
+/**
+ * @brief Lets AUTO run commands on SSH destinations without a question.
+ *
+ * A destination the policy does not grant already makes the whole list void:
+ * every command is then confirmed.
+ *
+ * @param targets  Literal user@hostname destinations, copied.
+ * @return A new policy; this policy is unchanged.
+ */
+
+CapabilityPolicy *CapabilityPolicy::with_ssh_unattended(const Strv *targets) const
+{
+	CapabilityPolicy *out = SP_NEW(CapabilityPolicy);
+
+	*out = *this;
+	out->ssh_unattended = Strv::create();
+
+	for (size_t i = 0; targets && i < targets->len; i++) {
+		if (!this->ssh_targets->contains(targets->items[i]))
+			return out;
+	}
+
+	if (targets)
+		out->ssh_unattended = targets->copy();
 
 	return out;
 }
@@ -201,6 +231,7 @@ const CapabilityPolicy *tool_primitives_default_capability_policy(void)
 					 "gitlab:merge",
 					 "github:merge", "browser", NULL);
 		built->ssh_targets = Strv::create();
+		built->ssh_unattended = Strv::create();
 		policy = built;
 	}
 

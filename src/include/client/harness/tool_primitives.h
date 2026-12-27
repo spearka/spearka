@@ -130,6 +130,7 @@ public:
 	Set *ask;
 	Set *auto_; /**< The AUTO mode's set; `auto` is a keyword. */
 	Strv *ssh_targets; /**< Operator-configured SSH destinations; empty by default. */
+	Strv *ssh_unattended; /**< Those of them AUTO reaches without a question. */
 
 	/**
 	 * @brief Gives the capabilities a mode grants.
@@ -160,6 +161,18 @@ public:
 	 * @return A new policy; this policy is unchanged.
 	 */
 	CapabilityPolicy *with_ssh_targets(const Strv *targets) const;
+
+	/**
+	 * @brief Lets AUTO run commands on SSH destinations without a question.
+	 *
+	 * A destination the policy does not grant already makes the whole list
+	 * void: every command is then confirmed.
+	 *
+	 * @param targets  Literal user@hostname destinations, copied.
+	 * @return A new policy; this policy is unchanged.
+	 */
+
+	CapabilityPolicy *with_ssh_unattended(const Strv *targets) const;
 };
 
 /**
