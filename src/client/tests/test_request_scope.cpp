@@ -211,7 +211,8 @@ static void test_shell(void)
 			      "$X && T=$(mktemp -d); echo x > $T/f", scope("x", ""), NULL)),
 		      "<R>/board/beta/main.c;<R>/out.txt;<;<R>/a;<R>/b;$");
 	SP_EXPECT_STR(show(RequestScope::shell_overwrite_targets("patch -p1 < fix.patch",
-								 scope("x", ""), NULL)), "");
+								 scope("x", ""), NULL)),
+		      "<R>/src/main.c;<R>/src/gone.c");
 	SP_EXPECT_STR(show(RequestScope::shell_overwrite_targets("cd $D && patch -p1 < fix.patch",
 								 scope("x", ""), NULL)), "$");
 	SP_EXPECT_STR(show(RequestScope::shell_removal_targets(
