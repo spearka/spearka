@@ -2,7 +2,10 @@
 /* Copyright (c) 2026 REDS Institute (HEIG-VD), Author: daniel.rossier@heig-vd.ch */
 /* Tests of the build discovery: probes, declared commands, and the texts handed to a turn. */
 
+#include <client/agent/integration/agent_context.h>
+#include <client/cli/task_contract_input.h>
 #include <client/evidence/project_build.h>
+#include <client/task/task_contract_integration.h>
 #include <common/sp_fs.h>
 #include <common/sp_test.h>
 
@@ -104,6 +107,46 @@ static void test_texts(void)
 }
 
 /**
+ * @brief A scoped operator contract replaces only generic auto-probed checks.
+ */
+
+static void test_scoped_contract(void)
+{
+	AgentContext *context = AgentContext::create();
+	ProjectCommands *commands = ProjectCommands::create();
+	TaskContractDeclaration *declaration = task_contract_input_parse_contract(
+		"{\"id\": \"scoped\", \"checks\": [{\"id\": \"test\", \"required\": true, "
+		"\"scope\": \"src/client/tests\", \"command\": \"ctest -R client_test_project_build\"}]}");
+
+	SP_EXPECT(declaration != NULL);
+
+	if (!declaration)
+		return;
+
+	context->execution_core = "coding";
+	context->project_commands = commands;
+	commands->source = "cmake";
+	commands->build = "cmake --build build/harness";
+	commands->test = "ctest --test-dir build/harness";
+	SP_EXPECT(!task_contract_integration_should_suppress_generic_check(context, commands->build));
+
+	context->contract_integration = ContractIntegration::create(declaration, NULL, NULL);
+	SP_EXPECT(task_contract_integration_should_suppress_generic_check(context, commands->build));
+	SP_EXPECT(task_contract_integration_should_suppress_generic_check(context, commands->test));
+
+	commands->test_source = "projects.json";
+	SP_EXPECT(!task_contract_integration_should_suppress_generic_check(context, commands->test));
+	SP_EXPECT(task_contract_integration_should_suppress_generic_check(context, commands->build));
+
+	commands->build_source = "projects.json";
+	SP_EXPECT(!task_contract_integration_should_suppress_generic_check(context, commands->build));
+
+	commands->build_source = "cmake";
+	context->execution_core = "legacy";
+	SP_EXPECT(!task_contract_integration_should_suppress_generic_check(context, commands->build));
+}
+
+/**
  * @brief Runs every test of this file.
  *
  * @return 0 when every check passed, 1 otherwise.
@@ -114,6 +157,7 @@ int main(void)
 	sp_init();
 	SP_RUN(test_probe);
 	SP_RUN(test_texts);
+	SP_RUN(test_scoped_contract);
 
 	return sp_test_report();
 }
