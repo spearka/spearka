@@ -13,6 +13,7 @@ endif()
 
 option(SPEARKA_GC "Collect memory with the Boehm collector (OFF: never free, for sanitizer runs)" ON)
 option(SPEARKA_BUILD_TESTS "Build the test programs" ON)
+option(SPEARKA_BUILD_SNR "Build experimental SNR client/server programs" OFF)
 option(SPEARKA_WERROR "Treat warnings as errors" OFF)
 
 list(APPEND CMAKE_MODULE_PATH ${CMAKE_SOURCE_DIR}/cmake)

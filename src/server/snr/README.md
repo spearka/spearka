@@ -1,8 +1,8 @@
-# SPEARKA Neural Runtime (SNR) — PoC 0.1
+# SPEARKA Neural Runtime (SNR) — PoC 0.1 / 0.2
 
 An experimental Linux C++20 client/server component in the SPEARKA repository under `src/server/snr/`, with its own optional CMake build and GGML dependency. The server supports only an immutable synthetic 1024 × 1024 linear graph. The client uses a persistent binary connection, sends synthetic vectors, checks every returned value against an independent reference and measures request/response latency.
 
-**Not an LLM server.** This V0 does not process text or Qwen, implement split LLM inference, or guarantee confidentiality. No actual client data. CUDA support is optional and requires validation on the target.
+**Not an LLM server.** V0 remains the synthetic linear baseline. The separate [PoC 0.2 Qwen4 shared-expert FFN](docs/QWEN4_FFN.md) loads a real three-way GGUF and splits SwiGLU between laptop and REDS. No actual client data, full LLM or confidentiality guarantee.
 
 See [architecture](docs/ARCHITECTURE.md), [diagram](docs/architecture.svg) and [validation](docs/VALIDATION.md).
 
@@ -63,7 +63,7 @@ Expected: both client runs and malformed-frame integration tests pass. The bench
 
 ## REDS deployment (manual until bridge available)
 
-1. Use this component under `src/server/snr/` in an isolated SPEARKA worktree on an approved build/compute host. Do not change the active inference service or its configuration.
+1. Use this component under `src/server/snr/` from the canonical SPEARKA develop checkout on an approved build/compute host (use an isolated build directory). Do not change the active inference service or its configuration.
 2. Read-only preflight: `./scripts/probe-reds.sh`.
 3. Obtain GGML (script above or use an independently verified checkout of the same revision).
 4. Run CPU tests and verify logs.

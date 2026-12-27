@@ -17,3 +17,5 @@ Shared wire format and synthetic test contract: `src/include/common/snr/wire.hpp
 Worker, tests and architecture: [src/server/snr](../../server/snr/README.md).
 Future client-side model placement, tokenization and sampling will be implemented here.
 No unencrypted production data should be sent through the experimental protocol.
+
+PoC 0.2 adds snr-ffn-client: it sends a synthetic hidden activation, receives two real shared-expert projections, evaluates SwiGLU locally, and sends the resulting 512 floats for the remote down projection. See [QFF1](../../server/snr/docs/QWEN4_FFN.md). The client still has no GGML/CUDA dependency.
