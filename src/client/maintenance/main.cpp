@@ -365,10 +365,11 @@ static std::string configured_image(Runner &runner)
  * @brief Deploys the head of the branch, when it is not deployed yet.
  *
  * on its own it leaves an open terminal alone, waits for the commit to be two
- * minutes old, and does not try again a commit that failed. The one request
- * the operator left in the mailbox is read only once the plan is known to run:
- * a rebuild is then run against the policy of the host, and a request that is
- * refused or stale is moved aside without deploying anything.
+ * minutes old, and does not try again a commit that failed. The unprivileged
+ * inbox and the mailbox are read only once the plan is known to run: a
+ * proposal or request the chat or the operator left is never a permission, so
+ * a refused one stops the run and deploys nothing, and a rebuild is run
+ * against the policy of the host, read again here.
  *
  * @param plan       Its parent, branch and program.
  * @param state      The state directory.
@@ -405,6 +406,23 @@ static int deploy(Plan plan, const std::string &state, bool automatic, bool mail
         return 0;
     }
     if (mailbox) {
+        // The unprivileged inbox is read before the mailbox: a proposal the
+        // chat left is never a permission, so a refused one stops the run and
+        // deploys nothing. A taken one only names what is asked for; a rebuild
+        // still runs against the policy of the host, read again here.
+
+        const ProposalOutcome proposal = take_proposal(state, text, why);
+        if (proposal.present && !proposal.taken) {
+            std::fprintf(stderr, "A proposal was refused: %s. Nothing was deployed.\n",
+                why.c_str());
+            return refused;
+        }
+        if (proposal.taken) {
+            plan.request.commit = proposal.proposal.commit;
+            plan.request.include_data = proposal.proposal.include_data;
+            plan.base = proposal.base;
+        }
+
         const RequestOutcome outcome = take_request(state, text, why);
         if (outcome.present && !outcome.taken) {
             std::fprintf(stderr, "A request was refused: %s. Nothing was deployed.\n", why.c_str());
