@@ -2,24 +2,29 @@
 /* Copyright (c) 2026 EDGEMTech Ltd */
 #pragma once
 
-#include <cstddef>
+#include <client/maintenance/session_protocol.h>
+
 #include <string>
-#include <vector>
+#include <sys/types.h>
 
 namespace sp_maintenance {
 
 // The dedicated local session host: a host-native process in the foreground,
-// on a private Unix socket, reached by the operator's own shell. It is not a
-// daemon, it does not listen on any network, and it mounts no Docker socket,
-// no credential and no protected state. It exists only while the owner runs
-// it with --auto, and only that owner's UID may reach it.
+// on a private Unix socket, reached by its native client. It is not a daemon,
+// it does not listen on any network, and it mounts no Docker socket, no
+// credential and no protected state. It exists only while the owner runs it
+// with --auto, and only that owner's UID may reach it.
 
-struct SessionLimits {
-    // The most a command line may be, in bytes, before it is refused.
+/**
+ * @brief Tells whether this process may take part in a session at all.
+ *
+ * Host and client are both host processes of an ordinary user: neither runs as
+ * root, with borrowed rights, or inside a container.
+ *
+ * @return "" when it may; else the reason.
+ */
 
-    static constexpr size_t max_request_bytes = 4096;
-    static constexpr size_t max_output_bytes = 1024 * 1024;
-};
+std::string process_error();
 
 /**
  * @brief Gives the directory of the session host's files.
@@ -57,8 +62,8 @@ std::string activation_error(const std::string &path);
 /**
  * @brief Creates the activation file, exclusively, for this run only.
  *
- * The file is removed when the host ends, so a host that is not running has no
- * activation, whatever an earlier run left behind.
+ * The file is removed when the host ends. One left by a host that was killed
+ * is removed by the next host, which holds the lock of the directory.
  *
  * @param path  The activation file.
  * @return "" on success; else the reason.
@@ -76,64 +81,90 @@ std::string write_activation(const std::string &path);
 std::string remove_activation(const std::string &path);
 
 /**
- * @brief Parses one command request from the socket.
+ * @brief Checks the socket of a host: its directory, itself, its activation.
  *
- * The request is one newline-terminated line of at most max_request_bytes. It
- * names a program and its arguments, separated by spaces, with no shell: the
- * request is never parsed by a shell and no quoting is honoured.
+ * The directory must be named by its canonical path; it, the socket and the
+ * activation beside it must all be this user's and closed to anyone else.
  *
- * @param text   The bytes read.
- * @param args   Receives the program, then the arguments.
- * @param why    Receives the reason of a refusal.
- * @return "" on success; else the reason.
+ * @param socket_path  The socket.
+ * @return "" when all of it holds; else the reason.
  */
 
-std::string parse_command(const std::string &text, std::vector<std::string> &args, std::string &why);
+std::string endpoint_error(const std::string &socket_path);
 
 /**
- * @brief The outcome of a command the host ran, reported apart from the attempt.
- *
- * "started" says a program was really launched, not merely asked for. "ended"
- * reports how it ended: its real exit code, or the signal that ended it. The
- * two are never conflated: an attempt that was refused, or that could not be
- * launched, is neither started nor ended.
- */
-
-struct RunResult {
-    bool started = false;
-    bool ended = false;
-    int exit_code = 0;
-    int signal = 0;
-    std::string why;
-};
-
-/**
- * @brief Runs a command through the ordinary shell of the account and reports.
+ * @brief Runs a command through the ordinary shell of the account.
  *
  * The command runs with the owner's own rights, without sudo or any elevation,
  * and with no per-operation filter: the owner who activated the host decides
- * what runs. Standard output and standard error are captured and returned, and
- * the end -- exit code or signal -- is reported as it really was.
+ * what runs. Its standard input is empty. It is killed, with the processes of
+ * its group, at its time limit, when the host stops or when the client goes.
+ * Output beyond the limit is dropped and said to be; the command goes on.
  *
- * @param args    The program, by its path, and its arguments.
- * @param result  Receives the outcome.
- * @param out     Receives standard output.
- * @param err     Receives standard error.
- * @return true when the command was really launched; false when the attempt
- *         was refused or the program could not be launched, with result.why.
+ * @param request  The command and its time limit.
+ * @param client   The socket of the client that waits; -1 for none.
+ * @return What really happened.
  */
 
-bool run_session_command(const std::vector<std::string> &args, RunResult &result, std::string &out,
-                         std::string &err);
+SessionReply run_session_command(const SessionRequest &request, int client = -1);
+
+/**
+ * @brief Serves one connection: authenticates, reads, runs, replies.
+ *
+ * @param fd           The connected socket; the caller closes it.
+ * @param socket_path  The socket of the host, checked again for each request.
+ * @param owner        The only user accepted.
+ */
+
+void serve_session_client(int fd, const std::string &socket_path, uid_t owner);
 
 /**
  * @brief Runs the session host, on its private socket, in the foreground.
  *
  * @param auto_run  The owner's explicit opt-in (--auto).
  * @param why       Receives the reason of a refusal.
- * @return 0 when the host ended; 1 on a refusal; 2 on a usage error.
+ * @return 0 when the host was stopped; 1 on a refusal or a failure.
  */
 
 int session_host(bool auto_run, std::string &why);
+
+/**
+ * @brief Connects to a host, once its socket and its process are checked.
+ *
+ * Nothing is sent before the kernel has said that the host is the owner's.
+ *
+ * @param socket_path  The socket of the host.
+ * @param owner        The only user accepted.
+ * @param connection   Receives the connected socket.
+ * @return "" on success; else the reason.
+ */
+
+std::string connect_session(const std::string &socket_path, uid_t owner, Descriptor &connection);
+
+/**
+ * @brief Sends one request on a connection and reads the reply.
+ *
+ * @param fd       The connected socket.
+ * @param request  The request.
+ * @param reply    Receives the reply.
+ * @return "" when a valid reply came; else the reason, which says whether the
+ *         command may have run.
+ */
+
+std::string exchange_session(int fd, const SessionRequest &request, SessionReply &reply);
+
+/**
+ * @brief Asks the host at a socket to run one command: the client's whole work.
+ *
+ * There is no other route: a host that is absent, not activated or not the
+ * owner's is an error, and the command is not run in another way.
+ *
+ * @param socket_path  The socket of the host.
+ * @param request      The request.
+ * @param reply        Receives the reply.
+ * @return "" when a valid reply came; else the reason.
+ */
+
+std::string session_client(const std::string &socket_path, const SessionRequest &request, SessionReply &reply);
 
 } // namespace sp_maintenance

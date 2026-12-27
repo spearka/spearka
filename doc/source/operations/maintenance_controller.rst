@@ -203,32 +203,81 @@ The owner's explicit opt-in is the only activation: it writes a private
 activation file in ``~/.local/state/spearka-maintenance/session``, binds a
 private Unix socket (mode 0600) in the same directory, and serves commands
 through the ordinary shell of the account — no sudo, no elevation, no
-per-operation filter. A refused request, a command that could not be launched,
-a command that ran and its real exit code or signal, and its standard output
-and standard error are reported apart: an attempt is never confused with a
-launch, and a launch with an end.
+per-operation filter and no question for each command. Ctrl-C ends it, kills
+the command it is running and removes both files. A lock lets one host run at
+a time; what a killed host left behind is replaced by the next one.
 
-Nothing a client sends confers access: the host checks its own activation and
-its own socket, and refuses to run as root or inside a container. ``--safe``
+Its client is the same program, used from another terminal of the same account
+on the same machine::
+
+    spearka-session --client \
+        --socket ~/.local/state/spearka-maintenance/session/host.sock \
+        [--timeout SECONDS] -- 'COMMAND'
+
+The socket is always named, by its canonical path, which the host prints when
+it starts. ``COMMAND`` is one argument, given to the shell of the host
+unchanged. It runs in the directory the host was started in, with an empty
+standard input, for 60 seconds unless told otherwise and 3600 at most. It is
+killed with its process group at that limit, when the client goes away and
+when the host is stopped. A background process that keeps an output open is
+waited for until the limit: redirect its outputs to leave it running.
+The host serves one client at a time.
+
+The first line of the client's standard error is the report, and gives the
+size in bytes of each output, which follow it on standard output and standard
+error. Its stages are:
+
+* ``refused``: nothing was attempted;
+* ``attempted``: the shell could not be launched, nothing ran;
+* ``started``: the command ran, and how it ended is not known;
+* ``ended``: with the real exit code, or the signal.
+
+The exit status is the one of the command, 128 plus the signal, or 125 when
+there is none to give. 125 can also be the command's own: the report decides.
+When no valid reply comes, the client says whether the command may have run;
+it never tries another way to run it.
+
+Host and client exchange one request and one reply on a connection, in the
+framing of ``session_protocol.h``: a version, and sizes placed ahead of any
+output, which must account for every byte. What a command prints cannot be
+read as the report on it. A command is limited to 4096 bytes and each output
+to 1 MiB; what exceeds it is dropped, and the report says so.
+
+Nothing a client sends confers access. Each side asks the kernel for the user
+of the other one, and refuses any but its own; each checks that the directory,
+the socket and the activation are private to that user, the host again for
+every request. Both refuse to run as root or inside a container. ``--safe``
 and ``--ask`` are unchanged, no container tool capability or policy changes,
 and a refused container runtime cannot be worked around through this host.
+
+The user is the boundary: once the host is activated, every process of that
+account that reaches the socket can run commands through it. A container that
+was given the session directory could too, whatever the client refuses there,
+so that directory, like the state above it, must never be mounted.
 
 Bootstrap still to do
 ---------------------
 
-The standalone fixture proves the command launch, the real exit and signal
-reporting, the request refusals, the activation lifecycle and the container
-guard. It does **not** prove a laptop end-to-end run: no socket server was
-started against a real client, and no transport is wired to the launcher or
-the harness. Before this host does anything on a laptop, the operator must:
+The standalone fixture covers the framing, both peer checks, refusals, bad and
+truncated replies, the real exit and signal, the time limits and the
+activation, over a private socket served by the function the host uses. The
+listening loop of the host itself is not covered: the host refuses to run in
+the container the fixture runs in. The fixture is **not** a laptop end-to-end
+run. That is for the operator, outside any container:
 
-* build and install it from a reviewed commit, and run it by hand with
-  ``--auto`` on the laptop, outside any container;
-* wire the official host transport explicitly — the launcher and the harness
-  must be pointed at this host's socket, which no change here does;
-* verify the full request/report cycle on that machine.
+#. Install from a reviewed commit, as in *Running it* above, which also
+   installs ``spearka-session``.
+#. In one terminal, in the directory the commands are meant for, run
+   ``spearka-session --auto``, and leave it in the foreground.
+#. In another, run the client on the socket the host printed, with ``-- 'printf
+   hello; exit 3'``: the report must say ``ended, exit 3, stdout 5 bytes,
+   stderr 0 bytes``.
+#. End the host with Ctrl-C: the same client must then be refused.
 
-Until then this is a validated component, not a deployed service.
+Neither the launcher nor the harness uses this channel: no command typed in a
+SPEARKA terminal and no tool call reaches it. A SPEARKA in a container cannot
+be its client, by the rule above. Wiring one means running a harness on the
+host, or deciding on another boundary; neither is done here.
 
 Step by step
 ------------
