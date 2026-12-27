@@ -1,6 +1,7 @@
 /* SPDX-License-Identifier: Apache-2.0 */
 #pragma once
 
+#include <client/maintenance/propose.h>
 #include <client/maintenance/request.h>
 #include <string>
 #include <vector>
@@ -248,6 +249,42 @@ struct RequestOutcome {
  */
 
 RequestOutcome take_request(const std::string &state, const std::string &head, std::string &why);
+
+// What a pending proposal of the inbox made of the read.
+
+struct ProposalOutcome {
+    // Whether a proposal file was there at all.
+    bool present = false;
+
+    // Whether it was taken: well formed, naming exactly the head, and, for a
+    // rebuild, covered by a whole policy of the host.
+    bool taken = false;
+
+    // What it asked for, when taken; for a rebuild, the policy it runs against.
+    Proposal proposal;
+    BasePolicy base;
+
+    // Why it was refused, when present but not taken.
+    std::string why;
+};
+
+/**
+ * @brief Reads the one pending proposal of the inbox of a state directory.
+ *
+ * The inbox is the narrow channel the operator drops a proposal into, in the
+ * state directory no container reaches; an agent cannot write it. A proposal is
+ * taken when it is exactly one proposal of a closed operation, names exactly
+ * the head given, and, for a rebuild, is covered by a whole policy of the host
+ * read again here. A proposal that is refused, and one that is taken, are moved
+ * aside, so that neither is read twice.
+ *
+ * @param state  The state directory.
+ * @param head   The exact commit the branch is on.
+ * @param why    Receives the reason of a refusal.
+ * @return What the read made of it.
+ */
+
+ProposalOutcome take_proposal(const std::string &state, const std::string &head, std::string &why);
 
 /**
  * @brief Checks that a plan may be applied, without changing anything.

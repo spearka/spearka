@@ -867,6 +867,87 @@ static void test_mailbox()
 }
 
 /**
+ * @brief The inbox is read by the operator, once per proposal.
+ */
+
+static void test_proposal()
+{
+    Fixture f(IN_PLACE);
+    const std::string state = f.m.p.work;
+    const std::string path = state + "/proposal";
+    std::string why;
+
+    // A proposal that is not exactly one proposal is refused and moved aside.
+
+    std::ofstream(path) << "not a proposal\n";
+    chmod(path.c_str(), 0600);
+    ProposalOutcome outcome = take_proposal(state, new_commit, why);
+    require(outcome.present && !outcome.taken && !why.empty(), "a malformed proposal");
+    require(!fs::exists(path), "and it is moved aside");
+    require(!take_proposal(state, new_commit, why).present, "the inbox is empty again");
+
+    // A proposal naming a branch, or no commit at all, is refused.
+
+    std::ofstream(path) << "SPEARKA-PROPOSAL/1\noperation=redeploy\ncommit=main\n"
+                           "include_data=0\n";
+    chmod(path.c_str(), 0600);
+    outcome = take_proposal(state, new_commit, why);
+    require(outcome.present && !outcome.taken, "a proposal naming a branch");
+
+    // A proposal for another commit is refused.
+
+    std::ofstream(path) << format_proposal(Proposal{old_commit, false, "redeploy"});
+    chmod(path.c_str(), 0600);
+    outcome = take_proposal(state, new_commit, why);
+    require(outcome.present && !outcome.taken && why.find("head") != std::string::npos,
+        "a proposal for another commit");
+    require(!fs::exists(path), "and it is moved aside");
+
+    // A redeploy proposal naming the head is taken.
+
+    std::ofstream(path) << format_proposal(Proposal{new_commit, false, "redeploy"});
+    chmod(path.c_str(), 0600);
+    outcome = take_proposal(state, new_commit, why);
+    require(outcome.present && outcome.taken && outcome.proposal.commit == new_commit,
+        "a redeploy proposal is taken");
+    require(outcome.proposal.operation == "redeploy", "and it is a redeploy");
+    require(!fs::exists(path), "and it is moved aside");
+
+    // A rebuild proposal with no policy is refused.
+
+    std::ofstream(path) << format_proposal(Proposal{new_commit, false, "rebuild_base"});
+    chmod(path.c_str(), 0600);
+    outcome = take_proposal(state, new_commit, why);
+    require(outcome.present && !outcome.taken && why.find("policy") != std::string::npos,
+        "a rebuild proposal with no policy");
+    require(!fs::exists(path), "and it is moved aside");
+
+    // A rebuild proposal with a policy is taken, and carries the policy.
+
+    BasePolicy policy;
+    policy.entity = "reds";
+    policy.corpora = "so3";
+    policy.checkout = f.m.p.parent + "/spearka";
+    policy.image = "spearka:1-base";
+    require(save_base_policy(state + "/base-policy", policy), "a policy is written");
+    std::ofstream(path) << format_proposal(Proposal{new_commit, false, "rebuild_base"});
+    chmod(path.c_str(), 0600);
+    outcome = take_proposal(state, new_commit, why);
+    require(outcome.present && outcome.taken, "a rebuild proposal with a policy is taken");
+    require(outcome.proposal.operation == "rebuild_base", "and it is a rebuild");
+    require(outcome.base.entity == "reds" && outcome.base.corpora == "so3",
+        "and it carries the policy");
+
+    // The inbox is a regular file of this user: a symlink is not read as one.
+
+    require(!fs::exists(path), "the inbox is free");
+    fs::create_symlink("/etc/passwd", path);
+    outcome = take_proposal(state, new_commit, why);
+    require(!outcome.present, "a symlink is not a proposal");
+    fs::remove(path);
+}
+
+/**
  * @brief Runs every test of this file.
  *
  * @return 0; the first failure ends the program with 1.
@@ -909,5 +990,6 @@ int main()
     test_base_policy();
     test_rebuild_base();
     test_mailbox();
+    test_proposal();
     std::puts("Maintenance controller fixture: OK");
 }

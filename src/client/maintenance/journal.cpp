@@ -489,4 +489,53 @@ RequestOutcome take_request(const std::string &state, const std::string &head, s
     return outcome;
 }
 
+ProposalOutcome take_proposal(const std::string &state, const std::string &head, std::string &why)
+{
+    ProposalOutcome outcome;
+    const std::string path = state + "/proposal";
+    std::string text;
+
+    // Nothing is there to read: the inbox is empty, and that is not a refusal.
+
+    if (!read_file(path, text)) {
+        if (fs::exists(path) && !fs::is_symlink(path))
+            why = "the proposal cannot be read";
+        return outcome;
+    }
+    outcome.present = true;
+
+    Proposal proposal;
+    if (!parse_proposal(text, proposal)) {
+        why = "the proposal is not one proposal of a closed operation";
+        move_request(path);
+        return outcome;
+    }
+
+    // It must name exactly the head given: a proposal for another commit is
+    // refused rather than taken for this one's.
+
+    if (proposal.commit != head) {
+        why = "the proposal does not name the head of the branch";
+        move_request(path);
+        return outcome;
+    }
+
+    // A rebuild runs against what the operator allowed on this host, never
+    // against what a proposal named: no policy, no rebuild.
+
+    if (proposal.operation == "rebuild_base") {
+        BasePolicy policy;
+        if (!load_base_policy(state + "/base-policy", policy, why)) {
+            move_request(path);
+            return outcome;
+        }
+        outcome.base = policy;
+    }
+
+    outcome.taken = true;
+    outcome.proposal = proposal;
+    move_request(path);
+    return outcome;
+}
+
 }

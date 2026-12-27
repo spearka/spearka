@@ -134,6 +134,8 @@ static bool read_request(const std::string &path, Request &request)
 static int usage()
 {
     std::fputs("spearka-maintenance request [--rebuild-base] FULL_COMMIT [--include-data]\n"
+        "spearka-maintenance propose [--rebuild-base] FULL_COMMIT [--include-data]\n"
+        "    prints a proposal for the unprivileged inbox the operator drops it into\n"
         "spearka-maintenance deploy --parent ABS [--branch NAME]\n"
         "    shows the commits that are not deployed, asks once, deploys them\n"
         "spearka-maintenance auto on|off|status|run --parent ABS [--branch NAME]\n"
@@ -669,6 +671,8 @@ int main(int argc, char **argv)
     const std::string action = argc >= 2 ? argv[1] : "";
     if (action == "request")
         return request_command(argc, argv);
+    if (action == "propose")
+        return proposal_command(argc, argv);
     const bool known = action == "resume" || action == "status";
     const bool head = action == "deploy" || action == "auto";
     const std::string what = action == "auto" && argc >= 3 ? argv[2] : "";
