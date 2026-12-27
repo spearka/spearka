@@ -13,7 +13,7 @@ to understand.
 Language and layout
 *******************
 
-C++11 (``-std=c++11``), built by CMake with ``-Wall -Wextra``
+C++20 (``-std=c++20``), built by CMake with ``-Wall -Wextra``
 (``SPEARKA_WERROR=ON`` makes the warnings errors).  One functional block is one
 directory, and one module is a source file in it with its header at the same
 place under ``src/include`` (``src/client/harness/tool_router.cpp``,
@@ -154,7 +154,12 @@ Classes
 
 Plain C++: classes, single inheritance, virtual methods.  No multiple
 inheritance, no templates of our own, no exceptions; the standard library
-where it fits.
+where it fits. C++20 is the compilation baseline, not an invitation to
+redesign this style. Prefer simple, explicit code and use newer library or
+language features only when they remove complexity or improve safety.
+Avoid concepts, template metaprogramming, coroutines and elaborate range
+pipelines in the harness. Keep the existing single-inheritance model,
+static factories and error and memory conventions.
 
 - Every functional block has at least one class.  A type with operations of
   its own is a class; a record of plain fields stays a ``struct``.

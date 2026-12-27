@@ -328,7 +328,7 @@ static volatile int usr1_count;
 static void on_usr1(void *ctx, int sig)
 {
 	if (sig == SIGUSR1)
-		usr1_count++;
+		usr1_count = usr1_count + 1;
 }
 
 /**

@@ -71,7 +71,7 @@ processes — the assistant's commands run directly in that container, which is
 what confines them.
 
 To run SPEARKA natively — to change the harness, index your projects or bind
-your own standards — build it from the checkout. It is written in C++11; `make`
+your own standards — build it from the checkout. It is written in C++20; `make`
 is a thin front end to CMake:
 
 ```sh

@@ -31,7 +31,7 @@ Common library
 --------------
 
 ``src/common`` (headers in ``src/include/common``, all included by
-``<common/sp.h>``) is a C++11 runtime modelled on the parts of the Python
+``<common/sp.h>``) is a C++20 runtime modelled on the parts of the Python
 standard library that SPEARKA needs. Its types are plain classes whose
 constructor is a static ``create()``; objects live on the garbage-collected
 heap, and failures are reported through a per-thread pending exception

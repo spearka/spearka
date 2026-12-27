@@ -18,7 +18,7 @@ Prerequisites
    * - Linux
      - the client runs where its commands run: on the host, with the user's
        own rights and no isolation, or in the container (:ref:`isolation`)
-   * - A C++11 compiler, CMake 3.20 and ``pkg-config``
+   * - A C++20 compiler, CMake 3.20 and ``pkg-config``
      - the harness is a set of C++ programs built from the checkout
    * - The build libraries
      - libcurl, PCRE2, SQLite 3, libxml2, OpenSSL and the Boehm

@@ -3823,7 +3823,7 @@ static const char *toml_check(const char *content)
 			break;
 
 		if (c == '\n') {
-			pos++;
+			pos = pos + 1;
 			continue;
 		}
 
@@ -3849,7 +3849,7 @@ static const char *toml_check(const char *content)
 
 		if (c != '\n')
 			toml_fail(p, pos, "Expected newline or end of document after a statement");
-		pos++;
+		pos = pos + 1;
 	}
 
 	return NULL;

@@ -47,7 +47,7 @@ Notation
 
 *The notation of the class diagrams*
 
-The code is C++11: a ``struct`` or a ``class`` is drawn as a class with the
+The code is C++20: a ``struct`` or a ``class`` is drawn as a class with the
 operations its header declares, static ones (``Strv::create``) included.
 Composition (filled diamond) is a member held by value or owned; aggregation
 (open diamond) is a pointer or a reference to an object owned elsewhere; a
