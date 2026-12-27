@@ -260,6 +260,7 @@ static void test_terminal(void)
 	SP_EXPECT(r->ok);
 	SP_EXPECT_INT(spv_as_int(r->exit_code, -9), 0);
 	SP_EXPECT_INT(strlen(spv_get_str(r->metadata, "causal_command_key")), 64);
+	SP_EXPECT_INT(strlen(spv_get_str(r->metadata, "causal_dir_key")), 64);
 	SP_EXPECT(spv_get(r->metadata, "causal_env_key") == NULL);
 	SP_EXPECT(spv_get_bool(r->metadata, "causal_at_root"));
 	SP_EXPECT(spv_get_bool(r->metadata, "causal_executed"));

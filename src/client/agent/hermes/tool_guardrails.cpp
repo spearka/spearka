@@ -18,8 +18,11 @@
 #include <client/agent/hermes/tool_guardrails.h>
 
 #include <client/agent/hermes/tool_result_classification.h>
+#include <client/agent/host.h>
+#include <client/learning/causal_review.h>
 #include <common/sp_fs.h>
 #include <common/sp_hash.h>
+#include <common/sp_re.h>
 
 /* Characters of the canonical arguments a reference stub carries. */
 
@@ -806,6 +809,13 @@ void ToolCallGuardrailController::reset_for_turn()
 	this->read_window_result_hash = "";
 	this->turn_web_search_count = 0;
 	this->turn_subagent_count = 0;
+
+	/*
+	 * The validation guard: one failure history per check and scope; a new
+	 * turn knows nothing of the previous one.
+	 */
+
+	this->validation_checks = spv_dict();
 }
 
 /**
@@ -1073,6 +1083,502 @@ int64_t tool_guardrails_read_block_after()
 	known = true;
 
 	return cached;
+}
+
+/**
+ * @brief Identical validation failures without a success that halt the turn.
+ *
+ * Read once from SPEARKA_VALIDATION_REPEAT_LIMIT;
+ * TOOL_GUARDRAILS_VALIDATION_HALT_AFTER_DEFAULT when the variable is unset,
+ * and at least 2.
+ *
+ * @return The limit.
+ */
+
+int64_t tool_guardrails_validation_halt_after()
+{
+	static int64_t cached;
+	static bool known;
+	const char *value;
+	int64_t parsed;
+
+	if (known)
+		return cached;
+
+	value = sp_env_get("SPEARKA_VALIDATION_REPEAT_LIMIT", NULL);
+	parsed = value ? spv_as_int(sp_json_loads(value),
+				    TOOL_GUARDRAILS_VALIDATION_HALT_AFTER_DEFAULT)
+		       : TOOL_GUARDRAILS_VALIDATION_HALT_AFTER_DEFAULT;
+	if (sp_err())
+		sp_err_clear();
+
+	cached = parsed >= 2 ? parsed : 2;
+	known = true;
+
+	return cached;
+}
+
+/**
+ * @brief A validation run: a test runner, a build or a validation script in
+ *        command position.
+ *
+ * Conservative on purpose: a command that only names one of them, such as a
+ * grep in a ctest log, is diagnosis and stays under the ordinary guards alone.
+ */
+
+#define VALIDATION_COMMAND_PATTERN \
+	"(?:^|[;&|(\\n])\\s*" \
+	"(?:[A-Za-z_][A-Za-z0-9_]*=\\S*\\s+|(?:env|time|bash|sh)\\s+|timeout\\s+\\S+\\s+|" \
+	"python3?\\s+(?:-m\\s+)?)*" \
+	"(?:[^\\s;&|(]*/)?" \
+	"(?:validate[-_.][^\\s;&|]*|pytest|ctest|ninja|make|cmake\\s+--build|npm\\s+test|" \
+	"cargo\\s+test)(?=$|[\\s;&|)])"
+
+/**
+ * @brief Whether a terminal command identifies a validation run.
+ *
+ * @param command  The shell command text; may be NULL.
+ * @return true when the command is one of these checks.
+ */
+
+bool tool_guardrails_is_validation_command(const char *command)
+{
+	Strv *found;
+
+	if (!command)
+		return false;
+
+	found = Re::findall_p(VALIDATION_COMMAND_PATTERN, 0, command);
+	if (!found) {
+		sp_err_clear();
+
+		return false;
+	}
+
+	return found->len > 0;
+}
+
+/**
+ * @brief A dated build or validation directory: "build-asan-20261227-100001",
+ *        with an optional process id. Group 1 is its name without the stamp.
+ */
+
+#define DATED_DIR_PATTERN \
+	"\\b((?:build|validate)(?:[-_.][A-Za-z0-9_.-]*?)?)[-_]20[0-9]{6}[-_T]?[0-9]{6}" \
+	"(?:-[0-9]+)?(?![A-Za-z0-9])"
+
+/** @brief One volatile form of a diagnostic and what replaces it. */
+
+struct volatile_form {
+	const char *pattern;     /**< What is recognized, in any case. */
+	const char *replacement; /**< The stable text. */
+};
+
+/**
+ * @brief Normalizes the volatile metadata of a diagnostic.
+ *
+ * Only the recognized volatile forms are replaced: a dated build or validation
+ * directory, an ISO-8601 timestamp, a labelled process id and an elapsed
+ * time in fractional seconds. Everything else is kept as it is, so a
+ * different error, phase or scope stays different.
+ *
+ * @param text  The diagnostic text; may be NULL.
+ * @return The normalized text; NULL gives NULL.
+ */
+
+char *tool_guardrails_normalize_diagnostic(const char *text)
+{
+	static const struct volatile_form forms[] = {
+		{ "validate-[A-Za-z0-9_-]*-[0-9]{8}-[0-9]{6}-[0-9]+", "<validate-dir>" },
+		{ DATED_DIR_PATTERN, "\\1-<dated>" },
+		{ "[0-9]{4}-[0-9]{2}-[0-9]{2}[T ][0-9]{2}:[0-9]{2}:[0-9]{2}(?:[.,][0-9]+)?"
+		  "(?:Z|[+-][0-9]{2}:?[0-9]{2})?",
+		  "<timestamp>" },
+		{ "\\bpid[\"' =:]+[0-9]+", "pid <pid>" },
+		{ " *\\b[0-9]+\\.[0-9]+ ?s(?:ec(?:onds?)?)?\\b", " <duration>" },
+	};
+	char *out, *next;
+	size_t i;
+
+	if (!text)
+		return NULL;
+
+	out = sp_strdup(text);
+	for (i = 0; i < SP_ARRAY_LEN(forms); i++) {
+		next = Re::sub_p(forms[i].pattern, SP_RE_I, forms[i].replacement, out, 0);
+		if (next)
+			out = next;
+		else
+			sp_err_clear();
+	}
+
+	return out;
+}
+
+/**
+ * @brief Creates a validation observation with nothing observed.
+ *
+ * @return The observation.
+ */
+
+ValidationObservation *ValidationObservation::create()
+{
+	ValidationObservation *self = SP_NEW(ValidationObservation);
+
+	self->exit_code = -1;
+	self->status = "untracked";
+
+	return self;
+}
+
+/**
+ * @brief Replaces the stamp of a dated build or validation directory.
+ *
+ * @param path  A path, or a text holding some; may be NULL.
+ * @return The text with each stamp replaced; NULL gives NULL.
+ */
+
+char *tool_guardrails_normalize_dated_dir(const char *path)
+{
+	char *out;
+
+	if (!path)
+		return NULL;
+
+	out = Re::sub_p(DATED_DIR_PATTERN, 0, "\\1-<dated>", path, 0);
+	if (!out) {
+		sp_err_clear();
+
+		return sp_strdup(path);
+	}
+
+	return out;
+}
+
+/**
+ * @brief Whether a whole word has a form.
+ *
+ * @param pattern  The form.
+ * @param word     The word.
+ * @return true when all of it matches.
+ */
+
+static bool word_is(const char *pattern, const char *word)
+{
+	return Re::fullmatch_p(pattern, 0, word) != NULL;
+}
+
+/**
+ * @brief The words of a plain command, or of a plain "&&" chain.
+ *
+ * Not a shell parser: anything else than literal words, simple quotes and
+ * "&&" is ambiguous. That covers a pipe, a list, a redirection, an expansion
+ * other than a job count of $(nproc), an escape and a second line. A word
+ * keeps its quotes, unless they protect nothing.
+ *
+ * @param command  The shell command text.
+ * @return The words, "&&" being one of them; NULL when it is ambiguous.
+ */
+
+static Strv *plain_words(const char *command)
+{
+	static const char word_pattern[] = "&&|(?:[^\\s'\"\\\\;&|<>()`$]|'[^'\\n]*'|"
+					   "\"[^\"$`\\\\\\n]*\")+";
+	const Match *quoted;
+	char *text, *rest;
+	Strv *words;
+	size_t i;
+
+	text = Re::sub_p("(\\s(?:-j ?|--(?:jobs|parallel)[ =]))\"?\\$\\(nproc\\)\"?(?=\\s|$)", 0,
+			 "\\g<1>1", sp_strip(command), 0);
+	rest = text ? Re::sub_p(word_pattern, 0, "", text, 0) : NULL;
+	words = rest ? Re::findall_p(word_pattern, 0, text) : NULL;
+	if (!words) {
+		sp_err_clear();
+
+		return NULL;
+	}
+
+	if (*sp_strip_chars(rest, " \t"))
+		return NULL;
+
+	for (i = 0; i < words->len; i++) {
+		quoted = Re::fullmatch_p("(['\"])([A-Za-z0-9_./=:+,@%-]+)\\1", 0, words->items[i]);
+		if (quoted)
+			words->items[i] = Match::group(quoted, 2);
+	}
+
+	return words;
+}
+
+/**
+ * @brief Adds one simple command to a scope, without its superficial arguments.
+ *
+ * Only a time limit and a degree of parallelism are left out, and only where
+ * their meaning is known: a plain "timeout N" prefix, and the options of the
+ * runners listed here. Every other word stays: target, filter, configuration.
+ *
+ * @param out    Receives the words that identify the check.
+ * @param words  Words of the whole command.
+ * @param i      First word of the simple command.
+ * @param end    Just after its last word.
+ */
+
+static void push_stable_words(Strv *out, const Strv *words, size_t i, size_t end)
+{
+	const char *word, *next;
+	bool cmake, known;
+
+	/* What precedes the program: assignments and transparent wrappers. */
+
+	for (; i < end; i++) {
+		word = words->items[i];
+		next = i + 1 < end ? words->items[i + 1] : "";
+
+		if (sp_streq(word, "timeout") && word_is("[0-9]+(?:\\.[0-9]+)?[smhd]?", next)) {
+			i++;
+			continue;
+		}
+		if (word_is("(?:CTEST|CMAKE_BUILD)_PARALLEL_LEVEL=[0-9]+", word))
+			continue;
+		if (!word_is("[A-Za-z_][A-Za-z0-9_]*=.*|env|time|python3?|-m", word))
+			break;
+		out->push(word);
+	}
+
+	if (i >= end)
+		return;
+
+	word = words->items[i];
+	next = i + 1 < end ? words->items[i + 1] : "";
+	cmake = word_is("(?:.*/)?cmake", word) && sp_streq(next, "--build");
+	known = cmake || word_is("(?:.*/)?(?:ctest|make|ninja|pytest)", word) ||
+		(word_is("(?:.*/)?cargo", word) && sp_streq(next, "test"));
+
+	for (; i < end; i++) {
+		word = words->items[i];
+		next = i + 1 < end ? words->items[i + 1] : "";
+
+		/* Past "--" are operands, but for cmake: the native tool's options. */
+
+		if (sp_streq(word, "--") && !cmake)
+			known = false;
+
+		if (known && word_is("-j[0-9]+|--(?:jobs|parallel|timeout)=[0-9.]+", word))
+			continue;
+		if (known && sp_streq(word, "--timeout") && word_is("[0-9.]+", next)) {
+			i++;
+			continue;
+		}
+		if (known && word_is("-j|--jobs|--parallel", word)) {
+			if (word_is("[0-9]+", next))
+				i++;
+			continue;
+		}
+		out->push(word);
+	}
+}
+
+/**
+ * @brief The scope of a check: where it runs, and what it checks.
+ *
+ * The directory is the terminal's own evidence of the effective one, else the
+ * requested one; a command that starts with a cd to an absolute path does not
+ * depend on it. An ambiguous command is identified by its exact text, so it
+ * is never taken for another one.
+ *
+ * @param record  Record of the call.
+ * @return The key of the scope.
+ */
+
+static const char *validation_scope(const ToolRecord *record)
+{
+	const char *dir = spv_get_str(record->metadata, "causal_dir_key");
+	Strv *words = plain_words(record->command), *stable;
+	const char *text = "";
+	size_t i, first = 0;
+
+	if (sp_empty(dir))
+		dir = sp_cat("requested ",
+			     tool_guardrails_normalize_dated_dir(
+				     sp_or(spv_get_str(record->arguments, "workdir"), "")),
+			     NULL);
+
+	if (!words)
+		return sha256(sp_cat("exact\n", dir, "\n", record->command, NULL));
+
+	if (words->len > 2 && sp_streq(words->items[0], "cd") &&
+	    sp_startswith(words->items[1], "/") && sp_streq(words->items[2], "&&"))
+		dir = "absolute";
+
+	stable = Strv::create();
+	for (i = 0; i <= words->len; i++) {
+		if (i < words->len && !sp_streq(words->items[i], "&&"))
+			continue;
+
+		push_stable_words(stable, words, first, i);
+		if (i < words->len)
+			stable->push("&&");
+		first = i + 1;
+	}
+
+	for (i = 0; i < stable->len; i++)
+		text = sp_cat(text, " ", stable->items[i], NULL);
+
+	return sha256(sp_cat("words\n", dir, "\n", tool_guardrails_normalize_dated_dir(text), NULL));
+}
+
+/**
+ * @brief Drops the oldest entries of a dict beyond a limit.
+ *
+ * @param dict   The dict, oldest entry first.
+ * @param limit  Entries to keep.
+ */
+
+static void keep_recent(sp_val *dict, size_t limit)
+{
+	while (spv_len(dict) > limit)
+		spv_del(dict, spv_keys(dict)->items[0]);
+}
+
+/**
+ * @brief Records a failure in the bounded history of its scope.
+ *
+ * The scope and the diagnostic both become the most recent ones, so what is
+ * dropped is what has not been seen for longest.
+ *
+ * @param checks  Dict from a scope to its history; updated.
+ * @param scope   Key of the scope.
+ * @param hash    Hash of the diagnostic.
+ * @return Failures of the scope with this diagnostic, this one included.
+ */
+
+static int64_t record_failure(sp_val *checks, const char *scope, const char *hash)
+{
+	sp_val *history = spv_get(checks, scope);
+	int64_t count;
+
+	if (!history)
+		history = spv_dict();
+
+	count = spv_get_int(history, hash, 0) + 1;
+	spv_del(history, hash);
+	spv_set_int(history, hash, count);
+	keep_recent(history, TOOL_GUARDRAILS_VALIDATION_MAX_DIAGNOSTICS);
+
+	spv_del(checks, scope);
+	spv_set(checks, scope, history);
+	keep_recent(checks, TOOL_GUARDRAILS_VALIDATION_MAX_SCOPES);
+
+	return count;
+}
+
+/**
+ * @brief The stable diagnostic of an executed run: exit code and output.
+ *
+ * Exit 124 is what a shell "timeout" gives when it kills the check: the check
+ * itself did not conclude, so the command and its limit are part of what was
+ * observed there.
+ *
+ * @param record  Record of the call.
+ * @return The normalized text.
+ */
+
+static const char *validation_diagnostic(const ToolRecord *record)
+{
+	const char *text = sp_or(record->result, "");
+	sp_val *parsed = loads_or_none(text);
+
+	if (spv_is_dict(parsed) && spv_is_str(spv_get(parsed, "output")))
+		text = spv_get_str(parsed, "output");
+
+	text = sp_fmt("exit %s\n%s", spv_to_str(record->exit_code),
+		      tool_guardrails_normalize_diagnostic(text));
+	if (spv_as_int(record->exit_code, 0) == 124)
+		text = sp_cat(text, "\n", record->command, NULL);
+
+	return text;
+}
+
+/**
+ * @brief Tracks the validation runs: warn, then halt a sterile repetition.
+ *
+ * @param record  Record of the call, as the host left it; not modified.
+ * @return The observation, never NULL.
+ */
+
+ValidationObservation *ToolCallGuardrailController::observe_validation(const ToolRecord *record)
+{
+	ValidationObservation *obs = ValidationObservation::create();
+	const char *scope;
+
+	if (!sp_streq(record->name, "terminal") ||
+	    !tool_guardrails_is_validation_command(record->command))
+		return obs;
+
+	obs->tracked = true;
+
+	/*
+	 * Only the terminal's own evidence of a completed command counts. A
+	 * refusal carries a synthetic exit code, which is not a failure of the
+	 * check: it neither counts nor clears the history.
+	 */
+
+	if (record->refused) {
+		obs->status = "refused";
+
+		return obs;
+	}
+
+	if (record->timed_out || !spv_is_int(record->exit_code) ||
+	    !spv_truthy(spv_get(record->metadata, "causal_executed"))) {
+		obs->status = "not_executed";
+
+		return obs;
+	}
+
+	obs->executed = true;
+	obs->status = "executed";
+	obs->exit_code = spv_as_int(record->exit_code, -1);
+	obs->diagnostic = validation_diagnostic(record);
+	scope = validation_scope(record);
+
+	if (obs->exit_code == 0) {
+
+		/* A zero that may belong to a trailing command proves nothing. */
+
+		if (CausalReview::possibly_masked(record)) {
+			obs->status = "inconclusive";
+
+			return obs;
+		}
+
+		spv_del(this->validation_checks, scope);
+		obs->success = true;
+
+		return obs;
+	}
+
+	obs->count = record_failure(this->validation_checks, scope, sha256(obs->diagnostic));
+
+	if (obs->count >= tool_guardrails_validation_halt_after())
+		obs->decision = decision_of(
+			"halt", "repeated_validation_failure_halt",
+			sp_fmt("This validation really ran and failed %lld times with the same "
+			       "diagnostic, despite the changes made since. The output above is "
+			       "the real one. Report the blocker instead of validating again.",
+			       (long long)obs->count),
+			record->name, obs->count, NULL);
+	else if (obs->count >= 2)
+		obs->decision = decision_of(
+			"warn", "repeated_validation_failure_warning",
+			sp_fmt("This validation failed %lld times with the same diagnostic and no "
+			       "success in between: the changes made since did not resolve it. "
+			       "Diagnose at the smallest relevant scope before running it again.",
+			       (long long)obs->count),
+			record->name, obs->count, NULL);
+
+	return obs;
 }
 
 /**

@@ -29,6 +29,8 @@ class ToolCallGuardrailConfig;
 class ToolCallGuardrailController;
 class ToolCallSignature;
 class ToolGuardrailDecision;
+class ValidationObservation;
+class ToolRecord;
 
 /**
  * @brief Consecutive identical calls after which the loop notice is added.
@@ -57,6 +59,26 @@ class ToolGuardrailDecision;
  */
 
 #define TOOL_GUARDRAILS_IDENTICAL_RESULT_STUB_MIN_CHARS 512
+
+/**
+ * @brief Identical validation failures without a success that halt the turn.
+ *
+ * A validation run is an identified check command whose normalized
+ * diagnostic (without timestamps, PIDs, elapsed times) repeats despite the
+ * mutations made and the other failures seen in between. Every repeat below
+ * this count warns; the run that reaches it halts the turn. Read once from
+ * SPEARKA_VALIDATION_REPEAT_LIMIT; 5 when the variable is unset, at least 2.
+ */
+
+#define TOOL_GUARDRAILS_VALIDATION_HALT_AFTER_DEFAULT 5
+
+/** @brief Distinct recent diagnostics remembered for one validation scope. */
+
+#define TOOL_GUARDRAILS_VALIDATION_MAX_DIAGNOSTICS 8
+
+/** @brief Recent validation scopes remembered within one turn. */
+
+#define TOOL_GUARDRAILS_VALIDATION_MAX_SCOPES 32
 
 /**
  * @brief Caps on the calls of runaway-prone tools within one turn.
@@ -163,6 +185,36 @@ public:
 	 */
 
 	static IdenticalCallObservation *create();
+};
+
+/**
+ * @brief What one observed call gave the validation guard.
+ *
+ * The status distinguishes a real execution from a refusal or a run that
+ * never completed, so neither is counted as a failure of the check. The exit
+ * code and the diagnostic are the real ones, on the run that halts too.
+ */
+
+class ValidationObservation {
+public:
+	bool tracked;           /**< true when the call is a validation run. */
+	bool executed;          /**< true when the command actually ran and exited. */
+	bool success;           /**< true when it exited 0 and the status is its own. */
+	int64_t count;          /**< Failures of this scope with this diagnostic since its
+				 *   last success, as far as the history goes. */
+	int64_t exit_code;      /**< Real exit code, or -1 when nothing was executed. */
+	const char *status;     /**< "untracked", "refused", "not_executed", "executed" or
+				 *   "inconclusive" (a possibly masked exit 0). */
+	const char *diagnostic; /**< Normalized diagnostic, or NULL. */
+	ToolGuardrailDecision *decision; /**< A "warn" or a "halt"; NULL for none. */
+
+	/**
+	 * @brief Creates an observation with nothing observed.
+	 *
+	 * @return The observation.
+	 */
+
+	static ValidationObservation *create();
 };
 
 /** @brief Stable, non-reversible identity of a tool name and its canonical arguments. */
@@ -293,6 +345,15 @@ public:
 	int64_t turn_web_search_count;
 	int64_t turn_subagent_count;
 
+	/*
+	 * The validation guard: for each check and scope, a dict from the hash
+	 * of a recent diagnostic to its count of failures, both levels bounded
+	 * and oldest first. Neither a mutation nor another diagnostic resets a
+	 * count; only a real success of the scope or a new turn does.
+	 */
+
+	sp_val *validation_checks;
+
 	/**
 	 * @brief Forgets everything observed: counts, streak, halt decision and caps.
 	 *
@@ -404,6 +465,27 @@ public:
 					       int64_t block_after);
 
 	/**
+	 * @brief Tracks the validation runs: warn, then halt a sterile repetition.
+	 *
+	 * A validation run is a terminal call that
+	 * tool_guardrails_is_validation_command() identifies. A run that failed
+	 * with the same normalized diagnostic as a recent one of the same scope
+	 * keeps counting, whatever mutation or other failure came in between; a
+	 * new diagnostic counts 1. A real success clears its own scope only. A
+	 * refused call, one that never completed and a possibly masked exit 0
+	 * leave the history as it is.
+	 *
+	 * The scope is the effective directory and the command, without a known
+	 * time limit, degree of parallelism or directory stamp. An ambiguous
+	 * compound command is its exact text.
+	 *
+	 * @param record  Record of the call, as the host left it; not modified.
+	 * @return The observation, never NULL.
+	 */
+
+	ValidationObservation *observe_validation(const ToolRecord *record);
+
+	/**
 	 * @brief Creates a controller, ready for a turn.
 	 *
 	 * @param config  Thresholds; NULL takes the defaults.
@@ -423,6 +505,60 @@ public:
  */
 
 int64_t tool_guardrails_read_block_after();
+
+/**
+ * @brief Identical validation failures without a success that halt the turn.
+ *
+ * Read once from SPEARKA_VALIDATION_REPEAT_LIMIT;
+ * TOOL_GUARDRAILS_VALIDATION_HALT_AFTER_DEFAULT when the variable is unset,
+ * and at least 2.
+ *
+ * @return The limit.
+ */
+
+int64_t tool_guardrails_validation_halt_after();
+
+/**
+ * @brief Replaces the stamp of a dated build or validation directory.
+ *
+ * Only a name that starts with "build" or "validate" and carries a date and a
+ * time is recognized. The rest of the name is kept, since it may name a
+ * configuration.
+ *
+ * @param path  A path, or a text holding some; may be NULL.
+ * @return The text with each stamp replaced; NULL gives NULL.
+ */
+
+char *tool_guardrails_normalize_dated_dir(const char *path);
+
+/**
+ * @brief Normalizes the volatile metadata of a diagnostic.
+ *
+ * Only the recognized volatile forms are replaced, and never the rest of
+ * the text: a dated build or validation directory
+ * (validate-maintenance-YYYYMMDD-HHMMSS-PID), an ISO-8601 timestamp, a
+ * labelled process id and an elapsed time in fractional seconds. Two
+ * diagnostics that differ only by these are the same diagnostic; a different
+ * error, phase or scope stays different.
+ *
+ * @param text  The diagnostic text; may be NULL.
+ * @return The normalized text; NULL gives NULL.
+ */
+
+char *tool_guardrails_normalize_diagnostic(const char *text);
+
+/**
+ * @brief Whether a terminal command identifies a validation run.
+ *
+ * Conservative: only a test runner, a build or a validation script in command
+ * position. Any other command, one that merely names them included, is left
+ * to the ordinary failure guards.
+ *
+ * @param command  The shell command text; may be NULL.
+ * @return true when the command is one of these checks.
+ */
+
+bool tool_guardrails_is_validation_command(const char *command);
 
 /**
  * @brief Parses JSON without failing.

@@ -12,6 +12,7 @@
 #include <common/sp_fs.h>
 #include <common/sp_hash.h>
 
+#include <client/agent/hermes/tool_guardrails.h>
 #include <client/agent/host.h>
 #include <client/agent/tools.h>
 
@@ -405,9 +406,10 @@ static char *realpath_quiet(const char *path)
  * @brief Runs a shell command in the turn's carried-over session.
  *
  * Arguments read: "command", "timeout", "workdir". The record's metadata
- * carries "causal_command_key", "causal_env_key", "causal_at_root" and
- * "causal_executed": keyed fingerprints that only compare equal within this
- * process, never to be persisted.
+ * carries "causal_command_key", "causal_dir_key", "causal_env_key",
+ * "causal_at_root" and "causal_executed": keyed fingerprints that only compare
+ * equal within this process, never to be persisted. "causal_dir_key" is the
+ * starting directory alone, without the stamp of a dated build directory.
  *
  * @param host     Control plane the call crosses.
  * @param state    The turn's tool state; its "terminal" session is created
@@ -424,7 +426,7 @@ const char *dispatch_terminal(Host *host, sp_val *state, const char *call_id,
 	const char *command = arg_text(args, "command", "");
 	const char *workdir = arg_text(args, "workdir", "");
 	const char *start, *cwd, *carried, *refusal = NULL;
-	const char *key = NULL, *env_key = NULL;
+	const char *key = NULL, *dir_key = NULL, *env_key = NULL;
 	CommandOutcome *outcome;
 	struct tools_parse_session_result *parsed = NULL;
 	sp_val *session, *timeout_val;
@@ -495,9 +497,11 @@ const char *dispatch_terminal(Host *host, sp_val *state, const char *call_id,
 
 	if (!sp_startswith(cwd, "~")) {
 		char *target = sp_path_join(start, cwd, NULL);
+		const char *real = realpath_quiet(target);
 		char *material;
 
-		at_root = sp_streq(realpath_quiet(target), realpath_quiet(host->workspace_root));
+		at_root = sp_streq(real, realpath_quiet(host->workspace_root));
+		dir_key = causal_fingerprint(tool_guardrails_normalize_dated_dir(real));
 		material = sp_json_dumps(spv_list_of(3, spv_str(command), spv_str(target),
 						     spv_int(timeout)));
 		key = causal_fingerprint(material);
@@ -533,6 +537,7 @@ const char *dispatch_terminal(Host *host, sp_val *state, const char *call_id,
 	(*record)->exit_code = spv_int(exit_code);
 	(*record)->timed_out = timed_out;
 	(*record)->metadata = spv_dict_of("causal_command_key", spv_str(key),
+					  "causal_dir_key", spv_str(dir_key),
 					  "causal_env_key", spv_str(env_key),
 					  "causal_at_root", spv_bool(at_root),
 					  "causal_executed", spv_bool(executed), NULL);

@@ -162,16 +162,19 @@ static sp_val *tool_message(const sp_val *call, const char *content)
  * @param arguments  Dict of the call's arguments.
  * @param call_id    Identifier of the call.
  * @param result     What the tool returned.
+ * @param record     The record of the call, as the host left it.
  * @param halt       Receives the decision that halts the turn, or NULL.
  * @return The result, with the stub, the guidance and the notice applied.
  */
 
 static const char *guardrails(ToolCallGuardrailController *guard, const char *name,
-			      const sp_val *arguments, const char *call_id, const char *result,
+			      const sp_val *arguments, const char *call_id,
+			      const char *result, const ToolRecord *record,
 			      ToolGuardrailDecision **halt)
 {
 	ToolGuardrailDecision *decision, *streak;
 	IdenticalCallObservation *observation;
+	ValidationObservation *validation;
 	bool failed;
 
 	failed = tool_guardrails_classify_tool_failure(name, result, NULL);
@@ -228,6 +231,19 @@ static const char *guardrails(ToolCallGuardrailController *guard, const char *na
 
 	if (observation->notice)
 		result = sp_cat(result ? result : "", "\n\n", observation->notice, NULL);
+
+	/*
+	 * A validation that keeps failing with the same diagnostic is warned
+	 * about, then halts the turn, whatever mutations landed in between. It
+	 * did run: its real result stays in front of the guidance.
+	 */
+
+	validation = guard->observe_validation(record);
+	if (validation->decision) {
+		result = tool_guardrails_append_toolguard_guidance(result, validation->decision);
+		if (!*halt && validation->decision->should_halt())
+			*halt = validation->decision;
+	}
 
 	return result;
 }
@@ -376,7 +392,8 @@ static int run_calls(struct run *run, ToolCallGuardrailController *guard, sp_val
 						  &record);
 			if (!output)
 				return -1;
-			output = guardrails(guard, name, arguments, id, output, &decision);
+			output = guardrails(guard, name, arguments, id, output, record,
+					      &decision);
 			if (!*halt)
 				*halt = decision;
 		}

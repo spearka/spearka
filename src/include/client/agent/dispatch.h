@@ -145,9 +145,10 @@ const char *dispatch_delete_file(Host *host, sp_val *state, const char *call_id,
  * @brief Runs a shell command in the turn's carried-over session.
  *
  * Arguments read: "command", "timeout", "workdir". The record's metadata
- * carries "causal_command_key", "causal_env_key", "causal_at_root" and
- * "causal_executed": keyed fingerprints that only compare equal within this
- * process, never to be persisted.
+ * carries "causal_command_key", "causal_dir_key", "causal_env_key",
+ * "causal_at_root" and "causal_executed": keyed fingerprints that only compare
+ * equal within this process, never to be persisted. "causal_dir_key" is the
+ * starting directory alone, without the stamp of a dated build directory.
  *
  * @param host     Control plane the call crosses.
  * @param state    The turn's tool state; its "terminal" session is created
