@@ -189,6 +189,47 @@ prints a proposal for the operator's protected mailbox. Neither the host
 state directory, its parent, the controller executable, Docker socket nor
 SSH credentials may be exposed by the inbox.
 
+The dedicated session host
+--------------------------
+
+The first host-native component of the maintenance work is ``spearka-session``,
+a foreground process in C++20 under ``src/client/maintenance``. It is not a
+daemon, listens on no network, and mounts no Docker socket, no credential and
+no protected state. It exists only while its owner runs it with ``--auto``::
+
+    spearka-session --auto
+
+The owner's explicit opt-in is the only activation: it writes a private
+activation file in ``~/.local/state/spearka-maintenance/session``, binds a
+private Unix socket (mode 0600) in the same directory, and serves commands
+through the ordinary shell of the account — no sudo, no elevation, no
+per-operation filter. A refused request, a command that could not be launched,
+a command that ran and its real exit code or signal, and its standard output
+and standard error are reported apart: an attempt is never confused with a
+launch, and a launch with an end.
+
+Nothing a client sends confers access: the host checks its own activation and
+its own socket, and refuses to run as root or inside a container. ``--safe``
+and ``--ask`` are unchanged, no container tool capability or policy changes,
+and a refused container runtime cannot be worked around through this host.
+
+Bootstrap still to do
+---------------------
+
+The standalone fixture proves the command launch, the real exit and signal
+reporting, the request refusals, the activation lifecycle and the container
+guard. It does **not** prove a laptop end-to-end run: no socket server was
+started against a real client, and no transport is wired to the launcher or
+the harness. Before this host does anything on a laptop, the operator must:
+
+* build and install it from a reviewed commit, and run it by hand with
+  ``--auto`` on the laptop, outside any container;
+* wire the official host transport explicitly — the launcher and the harness
+  must be pointed at this host's socket, which no change here does;
+* verify the full request/report cycle on that machine.
+
+Until then this is a validated component, not a deployed service.
+
 Step by step
 ------------
 
