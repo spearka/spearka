@@ -379,6 +379,13 @@ leaves the container: commands still run with its rights and limits.
 ChatGPT itself cannot ask for a permission flag: the bridge
 refuses them in `start_session`.
 
+**On the host.** `docker/spearka-connect restart --host-session`, run on the
+host from the checkout, runs the bridge and the same tunnel there and lists one
+more tool, `host_command`: a shell of your account. It runs nothing until you
+also run `spearka-session --auto`, and Ctrl-C there ends it. Stop the bridge of
+the container first. Each session ChatGPT starts still runs in a container.
+See "Commands on the host" in `doc/source/using/supervision.rst`.
+
 **Self-evolution.** Each session ChatGPT starts runs `spearka-chat-source`: a
 snapshot of the checkout's build (`bin/`) and the data files beside its
 sources, named by its content hash, on the image's libraries, index and

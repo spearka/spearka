@@ -1,17 +1,18 @@
 #!/bin/bash
 # Copyright (c) 2026 REDS Institute (HEIG-VD), Author: daniel.rossier@heig-vd.ch
 #
-# Make SPEARKA in this container reachable from ChatGPT: the MCP bridge on the
-# loopback, serving the SPEARKA checkout, and OpenAI's tunnel-client carrying
-# the plugin's traffic to it.
+# Make SPEARKA reachable from ChatGPT: the MCP bridge on the loopback, serving
+# the SPEARKA checkout, and OpenAI's tunnel-client carrying the plugin's
+# traffic to it. It runs in the container, or on the host itself.
 #
 # spearka-connect start [--safe | --ask | --auto] [--spearka-arg ARG]...
 #                   [--thinking PROFILE [--thinking-budget N]]
-#                   [--net-watch | --no-net-watch]
+#                   [--net-watch | --no-net-watch] [--host-session[=SOCKET]]
 #     spearka-connect status
 #     spearka-connect stop
 #     spearka-connect restart [--safe | --ask | --auto] [--spearka-arg ARG]...
 #                   [--thinking PROFILE [--thinking-budget N]]
+#                   [--host-session[=SOCKET]]
 #     spearka-connect logs [bridge | tunnel] [-f]
 #     spearka-connect watch [SESSION_ID] [--once] [--tail CHARS]
 #     spearka-connect setup
@@ -45,6 +46,15 @@
 # $SPEARKA_STATE_DIR/connect/thinking, so it outlives a restart of the bridge
 # or of the container, until a start or restart names another.
 #
+# --host-session, on the host only, offers ChatGPT the host_command tool: a
+# shell of this account, outside any container. It is never kept, a start or
+# restart without it is without the tool, and it runs nothing until the
+# operator also runs `spearka-session --auto`, whose Ctrl-C ends the access.
+# SOCKET is the one that host prints, by default the account's.
+#
+# On the host, each session ChatGPT starts still runs in a container, of its
+# own (spearka-chat-container).
+#
 # watch follows a session ChatGPT drives: its console, the messages sent to
 # it and its state, read through the bridge's read-only tools. Without an id
 # it follows the newest running session and waits when there is none. It
@@ -56,7 +66,7 @@
 # CONTROL_PLANE_API_KEY is used instead, and not kept.
 #
 # Both programs run detached from the terminal: closing a shell leaves them
-# running, and they end with the container.
+# running. In a container they end with it; on the host, with stop.
 
 set -e
 
@@ -64,10 +74,34 @@ SRC="${SPEARKA_SOURCE:-/opt/llm/spearka}"
 if [ -z "${SPEARKA_SOURCE:-}" ] && [ ! -e "$SRC" ] && [ -d /opt/llm/spear ]; then
     SRC=/opt/llm/spear
 fi
-STATE="${SPEARKA_STATE_DIR:-/state}"
+
+in_container() { [ -e /.dockerenv ] || [ -e /run/.containerenv ]; }
+
+# machine_setting EXPRESSION prints what the launcher's configuration makes of
+# it: the host has no environment prepared by the launcher.
+
+machine_setting() {
+    (
+        . "$SRC/scripts/common/spearka-bin.sh"
+        conf="$(spearka_config_dir)/local.conf"
+        [ ! -r "$conf" ] || spearka_source "$conf" || true
+        eval "$1"
+    ) 2>/dev/null
+}
+
+if in_container; then
+    ON_HOST=0
+    STATE="${SPEARKA_STATE_DIR:-/state}"
+    RUN="${SPEARKA_CONNECT_RUN:-/tmp/spearka-connect}"
+else
+    ON_HOST=1
+    STATE="${SPEARKA_STATE_DIR:-$(machine_setting spearka_state_dir)}"
+    STATE="$(readlink -m "${STATE:?spearka-connect: no state directory}")"
+    RUN="${SPEARKA_CONNECT_RUN:-${XDG_RUNTIME_DIR:-$STATE/connect}/spearka-connect}"
+    export SPEARKA_SNAPSHOTS="${SPEARKA_SNAPSHOTS:-${XDG_CACHE_HOME:-$HOME/.cache}/spearka/connect-app}"
+fi
 CONF="$STATE/connect"
 LOGS="$CONF/logs"
-RUN="${SPEARKA_CONNECT_RUN:-/tmp/spearka-connect}"
 PORT="${SPEARKA_BRIDGE_PORT:-8765}"
 SRC_BIN="${SPEARKA_SOURCE_BIN:-$SRC/bin}"
 TUNNEL_CLIENT="${TUNNEL_CLIENT:-tunnel-client}"
@@ -275,8 +309,8 @@ describe_thinking() {
 }
 tunnel_pid() { alive tunnel "$CONF/tunnel-client.yaml"; }
 
-# Held by a process this container did not start: another container on the
-# same state directory.
+# Held by a process not started here: another container on the same state
+# directory, or the host.
 
 held_elsewhere() { ! flock -n "$CONF/$1.lock" true 2>/dev/null; }
 
@@ -428,6 +462,51 @@ keep_token() {
     fi
 }
 
+# ── on the host ───────────────────────────────────────────────────────
+
+# The socket of the session host, by its canonical path. The bridge refuses it
+# in a container; it is refused here first, before a restart stops anything.
+
+check_host_session() {
+    [ -n "$HOST_SESSION" ] || return 0
+    [ "$ON_HOST" = 1 ] ||
+        die "--host-session is for a bridge on the host: run $SRC/docker/spearka-connect there"
+
+    [ "$HOST_SESSION" != default ] ||
+        HOST_SESSION="$(readlink -m "$HOME/.local/state")/spearka-maintenance/session/host.sock"
+    case "$HOST_SESSION" in
+        /*) ;;
+        *) die "--host-session takes the absolute path the session host prints" ;;
+    esac
+}
+
+# The tunnel-client of the launcher's image, pinned there by its checksum:
+# copied once per image, and the only file taken from it.
+
+host_tunnel_client() {
+    local dir image id container
+    [ "$ON_HOST" = 1 ] && ! command -v "$TUNNEL_CLIENT" >/dev/null || return 0
+
+    dir="${XDG_DATA_HOME:-$HOME/.local/share}/spearka"
+    TUNNEL_CLIENT="$dir/tunnel-client"
+    image="$(machine_setting 'echo "${SPEARKA_IMAGE:-}"')"
+    id="$(docker image inspect -f '{{.Id}}' "$image" 2>/dev/null)" || id=""
+    if [ -z "$id" ]; then
+        [ -x "$TUNNEL_CLIENT" ] || die "no tunnel-client here, and no image to take it from: set SPEARKA_IMAGE in local.conf, or TUNNEL_CLIENT"
+        return 0
+    fi
+    [ ! -x "$TUNNEL_CLIENT" ] || [ "$(cat "$TUNNEL_CLIENT.image" 2>/dev/null)" != "$id" ] || return 0
+
+    mkdir -p "$dir"
+    container="$(docker create "$id")" || die "could not read the image $image"
+    docker cp -q -L "$container:/usr/local/bin/tunnel-client" "$TUNNEL_CLIENT.new" || id=""
+    docker rm "$container" >/dev/null
+    [ -n "$id" ] || die "the image $image has no tunnel-client"
+    chmod 755 "$TUNNEL_CLIENT.new"
+    mv -f "$TUNNEL_CLIENT.new" "$TUNNEL_CLIENT"
+    echo "$id" > "$TUNNEL_CLIENT.image"
+}
+
 # ── credentials ───────────────────────────────────────────────────────
 
 tunnel_id() {
@@ -545,11 +624,13 @@ start_bridge() {
         running="$(cat "$RUN/thinking" 2>/dev/null || true)"
         [ -z "$THINK_GIVEN" ] || [ "$running" = "$thinking" ] \
             || say "the bridge already runs with thinking '${running:-unknown}': spearka-connect restart --thinking $THINK_PROFILE${THINK_BUDGET:+ --thinking-budget $THINK_BUDGET} to change it"
+        [ "$HOST_SESSION" = "$(cat "$RUN/host-session" 2>/dev/null || true)" ] \
+            || say "the bridge already runs, its host_command unchanged: spearka-connect restart${HOST_SESSION:+ --host-session} to change it"
         return 0
     fi
 
     held_elsewhere bridge \
-        && die "a bridge already serves $STATE from another container: stop it there first"
+        && die "a bridge already serves $STATE from another container or the host: stop it there first"
 
     # The port is probed by opening it on a file descriptor of a subshell
     # that ends here; a program already holding it makes the open fail.
@@ -561,7 +642,9 @@ start_bridge() {
     fi
 
     local source_launcher="$SRC/docker/spearka-chat-source"
-    [ -x "$source_launcher" ] || die "missing source launcher $source_launcher"
+    local launcher="$source_launcher"
+    [ "$ON_HOST" = 0 ] || launcher="$SRC/docker/spearka-chat-container"
+    [ -x "$source_launcher" ] && [ -x "$launcher" ] || die "missing source launcher $launcher"
     app="$(SPEARKA_SOURCE="$SRC" "$source_launcher" --snapshot)" || die "could not take the code of $SRC"
 
     if [ "$chosen" = "auto" ]; then
@@ -580,6 +663,7 @@ start_bridge() {
     read -r profile budget <<< "$thinking"
     args+=(--thinking="$profile")
     [ -z "$budget" ] || args+=("--thinking-budget=$budget")
+    [ -z "$HOST_SESSION" ] || args+=("--host-session=$HOST_SESSION")
 
     rotate "$LOGS/bridge.log" "bridge $chosen mode from $(git -C "$SRC" describe --always --dirty 2>/dev/null)"
 
@@ -594,11 +678,11 @@ start_bridge() {
     args+=("--root=$launch_root")
     [ "$launch_root" = "$source_root" ] || args+=("--root=$source_root")
 
-    SPEARKA_SOURCE="$SRC" SPEARKA_SUPERVISOR_LAUNCHER="$SRC/docker/spearka-supervisorctl" \
+    SPEARKA_SOURCE="$SRC" SPEARKA_STATE_DIR="$STATE" SPEARKA_SUPERVISOR_LAUNCHER="$SRC/docker/spearka-supervisorctl" \
         SPEARKA_APP_DIR="$app" SPEARKA_BIN_DIR="$app/bin" \
         setsid flock -n -E 75 "$CONF/bridge.lock" \
         "$app/bin/spearka-chat" bridge serve --host 127.0.0.1 --port "$PORT" \
-        --state-dir "$STATE" --launcher "$source_launcher" \
+        --state-dir "$STATE" --launcher "$launcher" \
         "${args[@]}" >> "$LOGS/bridge.log" 2>&1 < /dev/null &
     echo $! > "$RUN/bridge.pid"
 
@@ -607,6 +691,7 @@ start_bridge() {
 
     printf '%s' "$([ "$chosen" = safe ] || mode_flag "$chosen")" > "$RUN/mode"
     printf '%s' "$thinking" > "$RUN/thinking"
+    printf '%s' "$HOST_SESSION" > "$RUN/host-session"
 
     if ! wait_for 20 bridge_ready; then
         tail -n 15 "$LOGS/bridge.log" >&2
@@ -625,7 +710,7 @@ start_tunnel() {
     fi
 
     held_elsewhere tunnel \
-        && die "a tunnel-client already runs for $STATE from another container: stop it there first"
+        && die "a tunnel-client already runs for $STATE from another container or the host: stop it there first"
     command -v "$TUNNEL_CLIENT" >/dev/null || die "tunnel-client is not installed in this image"
 
     id="$(tunnel_id)"
@@ -774,7 +859,7 @@ stop_all() {
     fi
     stop_one tunnel "$CONF/tunnel-client.yaml"
     stop_one bridge "spearka-chat bridge serve"
-    rm -f "$RUN/mode" "$RUN/thinking" "$RUN/tunnel-health.url" "$RUN/proxy.json"
+    rm -f "$RUN/mode" "$RUN/thinking" "$RUN/host-session" "$RUN/tunnel-health.url" "$RUN/proxy.json"
 }
 
 # ── status ────────────────────────────────────────────────────────────
@@ -798,6 +883,23 @@ thinking_status() {
         echo "  thinking  $(describe_thinking "$running")  ${DIM}coding-core calls of the sessions ChatGPT starts${OFF}"
     else
         echo "  thinking  $(describe_thinking "$kept")  ${DIM}at the next start${OFF}"
+    fi
+}
+
+# Whether the bridge started here offers host_command, and whether a session
+# host is there to run it.
+
+host_session_status() {
+    local socket
+    [ "$ON_HOST" = 1 ] || return 0
+    socket="$(cat "$RUN/host-session" 2>/dev/null || true)"
+
+    if [ -z "$socket" ] || ! bridge_pid >/dev/null; then
+        echo "  host    host_command off  ${DIM}--host-session offers it${OFF}"
+    elif [ -S "$socket" ]; then
+        echo "  host    ${RED}host_command runs commands on this machine${OFF}  ${DIM}Ctrl-C on spearka-session ends it${OFF}"
+    else
+        echo "  host    host_command listed, runs nothing  ${DIM}until you run spearka-session --auto${OFF}"
     fi
 }
 
@@ -884,7 +986,7 @@ status() {
         [ -n "$kept" ] || kept="safe (default)"
 
         if held_elsewhere bridge; then
-            echo "  bridge  ${RED}held by another container${OFF} on $STATE  ${DIM}mode $kept at the next start here${OFF}"
+            echo "  bridge  ${RED}held by another container or the host${OFF} on $STATE  ${DIM}mode $kept at the next start here${OFF}"
             rc=1
         else
             echo "  bridge  stopped  ${DIM}mode $kept at the next start${OFF}"
@@ -910,7 +1012,7 @@ status() {
             rc=1
         fi
     elif held_elsewhere tunnel; then
-        echo "  tunnel  ${RED}held by another container${OFF} on $STATE"
+        echo "  tunnel  ${RED}held by another container or the host${OFF} on $STATE"
         rc=1
     else
         echo "  tunnel  stopped${id:+  ($id)}"
@@ -926,8 +1028,12 @@ status() {
         echo "  watch   stopped  ${DIM}at the next spearka-connect start or restart${OFF}"
     fi
 
+    host_session_status
     thinking_status
-    context_status
+
+    # The host is not told which endpoint the launcher gives the sessions.
+
+    [ "$ON_HOST" = 1 ] || context_status
     echo "  ${DIM}logs    $LOGS/bridge.log, $LOGS/tunnel.log${OFF}"
 
     return "$rc"
@@ -943,6 +1049,7 @@ THINK_GIVEN=""
 THINK_PROFILE=""
 THINK_BUDGET=""
 NET_WATCH=1
+HOST_SESSION=""
 QUIET=0
 FOLLOW=0
 WHICH=""
@@ -955,7 +1062,7 @@ case "${1:-}" in
         [ -x "$SRC_BIN/spearka-chat" ] && watch_bin="$SRC_BIN"
         exec "$watch_bin/spearka-chat" bridge watch --state-dir "$STATE" --url "$URL" "$@"
         ;;
-    -h|--help) sed -n '2,48p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
+    -h|--help) sed -n '4,/^$/p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
     supervise)
         # The watcher's own mode: an operator never types it; start
         # launches it detached, and it ends with the container or with
@@ -963,6 +1070,7 @@ case "${1:-}" in
         mkdir -p "$CONF" "$LOGS" "$RUN"
         check_state
         keep_token
+        host_tunnel_client
         supervise
         ;;
 esac
@@ -982,6 +1090,10 @@ while [ $# -gt 0 ]; do
         --thinking-budget=*) THINK_BUDGET="${1#*=}"; THINK_GIVEN=1; shift ;;
         --net-watch)  NET_WATCH=1; shift ;;
         --no-net-watch) NET_WATCH=0; shift ;;
+        --host-session) HOST_SESSION=default; shift ;;
+        --host-session=*) HOST_SESSION="${1#*=}"
+                     [ -n "$HOST_SESSION" ] || die "--host-session= needs a socket"
+                     shift ;;
         --quiet)     QUIET=1; shift ;;
         -f)          FOLLOW=1; shift ;;
         bridge|tunnel) WHICH="$1"; shift ;;
@@ -991,8 +1103,10 @@ done
 
 case "$ACTION" in
     start)
+        check_host_session
         check_source
         check_state
+        host_tunnel_client
         keep_token
         thinking_wanted > /dev/null
         mode_wanted > /dev/null
@@ -1003,8 +1117,10 @@ case "$ACTION" in
         status
         ;;
     restart)
+        check_host_session
         check_source
         check_state
+        host_tunnel_client
         keep_token
         thinking_wanted > /dev/null
         mode_wanted > /dev/null

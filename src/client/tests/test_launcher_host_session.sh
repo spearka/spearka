@@ -50,6 +50,11 @@ run_launcher 0 || fail "a run without the option failed: $(cat "$tmp/out")"
 [ -z "$(value BINDS)$(value ENVS)$(value PID)$(value DIR)" ] || fail "off, yet: $(cat "$tmp/out")"
 [ ! -e "$home/.local/state" ] || fail "off, yet a directory was made"
 
+# A session the bridge drives has none, whatever the configuration says.
+
+SPEARKA_BRIDGE_SESSION=abc run_launcher 1 || fail "a bridge session failed: $(cat "$tmp/out")"
+[ -z "$(value BINDS)$(value PID)" ] || fail "a bridge session was given a host: $(cat "$tmp/out")"
+
 # On, without the program: refused, and the message says what installs it.
 
 run_launcher 1 && fail "a missing program was accepted"

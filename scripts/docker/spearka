@@ -2091,6 +2091,10 @@ start_host_session() {
     local program base tries
 
     [ "$HOST_SESSION" = 1 ] || return 0
+
+    # Whatever the configuration file says, a session the bridge drives has none.
+
+    [ -z "${SPEARKA_BRIDGE_SESSION:-}" ] || return 0
     program="$(PATH="$HOME/.local/bin:$PATH" command -v spearka-session)" ||
         die "--host-session needs spearka-session on this machine: scripts/install-maintenance.sh installs it"
 

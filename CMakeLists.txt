@@ -81,6 +81,10 @@ if(SPEARKA_BUILD_TESTS)
   add_test(NAME shell_launcher_host_session
     COMMAND bash ${CMAKE_CURRENT_SOURCE_DIR}/src/client/tests/test_launcher_host_session.sh)
 
+  # spearka-connect --host-session and the container of a session.
+  add_test(NAME shell_connect_host_session
+    COMMAND bash ${CMAKE_CURRENT_SOURCE_DIR}/src/client/tests/test_connect_host_session.sh)
+
   # The installer of the host's maintenance programs, on a repository of its own.
   add_test(NAME shell_install_maintenance
     COMMAND bash ${CMAKE_CURRENT_SOURCE_DIR}/src/client/tests/test_install_maintenance.sh)

@@ -287,7 +287,8 @@ no question of its own. Whatever runs in that container can use it, Claude Code
 and the model of ``spearka-chat`` included. For the model it is a command like
 any other: refused in ``--safe`` and with ``--no-network``, asked for in
 ``--ask``, run in ``--auto``. A
-session the bridge drives is refused by the client. That guards against a
+session the bridge drives is refused by the client, and a container the bridge
+starts for one is given no host. That guards against a
 mistake and is not a barrier, so do not combine this option with a bridge whose
 sessions run in ``--auto``.
 
@@ -313,8 +314,8 @@ On a new machine, do one outside any container:
    stderr 0 bytes``.
 #. End the host with Ctrl-C: the same client must then be refused.
 
-One part of the harness uses this channel: a session bridge the operator runs
-on the host with ``--host-session`` (:ref:`bridge_host_session`). The launcher
+One part of the harness uses this channel: the bridge ``spearka-connect
+--host-session`` runs on the host (:ref:`bridge_host_session`). The launcher
 does not. In a ``spearka-chat`` run on the host, outside any container, the
 operator can type ``!spearka-session --client ...``: it is an ordinary command
 of the account. A SPEARKA in a container has its own host, or none

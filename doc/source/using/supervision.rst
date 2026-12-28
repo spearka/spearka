@@ -113,20 +113,30 @@ Commands on the host
 ``host_command`` gives the client a shell of the operator's account, outside
 any container, through the :ref:`dedicated session host <session_host>`.  It
 is off: the tool is not listed and its name is unknown until the operator does
-both of these, on the host itself:
+both of these, on the host itself, in two terminals:
 
 .. code-block:: console
 
+   $ /opt/llm/spearka/docker/spearka-connect restart --host-session
    $ spearka-session --auto
-   $ spearka-chat bridge serve --port 8766 \
-         --host-session ~/.local/state/spearka-maintenance/session/host.sock
 
-The socket is the one ``spearka-session`` prints.  The flag alone runs
-nothing: the host's activation is checked for each command, and Ctrl-C on the
-host ends the access at once while the bridge goes on.  The flag is refused as
-root, in a container, and for a bridge that listens beyond the loopback.  So
-the bridge ``spearka-connect`` runs in the container cannot have it: no mount,
-privilege or socket is added to the container, and none must be.
+The first runs the bridge and the tunnel on the host, with the tunnel id, the
+key, the token and the permission mode already kept in the state directory.  A
+bridge that serves this state from a container must be stopped there first
+(``spearka-connect stop``), which ends its sessions.  The option is never kept:
+a ``start`` or ``restart`` without it is without the tool.  ``spearka-connect
+status`` says whether the tool is listed and whether it can run anything.
+
+The option alone runs nothing: the activation by ``spearka-session --auto`` is
+checked for each command, and its Ctrl-C ends the access at once while the
+bridge goes on.  Commands start in the directory it was typed in.  The option is
+refused as root, in a container, and for a bridge that listens beyond the
+loopback; a bridge in a container cannot have it, and nothing is mounted there
+for it.
+
+On the host the bridge starts each session in a container of its own, through
+the ``spearka`` launcher (``docker/spearka-chat-container``): ``--auto`` gives
+the model what it had, and never the session host.
 
 The answer gives the stage the command reached, its real exit code or signal,
 and both outputs, each cut to ``max_chars`` and marked when it is.  A command
@@ -143,7 +153,7 @@ The bridge never opens a tunnel.  ``docker/spearka-connect`` (in the image's
 
 .. code-block:: console
 
-   $ spearka-connect start [--safe | --ask | --auto] [--thinking PROFILE]
+   $ spearka-connect start [--safe | --ask | --auto] [--thinking PROFILE] [--host-session]
    $ spearka-connect status | stop | restart | logs | watch | setup
 
 ``spearka-connect`` keeps its tunnel id and runtime API key under
@@ -153,6 +163,10 @@ started with, and runs a watcher that checks the tunnel's *effectiveness* —
 its health endpoint and the bridge's handshake, never process liveness — and
 re-opens the tunnel client after a network drop.  It never restarts the bridge
 or the sessions it serves.
+
+It also runs on the host, from the checkout, where it takes the
+``tunnel-client`` of the configured image and goes on until ``spearka-connect
+stop``.  ``--host-session`` is for that case only (:ref:`bridge_host_session`).
 
 Turn-finished events
 --------------------

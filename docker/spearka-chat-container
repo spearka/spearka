@@ -1,0 +1,43 @@
+#!/bin/bash
+# SPDX-License-Identifier: Apache-2.0
+# Copyright (c) 2026 REDS Institute (HEIG-VD), Author: daniel.rossier@heig-vd.ch
+#
+# A session of a bridge that runs on the host, in a container of its own:
+# spearka-chat-source of this checkout, started by the spearka launcher in the
+# current directory. The model keeps the confinement it has when the bridge
+# runs in a container.
+#
+#     spearka-chat-container [spearka-chat options]
+#
+# spearka-connect gives it to the bridge as its launcher. SPEARKA_STATE_DIR is
+# the bridge's state directory, which the container has at /state.
+
+set -e
+
+here="$(cd "$(dirname "$(readlink -f "$0")")" && pwd)"
+state="${SPEARKA_STATE_DIR:?names the state directory of the bridge}"
+
+# The bridge's own programs are not the container's, and Chrome is paired with
+# the container the operator opened.
+
+unset SPEARKA_APP_DIR SPEARKA_BIN_DIR DISPLAY WAYLAND_DISPLAY
+
+# What the bridge tells its session, by name: no value is split on blanks.
+
+options="--entrypoint /opt/llm/spearka/docker/spearka-chat-source"
+for name in SPEARKA_TRACE SPEARKA_TRACE_FILE SPEARKA_RECORD_TURNS \
+            SPEARKA_BRIDGE_SESSION SPEARKA_BRIDGE_GROUP \
+            SPEARKA_THINKING SPEARKA_THINKING_BUDGET; do
+    [ -n "${!name:-}" ] || continue
+    case "${!name}" in
+        "$state"/*) export "$name=/state${!name#"$state"}" ;;
+    esac
+    options="$options -e $name"
+done
+export SPEARKA_DOCKER_ARGS="${SPEARKA_DOCKER_ARGS:+$SPEARKA_DOCKER_ARGS }$options"
+
+# Without an option the launcher would open a shell.
+
+[ $# -gt 0 ] || set -- --safe
+
+exec "$here/../scripts/docker/spearka" --state "$state" -- "$@"
