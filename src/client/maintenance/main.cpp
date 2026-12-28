@@ -388,7 +388,7 @@ static std::string configured_image(Runner &runner)
 /**
  * @brief Deploys the head of the branch, when it is not deployed yet.
  *
- * on its own it leaves an open terminal alone, waits for the commit to be two
+ * on its own it closes an open terminal unasked, waits for the commit to be two
  * minutes old, and does not try again a commit that failed. The unprivileged
  * inbox and the mailbox are read only once the plan is known to run: a
  * proposal or request the chat or the operator left is never a permission, so
@@ -481,10 +481,6 @@ static int deploy(Plan plan, const std::string &state, bool automatic, bool mail
         !preflight(plan, runner, previous, why)) {
         std::fprintf(stderr, "Not deployed: %s.\n", why.c_str());
         return refused;
-    }
-    if (automatic && !background) {
-        std::fputs("Not deployed: SPEARKA is open in a terminal.\n", stderr);
-        return 0;
     }
     std::fprintf(stderr, "Deploy %s in %s, over %.12s:\n", plan.branch.c_str(),
         plan.parent.c_str(), previous.c_str());

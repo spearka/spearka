@@ -726,6 +726,7 @@ static void test_find_container()
     f.m.p.container = "";
     require(find_container(f.m.p, f.m, background, why) && f.m.p.container == id && !background,
         "a terminal session");
+    require(f.allowed(), "a terminal session, once found, may be replaced");
     f.m.label = f.m.p.parent;
     require(find_container(f.m.p, f.m, background, why) && background, "a background container");
     f.m.other_mounts = f.m.p.parent + "/spear-state|/state\n";

@@ -98,9 +98,20 @@ what an agent was misled into writing is then run there. The tests are no
 protection, being the agent's too.
 
 On its own the controller waits until the commit is two minutes old and the
-checkout is clean, leaves SPEARKA alone while it is open in a terminal, and
-does not try again a commit that failed. Each outcome is a desktop
-notification, and ``journalctl --user -u spearka-deploy`` has the log.
+checkout is clean, and does not try again a commit that failed. Each outcome is
+a desktop notification, and ``journalctl --user -u spearka-deploy`` has the log.
+
+Once the operator has turned it on, it also stops and replaces the SPEARKA
+container that is open in a terminal, without asking. It is the one container
+the checks of a manual deployment identify and accept. The attached terminal is
+closed, the new container starts in the background, and the sessions of the
+bridge are resumed. ``spearka --attach`` joins the new container. What ran in
+the closed terminal, such as a shell and its jobs, is not guaranteed to be
+resumed.
+
+The standalone fixture covers finding, accepting and replacing such a container
+with a simulated Docker. The proof on a real terminal is a supervised
+deployment.
 
 Rebuilding the entity base
 --------------------------
