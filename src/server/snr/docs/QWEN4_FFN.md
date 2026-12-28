@@ -157,6 +157,38 @@ to be implemented. Block 0 is recurrent linear attention, four hyperconnection
 streams and 8-of-256 routed experts plus the shared expert. PLE starts at block 1;
 do not send token IDs to the server to implement it.
 
+## Hyper-connection package
+
+`snr-hc-export OUTPUT SHARD1 [SHARD2 ...]` writes the block-0 hyper-connection
+weights read by the client's `snrhc` library. Give all shards, in order. Only
+the GGUF headers and the selected tensors are read.
+
+- The `attn` and `ffn` modules must each be complete, with either the merged
+  `down_inject` or the separate `down` and `inject` weights. The
+  [client README](../../../client/snr/README.md#hyper-connections-snrhc) lists
+  the names, dimensions and types.
+- Tensor names, dimensions, types and bytes are copied unchanged. The metadata
+  is limited to the five fields the client reads, plus
+  `snr.hc_package.version` = 1: no vocabulary is copied.
+- Reordered, missing or inconsistent shards, duplicate or unknown
+  `blk.0.hc_*` tensors, and contradictory metadata are refused. So is a package
+  over 64 MiB.
+- The output has mode 0600 and an existing file is never overwritten.
+
+The target is built on request. Its test exports small synthetic shards, compares
+the bytes and loads the package with the client code. `LLAMA` is a llama.cpp tree
+that implements `qwen4exp`, with its shared libraries in `build/bin`:
+
+```sh
+cmake -S src/server/snr -B build-snr-hc-export -DCMAKE_BUILD_TYPE=Release \
+    -DGGML_SOURCE_DIR="$LLAMA/ggml" -DSNR_TOKENIZER_ROOT="$LLAMA"
+cmake --build build-snr-hc-export --target snr-hc-export-test -j4
+ctest --test-dir build-snr-hc-export -R '^snr_hc_export$' --output-on-failure --no-tests=error
+```
+
+To build only the exporter, use `--target snr-hc-export`; `SNR_TOKENIZER_ROOT` is
+then not needed.
+
 ## Observed laptop–REDS dataflow, 2026-12-28
 
 Local text to local embeddings on the laptop, then QFF1 to the REDS worker and

@@ -111,8 +111,8 @@ ctest --test-dir build-snr-hc -R '^snr_hc$' --output-on-failure --no-tests=error
 The test uses small synthetic FP32 weights and compares each stage with scalar formulas written
 without GGML. It covers neither the real weights nor Q8_0.
 
-`HyperConnection::create` reads a GGUF v3 package of at most 64 MiB. **No exporter writes it yet.**
-It needs `snr.hc_package.version` = 1 (uint32) and, copied from the model, `general.architecture`,
+`HyperConnection::create` reads a GGUF v3 package of at most 64 MiB, written by
+[`snr-hc-export`](../../server/snr/docs/QWEN4_FFN.md#hyper-connection-package) (server build). It needs `snr.hc_package.version` = 1 (uint32) and, copied from the model, `general.architecture`,
 `qwen4exp.embedding_length` (2048), `qwen4exp.hyper_connection.count` (4),
 `qwen4exp.hyper_connection.low_rank` (256) and `qwen4exp.attention.layer_norm_rms_epsilon`.
 The block-0 tensors, for `MODULE` = `attn` (before the token mixer) and `ffn` (before the MoE), with

@@ -71,3 +71,27 @@ target_link_libraries(snr-client-model-export PRIVATE ggml snrffnprotocol)
 if(DEFINED SPEARKA_BIN_DIR)
   set_target_properties(snr-client-model-export PROPERTIES RUNTIME_OUTPUT_DIRECTORY "${SPEARKA_BIN_DIR}")
 endif()
+
+# Built on request only. It needs the GGUF functions of ggml-base, but no backend.
+add_executable(snr-hc-export EXCLUDE_FROM_ALL hc_export.cpp)
+target_compile_features(snr-hc-export PRIVATE cxx_std_20)
+target_compile_options(snr-hc-export PRIVATE -Wall -Wextra -Wno-unused-parameter)
+target_include_directories(snr-hc-export PRIVATE "${CMAKE_CURRENT_LIST_DIR}/../../include")
+target_link_libraries(snr-hc-export PRIVATE ggml-base snrffnprotocol)
+if(DEFINED SPEARKA_BIN_DIR)
+  set_target_properties(snr-hc-export PROPERTIES RUNTIME_OUTPUT_DIRECTORY "${SPEARKA_BIN_DIR}")
+endif()
+
+# The round trip loads the package with the client library, which exists only
+# with SNR_TOKENIZER_ROOT.
+if(TARGET snrhc AND SNR_BUILD_TESTS AND (CMAKE_SOURCE_DIR STREQUAL CMAKE_CURRENT_SOURCE_DIR OR SPEARKA_BUILD_TESTS))
+  add_executable(snr-hc-export-test EXCLUDE_FROM_ALL tests/hc_export_test.cpp)
+  target_compile_options(snr-hc-export-test PRIVATE -Wall -Wextra -Wno-unused-parameter)
+  target_link_options(snr-hc-export-test PRIVATE -Wl,--disable-new-dtags)
+  set_target_properties(snr-hc-export-test PROPERTIES
+    BUILD_RPATH "${SNR_TOKENIZER_ROOT}/build/bin")
+  target_link_libraries(snr-hc-export-test PRIVATE snrhc)
+  add_dependencies(snr-hc-export-test snr-hc-export)
+  add_test(NAME snr_hc_export COMMAND snr-hc-export-test "$<TARGET_FILE:snr-hc-export>")
+  set_tests_properties(snr_hc_export PROPERTIES TIMEOUT 30)
+endif()
