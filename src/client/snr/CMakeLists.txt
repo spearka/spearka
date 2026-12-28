@@ -65,6 +65,14 @@ if(SNR_TOKENIZER_ROOT)
   target_link_libraries(snrhc PUBLIC snrffnprotocol ${SNR_TOKENIZER_GGML_CPU_LIBRARY}
     ${SNR_TOKENIZER_GGML_LIBRARY})
 
+  # It needs a private weight package, so it is not registered as a test.
+  add_executable(snr-hc-verify EXCLUDE_FROM_ALL hc_verify.cpp)
+  target_compile_options(snr-hc-verify PRIVATE -Wall -Wextra)
+  target_link_options(snr-hc-verify PRIVATE -Wl,--disable-new-dtags)
+  set_target_properties(snr-hc-verify PROPERTIES
+    BUILD_RPATH "${SNR_TOKENIZER_ROOT}/build/bin")
+  target_link_libraries(snr-hc-verify PRIVATE snrhc)
+
   if(CMAKE_SOURCE_DIR STREQUAL CMAKE_CURRENT_SOURCE_DIR)
     enable_testing()
     add_executable(snr-hc-test EXCLUDE_FROM_ALL tests/hc_test.cpp)

@@ -12,6 +12,7 @@ inference adapter: no program here generates text. Worker, tests and architectur
 | `snr-ffn-client` | [QFF1](../../server/snr/docs/QWEN4_FFN.md): remote gate/up projections, local SwiGLU, remote down projection | Synthetic, or local FP32 rows | Always |
 | `snr-token-client` | Local tokenization and embedding lookup; no network code | Text on stdin | Only with `SNR_TOKENIZER_ROOT` |
 | `snrhc`, `snr-hc-test` | [Hyper-connections](#hyper-connections-snrhc) of block 0: library and its test | Synthetic | On request, with `SNR_TOKENIZER_ROOT`; the test only in a standalone client build |
+| `snr-hc-verify` | [Checks `snrhc` on real weights](#real-weight-verification-snr-hc-verify) | Private weight package and local FP32 rows | On request, with `SNR_TOKENIZER_ROOT` |
 
 `snr_ssh.py` connects `snr-ffn-client --stdio` to a remote `snr-ffn-server --stdio` over one SSH
 session. Shared contracts: `src/include/common/snr/wire.hpp` (V0) and `ffn.h` (QFF1).
@@ -132,6 +133,54 @@ BF16, in its work buffer, and accumulates in FP32.
 The converter merges `down` and `inject` into the last one. A model without it has
 `blk.0.hc_MODULE_down.weight` (8192 × 256) and `blk.0.hc_MODULE_inject.weight` (8192 × 4) instead.
 Copy `norm` unchanged: the converter has already added 1 to it.
+
+### Real-weight verification (snr-hc-verify)
+
+```bash
+cmake --build build-snr-hc --target snr-hc-verify
+build-snr-hc/snr-hc-verify HC_GGUF ROWS_F32 [TOKENS]
+```
+
+The program reads the two local files, writes none and opens no connection. It is not a CTest,
+because the files are private. `ROWS_F32` is the output of `snr-token-client`; at most 8 rows are
+read and 1 to 4 tokens are verified (2 by default). It prints metrics, never weights or activations.
+The exit status is 0 if every value is within its tolerance, 1 on a mismatch or an error, 2 on wrong
+arguments.
+
+It checks `init`, then `norm`, `pre` and `post` of `attn` followed by those of `ffn`, in the order of
+the reference graph. It does so twice: on the streams given by `init`, and on four distinct streams
+made from the input rows. **The block output given to `post` is synthetic**: attention and MoE are
+not run, so this does not verify a whole block.
+
+The reference is scalar code in double precision, with its own Q8_0, FP16 and BF16 decoding. It
+shares only the GGUF parser (metadata, tensor names and offsets) with the library. The formulas come
+from the same reading of `qwen4exp.cpp`: this is not a comparison with a run of the complete model.
+
+GGML rounds the input of each matrix product to the type of the weights. The reference does the same:
+
+- Q8_0: for each 32 values, an FP16 scale of `max / 127` and integers rounded to nearest, ties to even.
+- BF16: 8 significant bits, ties to even.
+
+Each value has its own tolerance, with `u` = 2^-24:
+
+| Source | Tolerance |
+|---|---|
+| `init` | 0: it is a copy |
+| `norm` | 8 `u`, relative |
+| Dot product of `n` values | `min(d, 4 sqrt(d)) u sum(abs(w x))`, with `d = n / 32 + 8`, or `n / 8 + 8` for BF16 with several tokens |
+| Activation close to a rounding boundary | The change that the FP32 error of that activation can cause |
+| SiLU, sigmoid, mean, residual sum | 2 to 24 `u`, multiplied by the slope for a propagated error |
+
+`d` is the accumulation depth of the AVX2 kernels: 32 values per step, or 8 in the kernel that GGML
+uses for BF16 products with several tokens. Up to `d` = 16 the bound is the worst case, `d u`; above,
+`4 sqrt(d) u` is a probabilistic bound, not a worst case. Narrower kernels accumulate more per lane
+and can exceed it.
+
+In the report, `normalized` is the L2 norm of the error divided by that of the reference, and
+`tolerance_normalized` is the same for the tolerance. `worst_ratio` is the largest error divided by
+its tolerance, at most 1. `unrounded_ratio` is a control: the same ratio for a reference that does
+not round the activations. Above 1, the tolerance is strict enough to detect a missing rounding; at
+or below 1, it is not. `library_ms` is one call without warm-up, graph construction included.
 
 ## Reproducing the tests
 
