@@ -63,9 +63,12 @@ Running it
 
 Install it from a reviewed commit; no container mounts ``~/.local``::
 
-    cmake -S src/client/maintenance -B /tmp/spearka-maintenance
-    cmake --build /tmp/spearka-maintenance -j 4
-    cmake --install /tmp/spearka-maintenance --prefix ~/.local
+    scripts/install-maintenance.sh
+
+It builds the commit the checkout is on, never its uncommitted files, tests it,
+and only then puts ``spearka-maintenance``, ``spearka-deploy`` and
+``spearka-session`` in ``~/.local/bin`` (``--prefix DIR`` for another place). It
+starts none of them.
 
 A commit on ``develop`` changes the source only: the SPEARKA that runs stays
 the one deployed. That is two copies of the code, brought to the commit
@@ -78,7 +81,8 @@ container runs. To deploy the commits made since::
 It shows them, asks once, and does the rest. It finds the container itself; a
 terminal SPEARKA is open in is closed, which it says before it asks. Where
 SPEARKA is closed, the new version is started to be checked, then stopped.
-When the commits change the controller, install it again.
+When the commits change the controller or ``spearka-session``, run
+``scripts/install-maintenance.sh`` again: ``spearka-deploy`` does not.
 
 Deploying without a question
 ----------------------------

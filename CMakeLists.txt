@@ -77,6 +77,10 @@ if(SPEARKA_BUILD_TESTS)
   add_test(NAME shell_validate_maintenance
     COMMAND bash ${CMAKE_CURRENT_SOURCE_DIR}/src/client/tests/test_validate_maintenance.sh)
 
+  # The installer of the host's maintenance programs, on a repository of its own.
+  add_test(NAME shell_install_maintenance
+    COMMAND bash ${CMAKE_CURRENT_SOURCE_DIR}/src/client/tests/test_install_maintenance.sh)
+
   # The reproducible build contract: the build stage's declared base and
   # dev packages, the tests it runs, and the plan build-tiered.sh makes of
   # them, on a fake docker and with the real script.
