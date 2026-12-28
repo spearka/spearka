@@ -1,8 +1,8 @@
 ---
 name: targeted-validation
-description: Select evidence-based build and test targets for a bounded coding turn.
+description: Select evidence-based build and test targets for a bounded coding turn, including distributed, GPU and remote-host validation.
 scope: [any]
-version: 1
+version: 2
 ---
 
 # Targeted validation
@@ -31,3 +31,44 @@ version: 1
 6. Report the commit/tree, exact checks, exit status and coverage. Required
    global validation remains pending until executed on the authorised host, and
    is mandatory before release or redeployment.
+
+## Distributed or hardware validation
+
+Apply these in addition when a check crosses processes, hosts or accelerators.
+
+- **Provenance.** For each endpoint, record the commit (and whether the tree is
+  dirty), the dependency revisions, the build options, the backend reported at
+  run time (CPU/CUDA, device) and the transport (in-process, loopback, SSH). A
+  CUDA-enabled build does not prove that the test ran on CUDA.
+- **Resources.** Before running, check free memory, the device and the port,
+  read-only. Idle is not reserved: use only a device the operator allotted.
+  Work in a separate build directory, stop only the processes you started, and
+  never restart, reconfigure or displace a running service. If that is not
+  possible, leave the check pending.
+- **Reference.** Name what computes the expected values and what it shares with
+  the code under test (kernels, weights, process). State the tolerance before
+  the run, per backend; report maximum and RMS error with the reference peak.
+  Never widen a tolerance to obtain a pass. An error of 0 with verification
+  disabled is not a result.
+- **Coverage.** Give the model identity or "synthetic weights", tensor types
+  and dimensions, number of requests, and the operations actually executed and
+  where. List the omitted ones: a validated subgraph is not a validated block,
+  nor a model.
+- **Measurements.** Separate load, warm-up, local compute, transfer and remote
+  compute where the program times them; otherwise say what the single figure
+  includes. Give the warm-up count, sample count, p50 and p95. Say whether
+  network bytes are computed or measured, and whether framing, verification
+  traffic and SSH/TCP overhead are included.
+- **Evidence level.** Label each result with the level reached, never a higher
+  one:
+  1. simulated: synthetic weights, fixtures or mocks;
+  2. local: real artefacts, all processes on one host, loopback included;
+  3. target end to end: real artefacts over the real path between the client
+     and the target (for SNR, laptop to REDS over SSH).
+
+  Loopback on the target is level 2. Stages run by separate commands do not
+  measure a persistent connection.
+- **Confidentiality.** Numerical agreement, SSH or keeping text on the client
+  proves none: a host that processes activations in clear can observe them.
+  Use synthetic inputs and report confidentiality as not evaluated unless a
+  dedicated leakage study was run.
