@@ -1,5 +1,6 @@
+---
 scope: global
-
+---
 # Scoped validation
 
 During a coding task, first identify the changed component and its relevant
