@@ -412,6 +412,59 @@ https://github.com/anthropics/anthropic-cli/releases and put the binary on
 first when a profile appears to be ignored, since a stale exported
 ``ANTHROPIC_API_KEY`` silently outranks it.
 
+Delegating a task to Claude Code
+********************************
+
+``/claude [--timeout <seconds>] <task>`` is not a backend: it hands one task to
+the Claude Code of the image, through its managed launcher, and prints what
+came back. Only the operator's line starts it. Neither the local model nor the
+Anthropic backend is involved, and the answer enters neither the history nor
+the model's context.
+
+``/claude`` runs in ``--auto`` mode only. The command policy holds an
+authorization of its own for it, apart from the one that judges the commands of
+the terminal: it accepts ``/usr/local/bin/claude``, the options below and one
+task, and refuses any other program, option or argument. It requires
+``filesystem:read``, ``workspace:write`` and ``network``, which auto mode grants;
+a session without network therefore refuses the delegation. This authorization
+adds nothing to what the terminal may run, and gives no host, Docker or SSH
+right. In ``--safe`` and ``--ask`` modes ``/claude`` is refused and nothing is
+started.
+
+The task is one argument of the launcher, after ``--``, never read by a shell.
+The options are fixed:
+
+- ``--permission-mode default``: the permissions of Claude Code are never
+  skipped. Nobody can answer a question under ``-p``, so a call that would ask
+  one is denied.
+- ``--tools Read,Edit,Write,Glob,Grep``: the only built-in tools it has. It has
+  no ``Bash``, so it neither builds nor tests.
+- ``--allowedTools "Edit(*),Write(*)"``: edits are approved in advance, in the
+  working directory only, which is the primary root of the workspace.
+- ``--disallowedTools "mcp__*"``: no MCP tool, the corpus index of the image
+  included.
+
+The deadline is 600 seconds unless ``--timeout`` gives another; it stops the
+whole process group, as Ctrl-C does, and the output read until then is not kept.
+
+.. warning::
+
+   SPEARKA authorizes the start of the subprocess, not what it does next. The
+   tool calls of the subprocess go through the controls of Claude Code, which
+   are **not equivalent** to the guards of the harness: the command policy does
+   not see them, and the audit trail records the delegation, not each call. The
+   launcher and the hooks configured for Claude Code are programs, which the
+   tool restriction does not cover. Review the changes before keeping them.
+
+The outcome is ``refused``, ``not approved``, ``not started``, ``timed out``,
+``interrupted``, ``signalled``, ``failed`` or ``exited``. What the subprocess
+prints is its own statement: even with status 0, the contract is reported as
+not evaluated, and a contract armed with ``/contract`` stays armed.
+
+This step covers the authorization and its tests, which run a fake launcher.
+The task contract is not integrated yet: no effective contract can validate a
+delegation. That is left to a later step.
+
 The ``stop_reason`` contract
 ****************************
 

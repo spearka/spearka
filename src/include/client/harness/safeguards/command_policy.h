@@ -33,6 +33,10 @@ class ToolPolicy;
 class ToolResult;
 class Workspace;
 
+/** The managed launcher of Claude Code, the only program a delegation may start. */
+
+#define COMMAND_POLICY_CLAUDE_LAUNCHER "/usr/local/bin/claude"
+
 /**
  * @brief Asks the user to approve one action.
  *
@@ -391,6 +395,32 @@ public:
 					       enum execution_mode mode,
 					       command_policy_approve_fn approve,
 					       void *approve_ctx) const;
+
+	/**
+	 * @brief Gives the fixed options of a delegation to Claude Code.
+	 *
+	 * They leave it its file tools alone, and end with "--": the task follows.
+	 *
+	 * @return The options, without the launcher and the task.
+	 */
+
+	static Strv *claude_delegation_options();
+
+	/**
+	 * @brief Authorizes the operator's delegation of one task to Claude Code.
+	 *
+	 * Only in AUTO mode, and only for the managed launcher, the fixed options and
+	 * one task, which is not read. classify() and classify_script() do not know
+	 * this command: what they answer is the same with or without it.
+	 *
+	 * @param argv  The whole command, the task last.
+	 * @param mode  Execution mode.
+	 * @return The outcome: filesystem:read, workspace:write and network when the
+	 *         mode grants them, or a "denied" result.
+	 */
+
+	AuthorizationResult *authorize_claude_delegation(const Strv *argv,
+							 enum execution_mode mode) const;
 };
 
 /**

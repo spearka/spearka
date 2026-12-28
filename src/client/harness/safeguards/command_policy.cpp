@@ -4133,6 +4133,68 @@ AuthorizationResult *CommandPolicy::authorize(const CommandAssessment *assessmen
 }
 
 /**
+ * @brief Gives the fixed options of a delegation to Claude Code.
+ *
+ * They leave it its file tools alone, and end with "--": the task follows.
+ *
+ * @return The options, without the launcher and the task.
+ */
+
+Strv *CommandPolicy::claude_delegation_options()
+{
+	/*
+	 * --tools is what takes the other built-in tools away; --allowedTools only
+	 * answers the question a write would ask, which nobody can answer under -p.
+	 * With (*) the answer holds in the working directory; the bare name would
+	 * hold everywhere. --tools leaves the MCP tools, hence --disallowedTools.
+	 */
+
+	return Strv::of("--permission-mode", "default", "--tools", "Read,Edit,Write,Glob,Grep",
+			"--allowedTools", "Edit(*),Write(*)", "--disallowedTools", "mcp__*",
+			"-p", "--", NULL);
+}
+
+/**
+ * @brief Authorizes the operator's delegation of one task to Claude Code.
+ *
+ * Only in AUTO mode, and only for the managed launcher, the fixed options and
+ * one task, which is not read. classify() and classify_script() do not know
+ * this command: what they answer is the same with or without it.
+ *
+ * @param argv  The whole command, the task last.
+ * @param mode  Execution mode.
+ * @return The outcome: filesystem:read, workspace:write and network when the
+ *         mode grants them, or a "denied" result.
+ */
+
+AuthorizationResult *CommandPolicy::authorize_claude_delegation(const Strv *argv,
+								enum execution_mode mode) const
+{
+	Strv *expected = Strv::of(COMMAND_POLICY_CLAUDE_LAUNCHER, NULL);
+	const char *task = Strv::at(argv, -1);
+
+	if (mode != EXECUTION_MODE_AUTO)
+		return AuthorizationResult::create(
+			ToolResult::create("denied", "a delegation to Claude Code runs in auto mode only"),
+			NULL);
+
+	expected->extend(CommandPolicy::claude_delegation_options());
+	expected->push(task ? task : "");
+
+	if (!task || !*task || !Strv::eq(argv, expected))
+		return AuthorizationResult::create(
+			ToolResult::create("denied", "not the managed launcher of Claude Code with its "
+						     "fixed options and one task"),
+			NULL);
+
+	return this->authorize(assessment(sp_shlex_join(argv), argv,
+					  COMMAND_CLASSIFICATION_WORKSPACE_MUTATING, "",
+					  Set::of(CAP(FILESYSTEM_READ), CAP(WORKSPACE_WRITE),
+						  CAP(NETWORK), NULL), NULL),
+			       mode, NULL, NULL);
+}
+
+/**
  * @brief Creates a mutation policy.
  *
  * @param mode         Execution mode.

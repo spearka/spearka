@@ -86,6 +86,7 @@
 #include <client/cli/backend_select.h>
 #include <client/cli/bake_state.h>
 #include <client/cli/claude_context.h>
+#include <client/cli/claude_dispatch.h>
 #include <client/cli/claude_export.h>
 #include <client/cli/consolidate.h>
 #include <client/cli/corpus_check.h>
@@ -1342,6 +1343,28 @@ static enum step contract_command(struct session *s, const char *payload)
 }
 
 /**
+ * @brief Runs /claude: delegates one task to Claude Code.
+ *
+ * The answer is printed only: it enters neither the history nor the model's
+ * context, and a pending contract stays armed.
+ *
+ * @param argument  What follows "/claude", stripped.
+ * @return The next step.
+ */
+
+static enum step claude_command(const char *argument)
+{
+	char *text = claude_dispatch_session_command(argument);
+
+	if (!text)
+		return STEP_ERROR;
+
+	sp_print("%s\n", text);
+
+	return STEP_NEXT;
+}
+
+/**
  * @brief Runs /standard, the operator's branch over the standards store.
  *
  * Ingestion and revision changes never reach the tool registry, the runtime
@@ -2020,6 +2043,9 @@ static void tools_command(void)
 		 "  /budget N <request> Run one request under at most N tool calls\n"
 		 "  /budget off         Back to the default\n"
 		 "\n"
+		 C_BOLD "Operator delegation to Claude Code (auto mode only, file tools only):" C_RST "\n"
+		 "  /claude [--timeout <seconds>] <task>\n"
+		 "\n"
 		 C_BOLD "Operator fine-tuning control (never sent to the LLM):" C_RST "\n"
 		 "  /finetune status\n"
 		 "  /finetune doctor [--remote]\n"
@@ -2113,6 +2139,9 @@ static enum step slash_command(struct session *s, const char **user_input, sp_va
 		*turn_budget = parsed->limit;
 		*user_input = line = parsed->request;
 	}
+
+	if (sp_streq(line, "/claude") || sp_startswith(line, "/claude "))
+		return claude_command(sp_strip(line + strlen("/claude")));
 
 	if (sp_streq(line, "/standard") || sp_startswith(line, "/standard "))
 		return standard_command(line);

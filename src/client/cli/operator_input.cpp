@@ -957,7 +957,7 @@ const Strv *operator_input_operator_commands(void)
 	static Strv *commands;
 
 	if (!commands)
-		commands = Strv::of("/standard", "/finetune", NULL);
+		commands = Strv::of("/standard", "/finetune", "/claude", NULL);
 
 	return commands;
 }
