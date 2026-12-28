@@ -254,14 +254,45 @@ to 1 MiB; what exceeds it is dropped, and the report says so.
 Nothing a client sends confers access. Each side asks the kernel for the user
 of the other one, and refuses any but its own; each checks that the directory,
 the socket and the activation are private to that user, the host again for
-every request. Both refuse to run as root or inside a container. ``--safe``
-and ``--ask`` are unchanged, no container tool capability or policy changes,
-and a refused container runtime cannot be worked around through this host.
+every request. Neither runs as root, and the host never runs inside a
+container.
 
 The user is the boundary: once the host is activated, every process of that
-account that reaches the socket can run commands through it. A container that
-was given the session directory could too, whatever the client refuses there,
-so that directory, like the state above it, must never be mounted.
+account that reaches the socket can run commands through it. The directory
+above, like the state it is in, must never be mounted: a container gets a host
+and a directory of its own.
+
+.. _session_host_container:
+
+From a container
+----------------
+
+A container reaches a host only when the operator starts it with::
+
+    spearka --host-session
+
+or, for every run, with ``SPEARKA_HOST_SESSION=1`` in ``local.conf``. The
+launcher then runs ``spearka-session --auto --container DIR`` on the host, with
+a directory made for this run in ``~/.local/state/spearka-sessions``, and mounts
+that directory alone, read-only. The host ends with the launcher. Its commands
+start in the directory ``spearka`` was typed in. The container keeps its user,
+its capabilities and its other mounts.
+
+In the container's shell, and in ``spearka-chat`` after a ``!``::
+
+    spearka-session [--timeout SECONDS] -- 'COMMAND'
+
+``COMMAND`` runs on the host with all the rights of the account: no sandbox, and
+no question of its own. Whatever runs in that container can use it, Claude Code
+and the model of ``spearka-chat`` included. For the model it is a command like
+any other: refused in ``--safe`` and with ``--no-network``, asked for in
+``--ask``, run in ``--auto``. A
+session the bridge drives is refused by the client. That guards against a
+mistake and is not a barrier, so do not combine this option with a bridge whose
+sessions run in ``--auto``.
+
+It also reaches the controller's own state: the separation described at the top
+of this page does not hold against a container started this way.
 
 Checking it on a machine
 ------------------------
@@ -286,8 +317,8 @@ One part of the harness uses this channel: a session bridge the operator runs
 on the host with ``--host-session`` (:ref:`bridge_host_session`). The launcher
 does not. In a ``spearka-chat`` run on the host, outside any container, the
 operator can type ``!spearka-session --client ...``: it is an ordinary command
-of the account. A SPEARKA in a container can be neither the host nor its client,
-by the rule above.
+of the account. A SPEARKA in a container has its own host, or none
+(:ref:`session_host_container`).
 
 Step by step
 ------------

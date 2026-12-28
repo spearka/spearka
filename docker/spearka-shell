@@ -41,6 +41,10 @@ echo
 echo "Commands:"
 echo "  ${BOLD}spearka-chat${OFF}   SPEARKA on this tree (--ask, --safe, --auto)"
 
+if [ -n "${SPEARKA_SESSION_SOCKET:-}" ]; then
+    echo "  ${BOLD}spearka-session${OFF} -- 'COMMAND'   run it on your machine, outside the container"
+fi
+
 SRC="${SPEARKA_SOURCE:-/opt/llm/spearka}"
 if [ -z "${SPEARKA_SOURCE:-}" ] && [ ! -e "$SRC" ] && [ -d /opt/llm/spear ]; then
     SRC=/opt/llm/spear

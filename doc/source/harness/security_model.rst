@@ -48,7 +48,8 @@ by the local supervisor.
 Local ``!cp``, ``!run`` and literal shell commands execute as the container
 user, outside the agent's authorization and checkpoints. They are not added
 to the model conversation. This is equivalent to using the container shell
-directly, not permission to execute on the laptop. Specialised operator
+directly, not permission to execute on the laptop: only a container started
+with ``--host-session`` has that (:ref:`session_host_container`). Specialised operator
 tools retain their own policy. The host launcher can expose an explicitly
 selected file through a read-only Docker bind (``--import-file``).
 See :doc:`/using/usage` for the commands and their limitations.
@@ -554,7 +555,9 @@ it:
      - read-write: the current directory or project tree, the state
        volume, the trees of the machine's registry at their own paths and
        that registry file alone (never its directory, which holds keys).
-       Read-only: the toolchains, the files named with ``--import-file``.
+       Read-only: the toolchains, the files named with ``--import-file``,
+       and with ``--host-session`` the socket that runs commands on the host
+       (:ref:`session_host_container`).
        A registry tree that would cover the image, the state, the
        configuration directory, a system directory or the whole home is not
        bound (:ref:`machine_corpora`)

@@ -77,6 +77,10 @@ if(SPEARKA_BUILD_TESTS)
   add_test(NAME shell_validate_maintenance
     COMMAND bash ${CMAKE_CURRENT_SOURCE_DIR}/src/client/tests/test_validate_maintenance.sh)
 
+  # The launcher's --host-session, with a session host of fixture.
+  add_test(NAME shell_launcher_host_session
+    COMMAND bash ${CMAKE_CURRENT_SOURCE_DIR}/src/client/tests/test_launcher_host_session.sh)
+
   # The installer of the host's maintenance programs, on a repository of its own.
   add_test(NAME shell_install_maintenance
     COMMAND bash ${CMAKE_CURRENT_SOURCE_DIR}/src/client/tests/test_install_maintenance.sh)

@@ -160,11 +160,11 @@ static void test_exchange(void)
 	struct sockaddr_un addr = {};
 	sp_val *answer;
 
-	/* The native client refuses in a container: nothing goes around it. */
+	/* The native client refuses as root: nothing goes around it. */
 
-	if (!process_error().empty()) {
+	if (!client_process_error().empty()) {
 		SP_EXPECT(!bridge->call(HOST_SESSION_TOOL, command));
-		SP_EXPECT(sp_contains(sp_err_msg(), "nor inside a container"));
+		SP_EXPECT(sp_contains(sp_err_msg(), "not used as root"));
 		sp_err_clear();
 		sp_fs_rmtree(dir, true);
 

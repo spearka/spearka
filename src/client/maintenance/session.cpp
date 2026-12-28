@@ -14,6 +14,7 @@
 #include <poll.h>
 #include <string>
 #include <sys/file.h>
+#include <sys/prctl.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/types.h>
@@ -150,9 +151,16 @@ void discard_input(int fd)
 
 std::string process_error()
 {
-	if (getuid() == 0 || getuid() != geteuid() || getgid() != getegid() || access("/.dockerenv", F_OK) == 0 ||
+	if (!client_process_error().empty() || access("/.dockerenv", F_OK) == 0 ||
 	    access("/run/.containerenv", F_OK) == 0)
-		return "a session is not run as root nor inside a container";
+		return "a session host is not run as root nor inside a container";
+	return "";
+}
+
+std::string client_process_error()
+{
+	if (getuid() == 0 || getuid() != geteuid() || getgid() != getegid())
+		return "a session is not used as root";
 	return "";
 }
 
@@ -407,7 +415,7 @@ void serve_session_client(int fd, const std::string &socket_path, uid_t owner)
 	discard_input(fd);
 }
 
-int session_host(bool auto_run, std::string &why)
+int session_host(bool auto_run, std::string &why, const std::string &container)
 {
 	why.clear();
 
@@ -422,9 +430,15 @@ int session_host(bool auto_run, std::string &why)
 	if (!why.empty())
 		return 1;
 
-	const std::string directory = session_directory();
-	if (directory.empty()) {
-		why = "the session directory is not private to this user";
+	std::error_code ec;
+	const std::string directory = container.empty() ? session_directory() : container;
+	if (directory.empty() || !private_directory(directory) ||
+	    std::filesystem::canonical(directory, ec).string() != directory) {
+		why = "the session directory is not private to this user, or not named by its canonical path";
+		return 1;
+	}
+	if (!container.empty() && prctl(PR_SET_PDEATHSIG, SIGTERM) != 0) {
+		why = "the session host cannot be bound to its launcher";
 		return 1;
 	}
 

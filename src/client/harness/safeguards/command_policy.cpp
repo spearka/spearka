@@ -161,6 +161,7 @@ static struct {
 	Set *network_bins;
 	Set *ssh_bins;
 	Set *container_bins;
+	Set *host_bins;
 	Set *gpu_bins;
 	Set *git_network_write;
 	Set *git_remote_write;
@@ -555,6 +556,7 @@ static void build_sets(void)
 	sets.network_bins = Set::of("curl", "wget", NULL);
 	sets.ssh_bins = Set::of("ssh", "scp", "sftp", NULL);
 	sets.container_bins = Set::of("docker", "podman", NULL);
+	sets.host_bins = Set::of("spearka-session", NULL);
 	sets.gpu_bins = Set::of("nvidia-smi", NULL);
 	sets.git_network_write = Set::of("clone", "fetch", "pull", "fetch-pack", NULL);
 	sets.git_remote_write = Set::of("push", "send-email", "send-pack", "imap-send", NULL);
@@ -1335,6 +1337,11 @@ static Set *simple_capabilities(const CommandPolicy *self,
 	if (Set::has(S(container_bins), binary))
 		return Set::of(CAP(CONTAINER_RUNTIME), NULL);
 
+	/* What it runs is out of this container's bounds, and may write anywhere. */
+
+	if (Set::has(S(host_bins), binary))
+		return Set::of(CAP(WORKSPACE_WRITE), CAP(NETWORK), CAP(REMOTE_WRITE), NULL);
+
 	if (Set::has(S(gpu_bins), binary))
 		return Set::of(CAP(GPU), NULL);
 
@@ -1438,7 +1445,8 @@ static bool is_known_binary(const char *binary)
 	return Set::has(S(read_only_bins), binary) ||
 	       Set::has(S(workspace_mutating_bins), binary) ||
 	       Set::has(S(network_bins), binary) || Set::has(S(ssh_bins), binary) ||
-	       Set::has(S(container_bins), binary) || Set::has(S(gpu_bins), binary) ||
+	       Set::has(S(container_bins), binary) || Set::has(S(host_bins), binary) ||
+	       Set::has(S(gpu_bins), binary) ||
 	       runs_code(binary) || Set::has(S(shell_builtins), binary) ||
 	       sp_streq(binary, "git");
 }
@@ -1904,11 +1912,12 @@ static Strv *find_removal(const Strv *argv)
 }
 
 /**
- * @brief Classifies a network, ssh, container or GPU command.
+ * @brief Classifies a network, ssh, container, host or GPU command.
  *
  * @param self  Classifier.
  * @param argv  Words of the command.
- * @return WORKSPACE_MUTATING when it downloads into the tree, else READ_ONLY.
+ * @return WORKSPACE_MUTATING when it downloads into the tree or runs on the
+ *         host, else READ_ONLY.
  */
 
 static enum command_classification sensitive_classification(const CommandPolicy *self,
@@ -1916,7 +1925,7 @@ static enum command_classification sensitive_classification(const CommandPolicy 
 {
 	const char *binary = sp_path_name(argv->items[0]);
 
-	if (sp_streq(binary, "wget"))
+	if (sp_streq(binary, "wget") || Set::has(S(host_bins), binary))
 		return COMMAND_CLASSIFICATION_WORKSPACE_MUTATING;
 
 	if ((sp_streq(binary, "curl") || sp_streq(binary, "scp")) &&
@@ -3625,7 +3634,8 @@ static CommandAssessment *classify_argv(const CommandPolicy *self,
 	}
 
 	if (Set::has(S(network_bins), binary) || Set::has(S(ssh_bins), binary) ||
-	    Set::has(S(container_bins), binary) || Set::has(S(gpu_bins), binary))
+	    Set::has(S(container_bins), binary) || Set::has(S(host_bins), binary) ||
+	    Set::has(S(gpu_bins), binary))
 		return assessment(command, argv, sensitive_classification(self, argv), "",
 				  simple_capabilities(self, argv, false), NULL);
 

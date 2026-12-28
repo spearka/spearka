@@ -452,9 +452,9 @@ int main()
 	test_bad_replies();
 	test_transport(directory);
 
-	// The session host and its client run only outside a container, as an
-	// ordinary user. The host is called only where it refuses at once, so that
-	// the fixture never blocks on one that would really start listening.
+	// The host runs only outside a container, as an ordinary user; its client
+	// may run inside one. The host is called only where it refuses at once, so
+	// that the fixture never blocks on one that would really start listening.
 
 	SessionReply reply;
 	require(!session_client(session_socket(directory), { 1000, "true" }, reply).empty(),
@@ -462,9 +462,20 @@ int main()
 	if (!process_error().empty()) {
 		require(session_host(true, why) == 1 && !why.empty(), "the host refuses here, and says so");
 		require(!activation_error(directory + "/activation").empty(), "a refused host leaves no activation");
-		require(session_client(session_socket(directory), { 1000, "true" }, reply) == process_error(),
-			"the client refuses here before it looks for a host");
 	}
+	if (!client_process_error().empty())
+		require(session_client(session_socket(directory), { 1000, "true" }, reply) == client_process_error(),
+			"the client refuses here before it looks for a host");
+
+	// A container's directory is held to the rules of the account's.
+
+	const std::string shared = home + "/shared";
+	require(mkdir(shared.c_str(), 0700) == 0 && chmod(shared.c_str(), 0755) == 0, "a directory is opened");
+	require(session_host(true, why, shared) == 1 && !why.empty(), "a directory others can read is refused");
+	require(session_host(true, why, home + "/absent") == 1 && !why.empty(), "an absent directory is refused");
+	require(chmod(shared.c_str(), 0700) == 0, "the directory is closed");
+	require(session_host(true, why, home + "/./shared") == 1 && !why.empty(),
+		"a directory not named by its canonical path is refused");
 
 	std::puts("Maintenance session host fixture: OK");
 	return 0;

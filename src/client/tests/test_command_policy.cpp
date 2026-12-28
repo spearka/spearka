@@ -507,6 +507,21 @@ static void test_authorize(void)
 	SP_EXPECT_STR(sp_join(",", r->granted_capabilities->sorted()),
 		      "network,remote:write");
 
+	/* A command on the host (spearka --host-session) is the operator's to allow. */
+
+	r = p->authorize(p->classify("spearka-session -- 'make flash'"),
+			 EXECUTION_MODE_SAFE, accept, NULL);
+	SP_EXPECT(!r->allowed());
+	r = p->authorize(p->classify("spearka-session -- 'make flash'"),
+			 EXECUTION_MODE_ASK, refuse, &prompt);
+	SP_EXPECT(!r->allowed());
+	r = p->authorize(p->classify("spearka-session -- 'make flash'"),
+			 EXECUTION_MODE_ASK, accept, NULL);
+	SP_EXPECT(r->allowed());
+	r = p->authorize(p->classify("spearka-session -- 'make flash'"),
+			 EXECUTION_MODE_AUTO, NULL, NULL);
+	SP_EXPECT(r->allowed());
+
 	SP_EXPECT_STR((ToolPolicy::create(EXECUTION_MODE_SAFE, NULL,
 								     NULL))->authorize_mutation("d")->summary,
 		      "mutations are disabled in safe mode");

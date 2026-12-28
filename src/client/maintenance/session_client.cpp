@@ -70,7 +70,7 @@ std::string exchange_session(int fd, const SessionRequest &request, SessionReply
 std::string session_client(const std::string &socket_path, const SessionRequest &request, SessionReply &reply)
 {
 	reply = SessionReply{};
-	std::string error = process_error();
+	std::string error = client_process_error();
 	if (!error.empty())
 		return error;
 

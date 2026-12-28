@@ -32,7 +32,7 @@ foreach(target spearka_maintenance_inbox spearka_maintenance_session spearka-ses
   target_compile_options(${target} PRIVATE -Wall -Wextra -Wpedantic -Werror)
 endforeach()
 if(DEFINED SPEARKA_BIN_DIR)
-  set_target_properties(spearka-maintenance PROPERTIES RUNTIME_OUTPUT_DIRECTORY ${SPEARKA_BIN_DIR})
+  set_target_properties(spearka-maintenance spearka-session PROPERTIES RUNTIME_OUTPUT_DIRECTORY ${SPEARKA_BIN_DIR})
 endif()
 install(TARGETS spearka-maintenance RUNTIME DESTINATION bin)
 install(TARGETS spearka-session RUNTIME DESTINATION bin)

@@ -16,15 +16,26 @@ namespace sp_maintenance {
 // with --auto, and only that owner's UID may reach it.
 
 /**
- * @brief Tells whether this process may take part in a session at all.
+ * @brief Tells whether this process may be the host of a session.
  *
- * Host and client are both host processes of an ordinary user: neither runs as
- * root, with borrowed rights, or inside a container.
+ * The host is a host process of an ordinary user: it does not run as root,
+ * with borrowed rights, or inside a container.
  *
  * @return "" when it may; else the reason.
  */
 
 std::string process_error();
+
+/**
+ * @brief Tells whether this process may be the client of a session.
+ *
+ * Like the host it has an ordinary user's own rights, but it may run in a
+ * container: it reaches a host only where the operator mounted its directory.
+ *
+ * @return "" when it may; else the reason.
+ */
+
+std::string client_process_error();
 
 /**
  * @brief Gives the directory of the session host's files.
@@ -121,12 +132,17 @@ void serve_session_client(int fd, const std::string &socket_path, uid_t owner);
 /**
  * @brief Runs the session host, on its private socket, in the foreground.
  *
- * @param auto_run  The owner's explicit opt-in (--auto).
- * @param why       Receives the reason of a refusal.
+ * A host given a directory serves one container, which has that directory
+ * mounted: it ends with the process that started it, the launcher.
+ *
+ * @param auto_run   The owner's explicit opt-in (--auto).
+ * @param why        Receives the reason of a refusal.
+ * @param directory  The private directory of a container's host, by its
+ *                   canonical path; "" for the one of the account.
  * @return 0 when the host was stopped; 1 on a refusal or a failure.
  */
 
-int session_host(bool auto_run, std::string &why);
+int session_host(bool auto_run, std::string &why, const std::string &directory = "");
 
 /**
  * @brief Connects to a host, once its socket and its process are checked.

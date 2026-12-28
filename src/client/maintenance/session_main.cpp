@@ -5,6 +5,7 @@
 
 #include <charconv>
 #include <cstdio>
+#include <cstdlib>
 #include <string>
 #include <vector>
 
@@ -20,9 +21,13 @@ constexpr const char *usage =
 	"spearka-session --auto\n"
 	"    runs the dedicated session host in the foreground, on its\n"
 	"    private Unix socket, only when its owner activates it\n"
-	"spearka-session --client --socket PATH [--timeout SECONDS] -- COMMAND\n"
-	"    asks the host listening on PATH to run COMMAND, one argument given\n"
-	"    to its shell unchanged, for at most SECONDS (60 by default)\n";
+	"spearka-session --auto --container DIR\n"
+	"    the same for one container, which has DIR mounted; the launcher\n"
+	"    runs it (spearka --host-session), and it ends with the launcher\n"
+	"spearka-session [--client] [--socket PATH] [--timeout SECONDS] -- COMMAND\n"
+	"    asks the host listening on PATH ($SPEARKA_SESSION_SOCKET by default)\n"
+	"    to run COMMAND, one argument given to its shell unchanged, for at\n"
+	"    most SECONDS (60 by default)\n";
 
 /**
  * @brief Describes one output of a command.
@@ -77,13 +82,17 @@ int print_reply(const SessionReply &reply)
 /**
  * @brief Runs the client: one request to the host of an explicit socket.
  *
- * @param args  The arguments after --client.
+ * A session the bridge drives is refused: its messages come from a remote
+ * client. This is a guard against a mistake, not a barrier.
+ *
+ * @param args  The arguments, --client left out.
  * @return The exit status of the client; 2 on a usage error.
  */
 
 int run_client(const std::vector<std::string> &args)
 {
-	std::string socket_path;
+	const char *given = std::getenv("SPEARKA_SESSION_SOCKET");
+	std::string socket_path = given ? given : "";
 	uint32_t seconds = 60;
 	size_t i = 0;
 	for (; i + 1 < args.size() && args[i] != "--"; i += 2) {
@@ -102,8 +111,18 @@ int run_client(const std::vector<std::string> &args)
 			break;
 		}
 	}
-	if (socket_path.empty() || i + 2 != args.size() || args[i] != "--") {
+	if (i + 2 != args.size() || args[i] != "--") {
 		std::fputs(usage, stderr);
+		return 2;
+	}
+	if (std::getenv("SPEARKA_BRIDGE_SESSION")) {
+		std::fputs("spearka-session: not used from a session the bridge drives\n", stderr);
+		return 2;
+	}
+	if (socket_path.empty()) {
+		std::fputs("spearka-session: no session host: give --socket PATH, or start the container with "
+			   "spearka --host-session\n",
+			   stderr);
 		return 2;
 	}
 
@@ -123,7 +142,7 @@ int run_client(const std::vector<std::string> &args)
  *
  * The host is a host-native process in the foreground. It runs only when its
  * owner activates it with --auto; without that option it refuses and starts
- * nothing. The client is only ever run by name, with --client.
+ * nothing. The client is run when a command is given, after "--".
  *
  * @param argc  Argument count.
  * @param argv  Argument vector, the program name first.
@@ -140,11 +159,15 @@ int main(int argc, char **argv)
 	}
 	if (!args.empty() && args[0] == "--client")
 		return run_client({ args.begin() + 1, args.end() });
+	if (!args.empty() && (args[0] == "--" || args[0] == "--socket" || args[0] == "--timeout"))
+		return run_client(args);
 
 	std::string why;
 	int status = 2;
 	if (args.size() == 1 && args[0] == "--auto")
 		status = session_host(true, why);
+	else if (args.size() == 3 && args[0] == "--auto" && args[1] == "--container" && !args[2].empty())
+		status = session_host(true, why, args[2]);
 	else if (args.empty())
 		status = session_host(false, why);
 	else

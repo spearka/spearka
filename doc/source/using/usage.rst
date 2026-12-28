@@ -193,6 +193,21 @@ AUTO session can read the imported file by absolute path under its
 normal host-read policy. No remote host-shell execution is introduced.
 A running container must be relaunched to add an import.
 
+Running a command on the laptop
+-------------------------------
+
+Start the container with ``spearka --host-session``, then, in its shell or in
+``spearka-chat``:
+
+.. code-block:: bash
+
+   spearka-session -- 'git -C ~/work status'
+   !spearka-session -- 'git -C ~/work status'
+
+The command has all your rights on the laptop, and so has whatever else runs in
+that container: see :ref:`session_host_container`. It needs
+``scripts/install-maintenance.sh`` to have been run once on the laptop.
+
 Session commands:
 
    ``/search <q>`` ``/cd`` ``/reindex`` ``/corpus`` ``/history``

@@ -57,6 +57,13 @@
 #               container starts and released when it ends, stopped or crashes
 #               -- never beyond it. A machine without a session bus is said
 #               so; nothing else changes on this run.
+#   --host-session  let this run's container run commands on this machine, by
+#               spearka-session -- 'COMMAND', in its shell or in spearka-chat.
+#               They have all the rights of your account, with no sandbox and
+#               no question of their own; whatever runs in the container can
+#               use it, the assistant included. It starts and ends with the
+#               run. SPEARKA_HOST_SESSION=1 in the configuration file does the
+#               same for every run
 #   --list      print the image's corpora and exit
 #   --build     make a new image, TAG, out of the image and your state: the
 #               corpora you registered, their index and the knowledge you
@@ -312,6 +319,7 @@ PROVIDER="${SPEARKA_PROVIDER:-}"
 MODEL="${SPEARKA_MODEL:-}"
 STATE="${SPEARKA_STATE_DIR:-$(spearka_user_dir "${XDG_STATE_HOME:-$HOME/.local/state}")}"
 KEEP_AWAKE=0
+HOST_SESSION="${SPEARKA_HOST_SESSION:-0}"
 CORPUS=""
 TREE=""
 PULL=0
@@ -325,7 +333,7 @@ IMPORT_FILES=()
 TOOLCHAINS=()
 ARGS=()
 
-usage() { sed -n '2,103p' "$0" | sed 's/^# \{0,1\}//'; exit "${1:-0}"; }
+usage() { sed -n '2,110p' "$0" | sed 's/^# \{0,1\}//'; exit "${1:-0}"; }
 die() { flush_notices; echo "spearka: $*" >&2; exit 1; }
 
 # named_image WORD sets IMAGE to what SPEARKA_IMAGE_<WORD> says, for a WORD that
@@ -369,6 +377,7 @@ while [ $# -gt 0 ]; do
         --toolchains) TOOLCHAINS+=("$2"); shift 2 ;;
         --state)    STATE="$2"; shift 2 ;;
         --keep-awake) KEEP_AWAKE=1; shift ;;
+        --host-session) HOST_SESSION=1; export SPEARKA_HOST_SESSION=1; shift ;;
         --list)     LIST=1; shift ;;
         --install)  INSTALL=1; shift ;;
         --vscode|--background|--stop) EDITOR_MODE="${1#--}"; shift ;;
@@ -1359,6 +1368,10 @@ if [ "$EDITOR_MODE" = attach ] || [ "$EDITOR_MODE" = chat ]; then
     [ ${#EDITOR_CMD[@]} -gt 0 ] || EDITOR_CMD=(spearka-shell)
     [ "${EDITOR_CMD[0]}" = claude ] || backend || echo "spearka: no model for spearka-chat ($WHY)" >&2
     _id="$(editor_container)"
+    if [ -n "$_id" ] && [ "$HOST_SESSION" = 1 ] &&
+            ! docker exec "$_id" test -S /run/spearka-session/host.sock; then
+        echo "spearka: the project's container runs without --host-session: spearka --stop, then start it again" >&2
+    fi
     if [ -z "$_id" ]; then
         editor_start || die "the project's container did not start"
         _id="$(editor_container)"
@@ -2061,6 +2074,48 @@ fi
 # whenever the container ends -- stop, exit or crash.
 
 start_keep_awake
+
+# The host of --host-session: a process of this account, outside the container,
+# which ends with this script. The container has its directory and nothing else
+# of it, read-only: the socket can be used, the activation cannot be changed.
+
+HOST_SESSION_DIR=""
+HOST_SESSION_PID=""
+host_session_cleanup() {
+    [ -z "$HOST_SESSION_PID" ] || kill "$HOST_SESSION_PID" 2>/dev/null || true
+    [ -z "$HOST_SESSION_PID" ] || wait "$HOST_SESSION_PID" 2>/dev/null || true
+    [ -z "$HOST_SESSION_DIR" ] || rm -rf "$HOST_SESSION_DIR"
+}
+
+start_host_session() {
+    local program base tries
+
+    [ "$HOST_SESSION" = 1 ] || return 0
+    program="$(PATH="$HOME/.local/bin:$PATH" command -v spearka-session)" ||
+        die "--host-session needs spearka-session on this machine: scripts/install-maintenance.sh installs it"
+
+    base="$(readlink -m "$HOME/.local/state")/spearka-sessions"
+    mkdir -p "$base" && chmod 700 "$base" || die "--host-session: $base cannot be made private"
+    HOST_SESSION_DIR="$(mktemp -d "$base/XXXXXX")" || die "--host-session: no directory in $base"
+    add_exit_cleanup host_session_cleanup
+
+    setsid "$program" --auto --container "$HOST_SESSION_DIR" \
+        </dev/null >"$HOST_SESSION_DIR/log" 2>&1 &
+    HOST_SESSION_PID=$!
+    for ((tries = 0; tries < 50; tries++)); do
+        ! grep -q 'listening on' "$HOST_SESSION_DIR/log" || break
+        kill -0 "$HOST_SESSION_PID" 2>/dev/null || break
+        sleep 0.1
+    done
+    grep -q 'listening on' "$HOST_SESSION_DIR/log" ||
+        die "--host-session: the session host did not start: $(head -n 3 "$HOST_SESSION_DIR/log")"
+
+    BINDS+=(--mount "type=bind,source=$HOST_SESSION_DIR,target=/run/spearka-session,readonly")
+    ENVS+=(-e SPEARKA_SESSION_SOCKET=/run/spearka-session/host.sock)
+    echo "spearka: this container can run commands on this machine, with your rights (--host-session)" >&2
+}
+
+start_host_session
 
 docker run --rm --name "$NAME" "${NATIVE_ARGS[@]}" "${TTY[@]}" \
     "${TERMINAL_ENV[@]}" \
