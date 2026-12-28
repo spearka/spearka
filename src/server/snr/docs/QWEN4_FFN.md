@@ -194,8 +194,8 @@ then not needed.
 
 ## Linear attention
 
-`snrlinear` is an experimental static library, not yet used by a program. It
-follows `build_layer_attn_linear()` of `qwen4exp.cpp`, revision `489b7443`, for
+`snrlinear` is an experimental static library, used by the
+[block-0 worker](#block-0-worker-and-snbk-protocol) only. It follows `build_layer_attn_linear()` of `qwen4exp.cpp`, revision `489b7443`, for
 block 0 and one sequence per call.
 
 `InputStage` computes:
@@ -248,8 +248,8 @@ ctest --test-dir build-snr-linear -R '^snr_linear_attn$' --output-on-failure --n
 
 ## Mixture of experts
 
-`snrmoe` is an experimental static library, not yet used by a program. It
-computes the whole FFN of block 0 from its normalized input, without state. It
+`snrmoe` is an experimental static library, used by the
+[block-0 worker](#block-0-worker-and-snbk-protocol) only. It computes the whole FFN of block 0 from its normalized input, without state. It
 follows `build_layer_ffn()` of `src/models/qwen4exp.cpp` and `build_moe_ffn()` of
 `src/llama-graph.cpp`, llama.cpp revision `489b7443`:
 
@@ -300,6 +300,69 @@ cmake -S src/server/snr -B build-snr-moe -DCMAKE_BUILD_TYPE=Release \
     -DGGML_SOURCE_DIR="$LLAMA/ggml" -DSNR_MOE=ON
 cmake --build build-snr-moe --target snr-moe-test -j4
 ctest --test-dir build-snr-moe -R '^snr_moe$' --output-on-failure --no-tests=error
+```
+
+## Block-0 worker and SNBK protocol
+
+`snr-block-server` runs `RecurrentStage` and `moe::Stage` for a client that keeps
+the text, the token IDs, the normalizations and the hyper-connections. **No client
+exists yet.** SNBK is not QFF1: the magic differs, and each protocol refuses the
+frames of the other.
+
+A frame is a 24-byte header, then the body. The integers are big-endian:
+
+| Offset | Bytes | Field |
+|---|---|---|
+| 0 | 4 | Magic `0x534e424b`, "SNBK" |
+| 4 | 4 | Version, 1 |
+| 8 | 4 | Operation; bit 31 is set in a response |
+| 12 | 4 | Body size |
+| 16 | 8 | Request id, copied in the response |
+
+| Operation | Request body | Response body |
+|---|---|---|
+| 1, hello | Empty | Five 32-bit words: graph `0x51424c30`, block 0, hidden size 2048, 1 token per frame, backend (1 CPU, 2 CUDA) |
+| 2, attention | Mixed block input, 2048 FP32 | `RecurrentStage` output, 2048 FP32 |
+| 3, MoE | Normalized FFN input, 2048 FP32 | `moe::Stage` output, 2048 FP32 |
+
+Rules of a connection:
+
+- One hello, then an attention and a MoE request for each token. The first id is
+  1 and each request adds 1.
+- One worker process serves one connection and one sequence. The recurrent state
+  starts at zero and lasts until the end of the connection.
+- The client may close the stream only after the hello response or a MoE response.
+  The worker then exits with status 0.
+- Any other end, a wrong header, size, order or id, and a non-finite value stop the
+  worker with status 1. There is no error frame: the client sees the end of the
+  stream, and the reason is on the worker's stderr.
+- Each header and each body must arrive within 30 seconds, idle time between two
+  requests included. The worker answers the hello only once the weights are loaded.
+
+Only frames go to stdout: the worker redirects any other output to stderr. There is
+no network listener. The options are `--shard FILE`, once per shard and in order,
+`--backend cpu|cuda` (default `cpu`), `--threads N` (default 2) and `--device N`.
+
+The protocol test uses fake stages: frames, order, state across tokens, truncated
+streams and non-finite values. It does not start the worker, so it covers neither
+its loading of a model nor the real weights. It needs no GGML:
+
+```sh
+cmake -S src/client/snr -B build-snr-block-protocol -DCMAKE_BUILD_TYPE=Release
+cmake --build build-snr-block-protocol --target snr-block-protocol-test -j4
+find build-snr-block-protocol -name snr-block-protocol-test -type f -exec {} \;
+```
+
+To build the worker, `LLAMA` is a llama.cpp tree at revision `489b7443`. `SNR_BLOCK`
+also enables the two stages and their tests:
+
+```sh
+cmake -S src/server/snr -B build-snr-block -DCMAKE_BUILD_TYPE=Release \
+    -DGGML_SOURCE_DIR="$LLAMA/ggml" -DSNR_BLOCK=ON
+cmake --build build-snr-block -j4 \
+    --target snr-block-server snr-block-protocol-test snr-linear-attn-test snr-moe-test
+ctest --test-dir build-snr-block -R '^snr_(block_protocol|linear_attn|moe)$' \
+    --output-on-failure --no-tests=error
 ```
 
 ## Observed laptop–REDS dataflow, 2026-12-28

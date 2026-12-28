@@ -96,10 +96,13 @@ if(TARGET snrhc AND SNR_BUILD_TESTS AND (CMAKE_SOURCE_DIR STREQUAL CMAKE_CURRENT
   set_tests_properties(snr_hc_export PROPERTIES TIMEOUT 30)
 endif()
 
-# No program uses these stages yet, so the default build and tests leave them out.
-# They need a GGML that provides ggml_gated_delta_net_ext().
+# The block-0 worker needs both stages below, so it also enables them.
+option(SNR_BLOCK "Build the experimental block-0 worker" OFF)
+
+# Only the block-0 worker uses these stages, so the default build and tests leave
+# them out. They need a GGML that provides ggml_gated_delta_net_ext().
 option(SNR_LINEAR_ATTN "Build the experimental linear-attention stages" OFF)
-if(SNR_LINEAR_ATTN)
+if(SNR_LINEAR_ATTN OR SNR_BLOCK)
   add_library(snrlinear STATIC linear_attn.cpp)
   target_compile_features(snrlinear PUBLIC cxx_std_20)
   target_compile_options(snrlinear PRIVATE -Wall -Wextra -Wno-unused-parameter)
@@ -115,9 +118,9 @@ if(SNR_LINEAR_ATTN)
   endif()
 endif()
 
-# Not used by a program yet either, and independent of the linear attention.
+# Also used by the block-0 worker only, and independent of the linear attention.
 option(SNR_MOE "Build the experimental mixture-of-experts stage" OFF)
-if(SNR_MOE)
+if(SNR_MOE OR SNR_BLOCK)
   add_library(snrmoe STATIC moe.cpp)
   target_compile_features(snrmoe PUBLIC cxx_std_20)
   target_compile_options(snrmoe PRIVATE -Wall -Wextra -Wno-unused-parameter)
@@ -130,5 +133,25 @@ if(SNR_MOE)
     target_link_libraries(snr-moe-test PRIVATE snrmoe)
     add_test(NAME snr_moe COMMAND snr-moe-test)
     set_tests_properties(snr_moe PROPERTIES TIMEOUT 30)
+  endif()
+endif()
+
+if(SNR_BLOCK)
+  add_executable(snr-block-server block_server.cpp)
+  target_compile_features(snr-block-server PRIVATE cxx_std_20)
+  set_target_properties(snr-block-server PROPERTIES CXX_EXTENSIONS OFF)
+  target_compile_options(snr-block-server PRIVATE -Wall -Wextra -Wpedantic -Wconversion -Wshadow)
+  target_link_libraries(snr-block-server PRIVATE snrblockprotocol snrlinear snrmoe)
+  if(SNR_CUDA)
+    target_compile_definitions(snr-block-server PRIVATE SNR_CUDA=1)
+  endif()
+  if(DEFINED SPEARKA_BIN_DIR)
+    set_target_properties(snr-block-server PROPERTIES RUNTIME_OUTPUT_DIRECTORY "${SPEARKA_BIN_DIR}")
+  endif()
+
+  # The common directory defines the test program, which must be built explicitly.
+  if(SNR_BUILD_TESTS AND (CMAKE_SOURCE_DIR STREQUAL CMAKE_CURRENT_SOURCE_DIR OR SPEARKA_BUILD_TESTS))
+    add_test(NAME snr_block_protocol COMMAND snr-block-protocol-test)
+    set_tests_properties(snr_block_protocol PROPERTIES TIMEOUT 30)
   endif()
 endif()

@@ -36,7 +36,7 @@ static int64_t ffn_milliseconds(void)
  * @exception OSError if I/O fails, times out or ends inside a frame.
  */
 
-static int ffn_transfer(int fd, uint8_t *buf, size_t size, bool writing, bool allow_eof)
+int FfnProtocol::transfer(int fd, uint8_t *buf, size_t size, bool writing, bool allow_eof)
 {
 	size_t done = 0;
 	int64_t deadline = ffn_milliseconds() + 30000, remaining;
@@ -107,7 +107,7 @@ int FfnProtocol::receive(int fd, Header *header)
 	uint8_t bytes[header_size];
 	int rc;
 
-	rc = ffn_transfer(fd, bytes, sizeof(bytes), false, true);
+	rc = transfer(fd, bytes, sizeof(bytes), false, true);
 	if (rc <= 0)
 		return rc;
 
@@ -127,7 +127,7 @@ int FfnProtocol::receive(int fd, Header *header)
 
 int FfnProtocol::read_body(int fd, uint8_t *body, size_t size)
 {
-	return ffn_transfer(fd, body, size, false, false) < 0 ? -1 : 0;
+	return transfer(fd, body, size, false, false) < 0 ? -1 : 0;
 }
 
 /**
@@ -149,8 +149,8 @@ int FfnProtocol::send(int fd, uint32_t op, uint64_t id, const uint8_t *body, siz
 	put32(bytes + 12, static_cast<uint32_t>(size));
 	put32(bytes + 16, static_cast<uint32_t>(id >> 32));
 	put32(bytes + 20, static_cast<uint32_t>(id));
-	if (ffn_transfer(fd, bytes, sizeof(bytes), true, false) < 0 ||
-	    ffn_transfer(fd, const_cast<uint8_t *>(body), size, true, false) < 0)
+	if (transfer(fd, bytes, sizeof(bytes), true, false) < 0 ||
+	    transfer(fd, const_cast<uint8_t *>(body), size, true, false) < 0)
 		return -1;
 
 	return 0;

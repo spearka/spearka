@@ -25,3 +25,11 @@ target_include_directories(snrffnprotocol PUBLIC "${CMAKE_CURRENT_LIST_DIR}/../.
 target_compile_features(snrffnprotocol PUBLIC cxx_std_20)
 target_compile_options(snrffnprotocol PRIVATE -Wall -Wextra)
 target_link_libraries(snrffnprotocol PUBLIC spearkacommon)
+
+# Built on request only. The protocol and its test need neither GGML nor a model.
+add_library(snrblockprotocol STATIC EXCLUDE_FROM_ALL block.cpp)
+target_compile_options(snrblockprotocol PRIVATE -Wall -Wextra)
+target_link_libraries(snrblockprotocol PUBLIC snrffnprotocol)
+add_executable(snr-block-protocol-test EXCLUDE_FROM_ALL tests/block_test.cpp)
+target_compile_options(snr-block-protocol-test PRIVATE -Wall -Wextra)
+target_link_libraries(snr-block-protocol-test PRIVATE snrblockprotocol)
