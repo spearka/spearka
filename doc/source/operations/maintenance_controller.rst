@@ -284,8 +284,10 @@ On a new machine, do one outside any container:
 
 One part of the harness uses this channel: a session bridge the operator runs
 on the host with ``--host-session`` (:ref:`bridge_host_session`). The launcher
-does not, and no command typed in a SPEARKA terminal reaches it. A SPEARKA in a
-container cannot be its client, by the rule above.
+does not. In a ``spearka-chat`` run on the host, outside any container, the
+operator can type ``!spearka-session --client ...``: it is an ordinary command
+of the account. A SPEARKA in a container can be neither the host nor its client,
+by the rule above.
 
 Step by step
 ------------
