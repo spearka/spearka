@@ -1,6 +1,6 @@
 /* SPDX-License-Identifier: Apache-2.0 */
 /* Copyright (c) 2026 REDS Institute (HEIG-VD), Author: daniel.rossier@heig-vd.ch */
-/* Compares the linear-attention input stage with scalar formulas that do not use GGML. */
+/* Compares the linear-attention stages with scalar formulas that do not use GGML. */
 
 #include <common/sp_app.h>
 #include <common/sp_core.h>
@@ -14,21 +14,34 @@
 
 using snr::linear::InputResult;
 using snr::linear::InputStage;
+using snr::linear::RecurrentStage;
+using snr::linear::RecurrentState;
 using snr::linear::SequenceState;
 
 typedef std::vector<float> floats;
 typedef std::vector<double> doubles;
 
-/* All the dimensions differ, so that a swapped one changes a shape. */
+/*
+ * All the dimensions differ, so that a swapped one changes a shape. Several key
+ * heads tell the tiled broadcast to the value heads from an interleaved one.
+ */
 
-constexpr size_t H = 6;
-constexpr size_t D = 2;
-constexpr size_t NK = 1;
-constexpr size_t NV = 5;
+constexpr size_t H = 5;
+constexpr size_t D = 3;
+constexpr size_t NK = 2;
+constexpr size_t NV = 6;
 constexpr size_t K = 4;
 constexpr size_t T = 7;
 constexpr size_t C = D * (2 * NK + NV);
 constexpr size_t V = D * NV;
+
+/* Large enough that a missing or misplaced epsilon changes the results. */
+
+constexpr float EPS = 0.0078125f;
+
+/* The recurrence and the norms accumulate more FP32 rounding than the input stage. */
+
+constexpr double RECURRENT_TOLERANCE = 1e-4;
 
 static int failures;
 
@@ -42,6 +55,8 @@ struct Weights {
 	floats conv;
 	floats dt;
 	floats a;
+	floats norm;
+	floats out;
 };
 
 /** @brief How a fixture differs from a valid model with separate weights. */
@@ -51,6 +66,7 @@ struct Fixture {
 	bool both;
 	bool full_attention;
 	bool transposed;
+	bool no_eps;
 	const char *skip;
 };
 
@@ -62,6 +78,13 @@ struct Reference {
 	doubles beta;
 	doubles gate;
 	doubles history;
+};
+
+/** @brief The expected values of the token mixer. The delta has the layout of RecurrentState. */
+
+struct RecurrentReference {
+	doubles output;
+	doubles delta;
 };
 
 /** @brief Counts and prints a failed condition. */
@@ -86,7 +109,8 @@ static void check_rejected(int rc, const char *what)
 
 /** @brief Compares the size and the values of a result with the scalar reference. */
 
-static void check_values(const floats &got, const doubles &want, const char *what)
+static void check_values(const floats &got, const doubles &want, const char *what,
+			 double tolerance = 1e-5)
 {
 	size_t i;
 
@@ -97,7 +121,7 @@ static void check_values(const floats &got, const doubles &want, const char *wha
 	}
 
 	for (i = 0; i < want.size(); i++) {
-		if (!(std::fabs(got[i] - want[i]) <= 1e-5 * (1.0 + std::fabs(want[i])))) {
+		if (!(std::fabs(got[i] - want[i]) <= tolerance * (1.0 + std::fabs(want[i])))) {
 			fprintf(stderr, "%s[%zu]: got %.9g, expected %.9g\n", what, i,
 				static_cast<double>(got[i]), want[i]);
 			check(false, what);
@@ -135,6 +159,9 @@ static Weights make_weights(void)
 	w.a = pattern(NV, 7);
 	for (float &value : w.a)
 		value = -2.0f - value;
+
+	w.norm = pattern(D, 10);
+	w.out = pattern(V * H, 9);
 
 	return w;
 }
@@ -199,6 +226,82 @@ static Reference scalar_stage(const Weights &w, const floats &x)
 	return out;
 }
 
+/** @brief Divides a head by its L2 norm, with the epsilon under the square root. */
+
+static doubles scalar_unit(const double *head)
+{
+	doubles out(head, head + D);
+	double sum = EPS;
+
+	for (double value : out)
+		sum += value * value;
+	for (double &value : out)
+		value /= std::sqrt(sum);
+
+	return out;
+}
+
+/**
+ * @brief Computes the token mixer over a whole sequence, from a zero state.
+ *
+ * For each value head, S maps a key to a value:
+ * S = exp(gate) S, then S += beta k (v - k S), then y = q S / sqrt(D).
+ */
+
+static RecurrentReference scalar_recurrent(const Weights &w, const floats &x)
+{
+	const Reference in = scalar_stage(w, x);
+	double S[NV][D][D] = {};
+	RecurrentReference out;
+	size_t t, h, i, j, r;
+
+	for (t = 0; t < x.size() / H; t++) {
+		const double *row = in.qkv.data() + t * C;
+		doubles core(V);
+
+		for (h = 0; h < NV; h++) {
+			const doubles q = scalar_unit(row + (h % NK) * D);
+			const doubles k = scalar_unit(row + (NK + h % NK) * D);
+			const double *v = row + (2 * NK + h) * D;
+			const double decay = std::exp(in.gate[t * NV + h]);
+			double y[D] = {}, square = 0;
+
+			for (j = 0; j < D; j++) {
+				double recalled = 0;
+
+				for (i = 0; i < D; i++) {
+					S[h][i][j] *= decay;
+					recalled += k[i] * S[h][i][j];
+				}
+				for (i = 0; i < D; i++) {
+					S[h][i][j] += in.beta[t * NV + h] * k[i] * (v[j] - recalled);
+					y[j] += q[i] * S[h][i][j] / std::sqrt(static_cast<double>(D));
+				}
+				square += y[j] * y[j];
+			}
+
+			for (j = 0; j < D; j++)
+				core[h * D + j] = y[j] / std::sqrt(square / D + EPS) * w.norm[j] *
+						  sigmoid(in.z[t * V + h * D + j]);
+		}
+
+		for (r = 0; r < H; r++) {
+			double sum = 0;
+
+			for (i = 0; i < V; i++)
+				sum += w.out[r * V + i] * core[i];
+			out.output.push_back(sum);
+		}
+	}
+
+	for (h = 0; h < NV; h++)
+		for (j = 0; j < D; j++)
+			for (i = 0; i < D; i++)
+				out.delta.push_back(S[h][i][j]);
+
+	return out;
+}
+
 /** @brief Adds an FP32 tensor, unless the fixture leaves it out. */
 
 static void add_tensor(gguf_context *meta, ggml_context *ctx, const Fixture &fixture,
@@ -242,6 +345,8 @@ static void write_model(const char *path, const Weights &w, const Fixture &fixtu
 	gguf_set_val_u32(meta, "qwen4exp.ssm.conv_kernel", K);
 	gguf_set_val_u32(meta, "qwen4exp.ssm.inner_size", V);
 	gguf_set_arr_data(meta, "qwen4exp.attention.recurrent_layers", GGUF_TYPE_BOOL, recurrent, 2);
+	if (!fixture.no_eps)
+		gguf_set_val_f32(meta, "qwen4exp.attention.layer_norm_rms_epsilon", EPS);
 
 	if (fixture.merged || fixture.both) {
 		add_tensor(meta, ctx, fixture, "blk.0.attn_qkv_gate.weight", concat(w.qkv, w.z), H);
@@ -256,6 +361,8 @@ static void write_model(const char *path, const Weights &w, const Fixture &fixtu
 	add_tensor(meta, ctx, fixture, "blk.0.ssm_conv1d.weight", w.conv, fixture.transposed ? C : K);
 	add_tensor(meta, ctx, fixture, "blk.0.ssm_dt.bias", w.dt, NV);
 	add_tensor(meta, ctx, fixture, "blk.0.ssm_a", w.a, NV);
+	add_tensor(meta, ctx, fixture, "blk.0.ssm_norm.weight", w.norm, D);
+	add_tensor(meta, ctx, fixture, "blk.0.ssm_out.weight", w.out, V);
 
 	check(gguf_write_to_file(meta, path, false), "write fixture");
 	gguf_free(meta);
@@ -369,6 +476,164 @@ static void test_model(ggml_backend_t backend, const char *path, const Weights &
 	stage.close();
 }
 
+/**
+ * @brief Runs the token mixer in chunks and compares the rows and the final states.
+ *
+ * Another sequence runs between the chunks: it must not change this one.
+ */
+
+static void test_recurrent_chunks(const RecurrentStage &stage, const Weights &w,
+				  const std::vector<size_t> &chunks, const char *what,
+				  RecurrentState *state, floats *all)
+{
+	const floats x = pattern(T * H, 8), noise = pattern(H, 11);
+	const RecurrentReference want = scalar_recurrent(w, x);
+	const Reference in = scalar_stage(w, x);
+	RecurrentState other = {};
+	floats part, ignored;
+	size_t at = 0;
+
+	fprintf(stderr, "recurrent sequence: %s\n", what);
+	all->clear();
+	stage.reset(state);
+	stage.reset(&other);
+	for (size_t tokens : chunks) {
+		const floats rows(x.data() + at * H, x.data() + (at + tokens) * H);
+
+		if (stage.run(noise, &other, &ignored) < 0 || stage.run(rows, state, &part) < 0) {
+			check(false, "recurrent run");
+			return;
+		}
+		check(part.size() == tokens * H, "recurrent chunk shape");
+		*all = concat(*all, part);
+		at += tokens;
+	}
+
+	check(at == T && state->input.tokens == static_cast<int64_t>(T), "recurrent token count");
+	check_values(*all, want.output, "recurrent output", RECURRENT_TOLERANCE);
+	check_values(state->delta, want.delta, "delta state", RECURRENT_TOLERANCE);
+	check_values(state->input.history, in.history, "recurrent history");
+}
+
+/** @brief Tells whether two states are identical. */
+
+static bool same_state(const RecurrentState &a, const RecurrentState &b)
+{
+	return a.input.history == b.input.history && a.input.tokens == b.input.tokens &&
+	       a.delta == b.delta;
+}
+
+/** @brief Checks the refused inputs and states, and that they do not advance the sequence. */
+
+static void test_recurrent_refusals(const RecurrentStage &stage)
+{
+	const RecurrentStage unloaded = {};
+	const floats x = pattern(2 * H, 8);
+	RecurrentState state = {}, before, bad;
+	floats input = x, out;
+
+	stage.reset(&state);
+	check(!stage.run(x, &state, &out), "first recurrent run");
+	before = state;
+
+	input[1] = NAN;
+	check_rejected(stage.run(input, &state, &out), "recurrent run accepts a NaN input");
+	input.pop_back();
+	check_rejected(stage.run(input, &state, &out), "recurrent run accepts an incomplete token");
+	check(same_state(state, before), "a refused input changes the recurrent state");
+
+	bad = before;
+	bad.delta.pop_back();
+	check_rejected(stage.run(x, &bad, &out), "recurrent run accepts a delta of the wrong size");
+	bad = before;
+	bad.delta[0] = NAN;
+	check_rejected(stage.run(x, &bad, &out), "recurrent run accepts a NaN delta");
+	check(bad.input.history == before.input.history && bad.input.tokens == before.input.tokens,
+	      "a refused delta advances the sequence");
+	bad = {};
+	check_rejected(stage.run(x, &bad, &out), "recurrent run accepts a state without reset");
+	check_rejected(unloaded.run(x, &state, &out), "recurrent run accepts a stage without weights");
+}
+
+static void test_recurrent(ggml_backend_t backend, const char *path, const Weights &w, bool merged)
+{
+	Fixture fixture = {};
+	RecurrentStage stage = {};
+	RecurrentState batch = {}, steps = {}, uneven = {};
+	floats batch_out, steps_out, uneven_out;
+
+	fprintf(stderr, "recurrent stage, %s weights\n", merged ? "merged" : "separate");
+	fixture.merged = merged;
+	write_model(path, w, fixture);
+	if (RecurrentStage::create(&stage, backend, {path}) < 0) {
+		check(false, "create recurrent stage");
+		stage.close();
+		return;
+	}
+
+	check(stage.stage().hidden == static_cast<int64_t>(H), "recurrent dimensions");
+	test_recurrent_chunks(stage, w, {T}, "one run", &batch, &batch_out);
+	test_recurrent_chunks(stage, w, {1, 1, 1, 1, 1, 1, 1}, "token by token", &steps, &steps_out);
+	test_recurrent_chunks(stage, w, {2, 4, 1}, "uneven chunks", &uneven, &uneven_out);
+
+	/* The chunks must not matter. The vector kernels may round differently per batch size. */
+
+	check_values(steps_out, doubles(batch_out.begin(), batch_out.end()), "steps and batch output",
+		     RECURRENT_TOLERANCE);
+	check_values(uneven_out, doubles(batch_out.begin(), batch_out.end()),
+		     "uneven and batch output", RECURRENT_TOLERANCE);
+	check_values(steps.delta, doubles(batch.delta.begin(), batch.delta.end()),
+		     "steps and batch delta", RECURRENT_TOLERANCE);
+	check_values(uneven.delta, doubles(batch.delta.begin(), batch.delta.end()),
+		     "uneven and batch delta", RECURRENT_TOLERANCE);
+	test_recurrent_refusals(stage);
+
+	stage.close();
+}
+
+/** @brief Checks that an overflow after the recurrence leaves both states unchanged. */
+
+static void test_recurrent_overflow(ggml_backend_t backend, const char *path, Weights w)
+{
+	const Fixture fixture = {};
+	RecurrentStage stage = {};
+	RecurrentState state = {}, before;
+	floats out;
+
+	w.norm.assign(D, 1e3f);
+	w.out.assign(V * H, 3e38f);
+	write_model(path, w, fixture);
+	if (RecurrentStage::create(&stage, backend, {path}) < 0) {
+		check(false, "create recurrent overflow model");
+	} else {
+		stage.reset(&state);
+		before = state;
+		check_rejected(stage.run(pattern(H, 8), &state, &out),
+			       "recurrent run accepts an infinite result");
+		check(same_state(state, before), "a failed run changes the recurrent state");
+	}
+	stage.close();
+}
+
+/** @brief Checks that the recurrent stage refuses a model without its own weights. */
+
+static void test_recurrent_models(ggml_backend_t backend, const char *path, const Weights &w)
+{
+	const char *const skipped[] = {"blk.0.ssm_norm.weight", "blk.0.ssm_out.weight", NULL};
+
+	for (const char *skip : skipped) {
+		Fixture fixture = {};
+		RecurrentStage stage = {};
+
+		fixture.skip = skip;
+		fixture.no_eps = !skip;
+		write_model(path, w, fixture);
+		check_rejected(RecurrentStage::create(&stage, backend, {path}),
+			       skip ? skip : "recurrent create accepts a missing epsilon");
+		stage.close();
+	}
+}
+
 /** @brief Checks that a finite model whose gate overflows fails without advancing. */
 
 static void test_overflow(ggml_backend_t backend, const char *path, Weights w)
@@ -458,6 +723,10 @@ SP_PROGRAM int main(void)
 	test_model(backend, path, w, true);
 	test_overflow(backend, path, w);
 	test_bad_models(backend, path, w);
+	test_recurrent(backend, path, w, false);
+	test_recurrent(backend, path, w, true);
+	test_recurrent_overflow(backend, path, w);
+	test_recurrent_models(backend, path, w);
 
 	unlink(path);
 	ggml_backend_free(backend);

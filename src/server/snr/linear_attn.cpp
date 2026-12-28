@@ -1,6 +1,6 @@
 /* SPDX-License-Identifier: Apache-2.0 */
 /* Copyright (c) 2026 REDS Institute (HEIG-VD), Author: daniel.rossier@heig-vd.ch */
-/* Linear-attention input stage, following build_layer_attn_linear() of qwen4exp.cpp. */
+/* Linear attention of block 0, following build_layer_attn_linear() of qwen4exp.cpp. */
 
 #include <server/snr/linear_attn.h>
 
@@ -24,7 +24,9 @@ static const char *const weight_names[weight_count] = {
 	"blk.0.ssm_alpha.weight",
 	"blk.0.ssm_conv1d.weight",
 	"blk.0.ssm_dt.bias",
-	"blk.0.ssm_a"
+	"blk.0.ssm_a",
+	"blk.0.ssm_norm.weight",
+	"blk.0.ssm_out.weight"
 };
 
 /** @brief One weight read from a shard, empty until it is found. */
@@ -71,6 +73,7 @@ static int linear_dimension(const gguf_context *meta, const char *key, int64_t m
 static int linear_metadata(InputStage *self, const gguf_context *meta)
 {
 	const char *const layers = "qwen4exp.attention.recurrent_layers";
+	const char *const epsilon = "qwen4exp.attention.layer_norm_rms_epsilon";
 	int64_t id, inner;
 
 	id = gguf_find_key(meta, "general.architecture");
@@ -100,6 +103,17 @@ static int linear_metadata(InputStage *self, const gguf_context *meta)
 		return SP_RAISE_INT(&ValueError, "missing or mistyped metadata: %s", layers);
 	if (!static_cast<const int8_t *>(gguf_get_arr_data(meta, id))[0])
 		return SP_RAISE_INT(&ValueError, "block 0 is not a linear-attention block");
+
+	/* Only the recurrent stage needs the epsilon, and checks that it is there. */
+
+	id = gguf_find_key(meta, epsilon);
+	if (id < 0)
+		return 0;
+	if (gguf_get_kv_type(meta, id) != GGUF_TYPE_FLOAT32)
+		return SP_RAISE_INT(&ValueError, "mistyped metadata: %s", epsilon);
+	self->eps = gguf_get_val_f32(meta, id);
+	if (!std::isfinite(self->eps) || self->eps <= 0.0f)
+		return SP_RAISE_INT(&ValueError, "unsupported value: %s", epsilon);
 
 	return 0;
 }
@@ -175,6 +189,16 @@ static bool linear_matches(const InputStage *self, int id, const ggml_tensor *te
 		input = self->kernel;
 		output = self->channels();
 		matrix = false;
+		break;
+
+	case weight_norm:
+		input = self->head_dim;
+		matrix = false;
+		break;
+
+	case weight_out:
+		input = self->value_dim();
+		output = self->hidden;
 		break;
 
 	default:
@@ -371,7 +395,7 @@ int InputStage::create(InputStage *self, ggml_backend_t backend,
 	if (linear_pair(&loader, weight_qkvz, weight_qkv, weight_z) < 0 ||
 	    linear_pair(&loader, weight_beta_alpha, weight_beta, weight_alpha) < 0)
 		return -1;
-	for (id = weight_conv; id < weight_count; id++)
+	for (id = weight_conv; id <= weight_a; id++)
 		if (loader.weights[id].bytes.empty())
 			return SP_RAISE_INT(&ValueError, "missing weight: %s", weight_names[id]);
 
@@ -494,6 +518,38 @@ static int linear_output(const ggml_tensor *tensor, std::vector<float> *values)
 	return 0;
 }
 
+/** @brief An input tensor of a graph and its values. */
+
+struct GraphInput {
+	ggml_tensor *tensor;
+	const std::vector<float> *values;
+};
+
+/**
+ * @brief Checks the operations of an allocated graph, sets its inputs and computes it.
+ * @return 0 on success, -1 with pending RuntimeError.
+ */
+
+static int linear_execute(ggml_backend_t backend, ggml_cgraph *graph,
+			  const std::vector<GraphInput> &inputs)
+{
+	int i;
+
+	for (i = 0; i < ggml_graph_n_nodes(graph); i++)
+		if (!ggml_backend_supports_op(backend, ggml_graph_node(graph, i)))
+			return SP_RAISE_INT(&RuntimeError, "operation not supported by the backend: %s",
+					    ggml_op_desc(ggml_graph_node(graph, i)));
+
+	for (const GraphInput &input : inputs)
+		ggml_backend_tensor_set(input.tensor, input.values->data(), 0,
+					ggml_nbytes(input.tensor));
+
+	if (ggml_backend_graph_compute(backend, graph) != GGML_STATUS_SUCCESS)
+		return SP_RAISE_INT(&RuntimeError, "linear-attention graph failed");
+
+	return 0;
+}
+
 /**
  * @brief Allocates, checks and executes the graph of one run.
  * @return 0 on success, -1 with pending error.
@@ -510,7 +566,7 @@ int InputStage::compute(ggml_context *run, const std::vector<float> &input, Sequ
 	ggml_cgraph *graph;
 	InputTensors result;
 	std::vector<float> next;
-	int i, rc = 0;
+	int rc;
 
 	rows = ggml_new_tensor_2d(run, GGML_TYPE_F32, hidden, tokens);
 	history = ggml_new_tensor_2d(run, GGML_TYPE_F32, kernel - 1, channels());
@@ -524,18 +580,7 @@ int InputStage::compute(ggml_context *run, const std::vector<float> &input, Sequ
 	if (!memory)
 		return SP_RAISE_INT(&RuntimeError, "cannot allocate the linear-attention graph");
 
-	for (i = 0; !rc && i < ggml_graph_n_nodes(graph); i++)
-		if (!ggml_backend_supports_op(backend, ggml_graph_node(graph, i)))
-			rc = SP_RAISE_INT(&RuntimeError, "operation not supported by the backend: %s",
-					  ggml_op_desc(ggml_graph_node(graph, i)));
-
-	if (!rc) {
-		ggml_backend_tensor_set(rows, input.data(), 0, ggml_nbytes(rows));
-		ggml_backend_tensor_set(history, state->history.data(), 0, ggml_nbytes(history));
-		if (ggml_backend_graph_compute(backend, graph) != GGML_STATUS_SUCCESS)
-			rc = SP_RAISE_INT(&RuntimeError, "linear-attention graph failed");
-	}
-
+	rc = linear_execute(backend, graph, {{rows, &input}, {history, &state->history}});
 	if (!rc && (linear_output(result.qkv, &out->qkv) < 0 ||
 		    linear_output(result.z, &out->z) < 0 ||
 		    linear_output(result.beta, &out->beta) < 0 ||
@@ -555,12 +600,11 @@ int InputStage::compute(ggml_context *run, const std::vector<float> &input, Sequ
 	return rc;
 }
 
-int InputStage::run(const std::vector<float> &input, SequenceState *state, InputResult *out) const
+/** @brief Checks the input and the state of a run. @exception ValueError if one is invalid. */
+
+int InputStage::check(const std::vector<float> &input, const SequenceState &state) const
 {
 	const size_t width = static_cast<size_t>(hidden);
-	ggml_init_params params = {32 * ggml_tensor_overhead() + ggml_graph_overhead(), NULL, true};
-	ggml_context *run_ctx;
-	int rc;
 
 	if (!buffer)
 		return SP_RAISE_INT(&ValueError, "the linear-attention weights are not loaded");
@@ -568,16 +612,194 @@ int InputStage::run(const std::vector<float> &input, SequenceState *state, Input
 	    input.size() / width > static_cast<size_t>(max_tokens))
 		return SP_RAISE_INT(&ValueError, "input must hold 1 to %d complete tokens",
 				    static_cast<int>(max_tokens));
-	if (state->history.size() != static_cast<size_t>((kernel - 1) * channels()))
+	if (state.history.size() != static_cast<size_t>((kernel - 1) * channels()))
 		return SP_RAISE_INT(&ValueError, "sequence state does not match the model");
-	if (!linear_finite(input) || !linear_finite(state->history))
+	if (!linear_finite(input) || !linear_finite(state.history))
 		return SP_RAISE_INT(&ValueError, "non-finite input or sequence state");
+
+	return 0;
+}
+
+int InputStage::run(const std::vector<float> &input, SequenceState *state, InputResult *out) const
+{
+	ggml_init_params params = {32 * ggml_tensor_overhead() + ggml_graph_overhead(), NULL, true};
+	ggml_context *run_ctx;
+	int rc;
+
+	if (check(input, *state) < 0)
+		return -1;
 
 	run_ctx = ggml_init(params);
 	if (!run_ctx)
 		return SP_RAISE_INT(&RuntimeError, "cannot allocate the graph context");
 
 	rc = compute(run_ctx, input, state, out);
+	ggml_free(run_ctx);
+
+	return rc;
+}
+
+const InputStage &RecurrentStage::stage(void) const
+{
+	return input;
+}
+
+int RecurrentStage::create(RecurrentStage *self, ggml_backend_t backend,
+			   const std::vector<std::string> &paths)
+{
+	int id;
+
+	if (InputStage::create(&self->input, backend, paths) < 0)
+		return -1;
+
+	for (id = weight_norm; id <= weight_out; id++)
+		if (!self->input.weights[id])
+			return SP_RAISE_INT(&ValueError, "missing weight: %s", weight_names[id]);
+	if (self->input.eps <= 0.0f)
+		return SP_RAISE_INT(&ValueError, "missing metadata: RMS norm epsilon");
+
+	return 0;
+}
+
+void RecurrentStage::close(void)
+{
+	input.close();
+}
+
+void RecurrentStage::reset(RecurrentState *state) const
+{
+	input.reset(&state->input);
+	state->delta.assign(static_cast<size_t>(input.head_dim * input.value_dim()), 0.0f);
+}
+
+/** @brief Adds the L2 norm of the rows, as build_gdn_l2_norm() of the reference. */
+
+static ggml_tensor *linear_l2_norm(ggml_context *run, ggml_tensor *rows, float eps)
+{
+	const float width = static_cast<float>(rows->ne[0]);
+
+	return ggml_scale(run, ggml_rms_norm(run, rows, eps / width), 1.0f / sqrtf(width));
+}
+
+/** @brief Gives a view of some heads of each row, [head_dim, heads, tokens]. */
+
+static ggml_tensor *linear_heads(ggml_context *run, ggml_tensor *rows, int64_t head_dim,
+				 int64_t heads, int64_t first)
+{
+	return ggml_view_3d(run, rows, head_dim, heads, rows->ne[1],
+			    ggml_row_size(rows->type, head_dim), rows->nb[1],
+			    ggml_row_size(rows->type, first * head_dim));
+}
+
+RecurrentTensors RecurrentStage::build(ggml_context *run, ggml_tensor *rows, ggml_tensor *history,
+				       ggml_tensor *delta) const
+{
+	const int64_t dim = input.head_dim, keys = input.key_heads, values = input.value_heads;
+	const int64_t tokens = rows->ne[1];
+	const InputTensors in = input.build(run, rows, history);
+	ggml_tensor *q, *k, *v, *beta, *gate, *result, *core, *norm, *z;
+	RecurrentTensors out;
+
+	q = linear_l2_norm(run, linear_heads(run, in.qkv, dim, keys, 0), input.eps);
+	k = linear_l2_norm(run, linear_heads(run, in.qkv, dim, keys, keys), input.eps);
+	v = linear_heads(run, in.qkv, dim, values, 2 * keys);
+	beta = ggml_reshape_3d(run, in.beta, 1, values, tokens);
+	gate = ggml_reshape_3d(run, in.gate, 1, values, tokens);
+
+	/* The result packs the rows of all the tokens, then the final state. */
+
+	result = ggml_gated_delta_net_ext(run, q, k, v, gate, beta, delta, NULL, NULL, NULL, NULL,
+					  false);
+	core = ggml_view_3d(run, result, dim, values, tokens, ggml_row_size(result->type, dim),
+			    ggml_row_size(result->type, dim * values), 0);
+	out.delta = ggml_view_3d(run, result, dim, dim, values, ggml_row_size(result->type, dim),
+				 ggml_row_size(result->type, dim * dim),
+				 ggml_row_size(result->type, dim * values * tokens));
+
+	/* Qwen4exp gates the norm with a sigmoid, where Qwen3.5 uses SiLU. */
+
+	norm = ggml_mul(run, ggml_rms_norm(run, core, input.eps), input.weights[weight_norm]);
+	z = ggml_sigmoid(run, linear_heads(run, in.z, dim, values, 0));
+	norm = ggml_reshape_2d(run, ggml_mul(run, norm, z), dim * values, tokens);
+
+	out.output = ggml_mul_mat(run, input.weights[weight_out], norm);
+	out.history = in.history;
+
+	return out;
+}
+
+/**
+ * @brief Allocates and executes the graph of one run, then advances the sequence.
+ * @return 0 on success, -1 with pending error.
+ * @exception ValueError if a result is not finite.
+ * @exception RuntimeError if the backend lacks an operation or fails.
+ */
+
+int RecurrentStage::compute(ggml_context *run, const std::vector<float> &rows,
+			    RecurrentState *state, std::vector<float> *out) const
+{
+	const int64_t tokens = static_cast<int64_t>(rows.size()) / input.hidden;
+	ggml_tensor *source, *history, *delta;
+	ggml_backend_buffer_t memory;
+	ggml_cgraph *graph;
+	RecurrentTensors result;
+	std::vector<float> next_history, next_delta;
+	int rc;
+
+	source = ggml_new_tensor_2d(run, GGML_TYPE_F32, input.hidden, tokens);
+	history = ggml_new_tensor_2d(run, GGML_TYPE_F32, input.kernel - 1, input.channels());
+	delta = ggml_new_tensor_3d(run, GGML_TYPE_F32, input.head_dim, input.head_dim,
+				   input.value_heads);
+	result = build(run, source, history, delta);
+
+	graph = ggml_new_graph(run);
+	for (ggml_tensor *tensor : {result.output, result.history, result.delta})
+		ggml_build_forward_expand(graph, tensor);
+
+	memory = ggml_backend_alloc_ctx_tensors(run, input.backend);
+	if (!memory)
+		return SP_RAISE_INT(&RuntimeError, "cannot allocate the linear-attention graph");
+
+	rc = linear_execute(input.backend, graph, {{source, &rows},
+						   {history, &state->input.history},
+						   {delta, &state->delta}});
+	if (!rc && (linear_output(result.output, out) < 0 ||
+		    linear_output(result.history, &next_history) < 0 ||
+		    linear_output(result.delta, &next_delta) < 0))
+		rc = -1;
+
+	/* The two states advance together, and only after a complete run. */
+
+	if (!rc) {
+		state->input.history.swap(next_history);
+		state->delta.swap(next_delta);
+		state->input.tokens += tokens;
+	}
+
+	ggml_backend_buffer_free(memory);
+
+	return rc;
+}
+
+int RecurrentStage::run(const std::vector<float> &rows, RecurrentState *state,
+			std::vector<float> *out) const
+{
+	ggml_init_params params = {64 * ggml_tensor_overhead() + ggml_graph_overhead(), NULL, true};
+	ggml_context *run_ctx;
+	int rc;
+
+	if (input.check(rows, state->input) < 0)
+		return -1;
+	if (state->delta.size() != static_cast<size_t>(input.head_dim * input.value_dim()))
+		return SP_RAISE_INT(&ValueError, "delta state does not match the model");
+	if (!linear_finite(state->delta))
+		return SP_RAISE_INT(&ValueError, "non-finite delta state");
+
+	run_ctx = ggml_init(params);
+	if (!run_ctx)
+		return SP_RAISE_INT(&RuntimeError, "cannot allocate the graph context");
+
+	rc = compute(run_ctx, rows, state, out);
 	ggml_free(run_ctx);
 
 	return rc;

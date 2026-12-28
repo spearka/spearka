@@ -96,8 +96,9 @@ if(TARGET snrhc AND SNR_BUILD_TESTS AND (CMAKE_SOURCE_DIR STREQUAL CMAKE_CURRENT
   set_tests_properties(snr_hc_export PROPERTIES TIMEOUT 30)
 endif()
 
-# No program uses this stage yet, so the default build and tests leave it out.
-option(SNR_LINEAR_ATTN "Build the experimental linear-attention input stage" OFF)
+# No program uses these stages yet, so the default build and tests leave them out.
+# They need a GGML that provides ggml_gated_delta_net_ext().
+option(SNR_LINEAR_ATTN "Build the experimental linear-attention stages" OFF)
 if(SNR_LINEAR_ATTN)
   add_library(snrlinear STATIC linear_attn.cpp)
   target_compile_features(snrlinear PUBLIC cxx_std_20)

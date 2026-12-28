@@ -1,6 +1,6 @@
 /* SPDX-License-Identifier: Apache-2.0 */
 /* Copyright (c) 2026 REDS Institute (HEIG-VD), Author: daniel.rossier@heig-vd.ch */
-/* Input stage of the Qwen4exp block-0 linear attention: projections and causal convolution. */
+/* Qwen4exp block-0 linear attention: the input stage, then the recurrent delta net. */
 
 #ifndef SNR_LINEAR_ATTN_H
 #define SNR_LINEAR_ATTN_H
@@ -37,6 +37,11 @@ enum WeightId {
 	weight_conv,
 	weight_dt,
 	weight_a,
+
+	/* Used by RecurrentStage only; InputStage loads them when they are present. */
+
+	weight_norm,
+	weight_out,
 	weight_count
 };
 
@@ -85,6 +90,9 @@ class InputStage
 	ggml_backend_buffer_t buffer;
 	ggml_tensor *weights[weight_count];
 
+	friend class RecurrentStage;
+
+	int check(const std::vector<float> &input, const SequenceState &state) const;
 	int compute(ggml_context *run, const std::vector<float> &input, SequenceState *state,
 		    InputResult *out) const;
 
@@ -94,6 +102,10 @@ public:
 	int64_t key_heads;
 	int64_t value_heads;
 	int64_t kernel;
+
+	/** @brief RMS norm epsilon, or 0 if the model does not give it. */
+
+	float eps;
 
 	/** @brief Gives the width of a qkv row. */
 
@@ -148,6 +160,84 @@ public:
 	 */
 
 	int run(const std::vector<float> &input, SequenceState *state, InputResult *out) const;
+};
+
+/**
+ * @brief Whole state of one sequence, owned by the caller.
+ *
+ * The delta state is [head_dim, head_dim, value_heads], in the layout of
+ * ggml_gated_delta_net_ext(): the key index is contiguous, then the value index.
+ */
+
+struct RecurrentState {
+	SequenceState input;
+	std::vector<float> delta;
+};
+
+/** @brief The graph tensors of the recurrent stage. */
+
+struct RecurrentTensors {
+	ggml_tensor *output;
+	ggml_tensor *history;
+	ggml_tensor *delta;
+};
+
+/** @brief The block-0 token mixer: input stage, gated delta net, gated norm and projection. */
+
+class RecurrentStage
+{
+	InputStage input;
+
+	int compute(ggml_context *run, const std::vector<float> &rows, RecurrentState *state,
+		    std::vector<float> *out) const;
+
+public:
+	/** @brief Gives the input stage, for the dimensions of the model. */
+
+	const InputStage &stage(void) const;
+
+	/**
+	 * @brief Loads the weights of the token mixer from the ordered GGUF shards.
+	 *
+	 * The parameters and the errors are those of InputStage::create(). The norm,
+	 * the output projection and the RMS epsilon are also required.
+	 */
+
+	static int create(RecurrentStage *self, ggml_backend_t backend,
+			  const std::vector<std::string> &paths);
+
+	/** @brief Releases the memory owned by GGML, not the backend. */
+
+	void close(void);
+
+	/** @brief Starts a sequence, with a zero history and a zero delta state. */
+
+	void reset(RecurrentState *state) const;
+
+	/**
+	 * @brief Adds the token mixer to a caller's graph, for one sequence.
+	 *
+	 * @param run      Context of the graph.
+	 * @param rows     Mixed block input, [hidden, tokens].
+	 * @param history  Previous rows, [kernel - 1, channels].
+	 * @param delta    Previous delta state, [head_dim, head_dim, value_heads].
+	 */
+
+	RecurrentTensors build(ggml_context *run, ggml_tensor *rows, ggml_tensor *history,
+			       ggml_tensor *delta) const;
+
+	/**
+	 * @brief Runs the token mixer on consecutive tokens and advances the sequence.
+	 *
+	 * @param rows   Mixed block input, native FP32 rows of hidden values.
+	 * @param state  State from reset() or from the previous call; unchanged on failure.
+	 * @param out    Receives one row of hidden values per token; do not use it on failure.
+	 * @return 0 on success, -1 with pending error.
+	 * @exception ValueError if a size or a value is invalid.
+	 * @exception RuntimeError if the backend lacks an operation or fails.
+	 */
+
+	int run(const std::vector<float> &rows, RecurrentState *state, std::vector<float> *out) const;
 };
 
 }

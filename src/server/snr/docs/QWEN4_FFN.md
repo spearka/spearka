@@ -192,32 +192,56 @@ ctest --test-dir build-snr-hc-export -R '^snr_hc_export$' --output-on-failure --
 To build only the exporter, use `--target snr-hc-export`; `SNR_TOKENIZER_ROOT` is
 then not needed.
 
-## Linear-attention input stage
+## Linear attention
 
 `snrlinear` is an experimental static library, not yet used by a program. It
-follows the start of `build_layer_attn_linear()` of `qwen4exp.cpp` for block 0
-and one sequence:
+follows `build_layer_attn_linear()` of `qwen4exp.cpp`, revision `489b7443`, for
+block 0 and one sequence per call.
+
+`InputStage` computes:
 
 - the QKV, `z`, `beta` and `alpha` projections, with merged or separate weights;
 - `sigmoid(beta)`, and the gate `softplus(alpha + ssm_dt) * ssm_a`;
 - the causal convolution of QKV, then SiLU. The caller owns the state: the last
   `kernel - 1` projected rows.
 
-The projections are F32, BF16 or Q8_0, the other weights F32. Non-finite
-weights, inputs, states and results are refused, and a failed run does not
-advance the sequence.
+`RecurrentStage` contains an `InputStage` and adds the rest of the token mixer:
 
-**Not implemented:** the L2 norm of Q and K, the recurrent delta attention and
-its state, the gated norm with `z`, the output projection, multiple sequences
-and state replay. The outputs are therefore not those of the attention layer.
+- the L2 norm of each Q and K head, `x / sqrt(sum(x^2) + eps)`;
+- the recurrence of `ggml_gated_delta_net_ext()`, for each value head and token.
+  Value head `h` reads key head `h % key_heads`:
+
+  ```text
+  S = exp(gate) * S
+  S = S + beta * k * (v - k S)
+  y = q S / sqrt(head_dim)
+  ```
+
+- the gated norm `rms_norm(y) * ssm_norm * sigmoid(z)`, then the `ssm_out`
+  projection.
+
+Its caller owns a `RecurrentState` per sequence: the state of the input stage and
+the delta state, FP32 `[head_dim, head_dim, value_heads]`, with the key index
+contiguous. This is 2 MiB for the REDS model. The stage also needs `ssm_norm`,
+`ssm_out` and `qwen4exp.attention.layer_norm_rms_epsilon`.
+
+The projections are F32, BF16 or Q8_0, the other weights F32. Non-finite
+weights, inputs, states and results are refused, and a failed run changes
+neither state.
+
+**Not implemented:** multiple sequences in one graph, state replay and rollback.
+The hyper-connections and the FFN around the token mixer are not connected.
 
 The test compares small synthetic F32 models with scalar formulas, as one run
-and in chunks. It covers neither BF16 and Q8_0, nor split files, CUDA or the
-real weights.
+and in chunks, with another sequence run in between. It covers neither BF16 and
+Q8_0, nor split files, CUDA or the real weights.
+
+`LLAMA` is a llama.cpp tree at the revision above. The local `llama.cpp-next` has
+no `ggml_gated_delta_net_ext()` and cannot build this library.
 
 ```sh
 cmake -S src/server/snr -B build-snr-linear -DCMAKE_BUILD_TYPE=Release \
-    -DGGML_SOURCE_DIR="$PWD/llama.cpp-next/ggml" -DSNR_LINEAR_ATTN=ON
+    -DGGML_SOURCE_DIR="$LLAMA/ggml" -DSNR_LINEAR_ATTN=ON
 cmake --build build-snr-linear --target snr-linear-attn-test -j4
 ctest --test-dir build-snr-linear -R '^snr_linear_attn$' --output-on-failure --no-tests=error
 ```
