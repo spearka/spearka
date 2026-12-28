@@ -31,7 +31,7 @@ elseif(DEFINED SNR_STANDALONE_BIN_DIR)
   set_target_properties(snr-ffn-client PROPERTIES RUNTIME_OUTPUT_DIRECTORY "${SNR_STANDALONE_BIN_DIR}")
 endif()
 
-set(SNR_TOKENIZER_ROOT "" CACHE PATH "Optional compatible qwen4exp llama.cpp build root (client tokenizer only)")
+set(SNR_TOKENIZER_ROOT "" CACHE PATH "Optional compatible qwen4exp llama.cpp build root (client tokenizer and hyper-connections)")
 if(SNR_TOKENIZER_ROOT)
   find_library(SNR_TOKENIZER_LIBRARY NAMES llama PATHS "${SNR_TOKENIZER_ROOT}/build/bin" NO_DEFAULT_PATH REQUIRED)
   find_library(SNR_TOKENIZER_GGML_LIBRARY NAMES ggml-base PATHS "${SNR_TOKENIZER_ROOT}/build/bin" NO_DEFAULT_PATH REQUIRED)
@@ -52,5 +52,28 @@ if(SNR_TOKENIZER_ROOT)
     set_target_properties(snr-token-client PROPERTIES RUNTIME_OUTPUT_DIRECTORY "${SPEARKA_BIN_DIR}")
   elseif(DEFINED SNR_STANDALONE_BIN_DIR)
     set_target_properties(snr-token-client PROPERTIES RUNTIME_OUTPUT_DIRECTORY "${SNR_STANDALONE_BIN_DIR}")
+  endif()
+
+  # The hyper-connection operations exist only in the GGML of the qwen4exp tree,
+  # so link its CPU library and not the GGML of the worker build.
+  find_library(SNR_TOKENIZER_GGML_CPU_LIBRARY NAMES ggml-cpu PATHS "${SNR_TOKENIZER_ROOT}/build/bin" NO_DEFAULT_PATH REQUIRED)
+  add_library(snrhc STATIC EXCLUDE_FROM_ALL hc.cpp)
+  target_compile_features(snrhc PUBLIC cxx_std_20)
+  target_compile_options(snrhc PRIVATE -Wall -Wextra)
+  target_include_directories(snrhc PUBLIC
+    "${CMAKE_CURRENT_LIST_DIR}/../../include" "${SNR_TOKENIZER_ROOT}/ggml/include")
+  target_link_libraries(snrhc PUBLIC snrffnprotocol ${SNR_TOKENIZER_GGML_CPU_LIBRARY}
+    ${SNR_TOKENIZER_GGML_LIBRARY})
+
+  if(CMAKE_SOURCE_DIR STREQUAL CMAKE_CURRENT_SOURCE_DIR)
+    enable_testing()
+    add_executable(snr-hc-test EXCLUDE_FROM_ALL tests/hc_test.cpp)
+    target_compile_options(snr-hc-test PRIVATE -Wall -Wextra)
+    target_link_options(snr-hc-test PRIVATE -Wl,--disable-new-dtags)
+    set_target_properties(snr-hc-test PROPERTIES
+      BUILD_RPATH "${SNR_TOKENIZER_ROOT}/build/bin")
+    target_link_libraries(snr-hc-test PRIVATE snrhc)
+    add_test(NAME snr_hc COMMAND snr-hc-test)
+    set_tests_properties(snr_hc PROPERTIES TIMEOUT 30)
   endif()
 endif()

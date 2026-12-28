@@ -11,6 +11,7 @@ inference adapter: no program here generates text. Worker, tests and architectur
 | `snr-client` | V0 linear graph, 1024 × 1024, checked against a scalar reference computed in the client | Synthetic | Always |
 | `snr-ffn-client` | [QFF1](../../server/snr/docs/QWEN4_FFN.md): remote gate/up projections, local SwiGLU, remote down projection | Synthetic, or local FP32 rows | Always |
 | `snr-token-client` | Local tokenization and embedding lookup; no network code | Text on stdin | Only with `SNR_TOKENIZER_ROOT` |
+| `snrhc`, `snr-hc-test` | [Hyper-connections](#hyper-connections-snrhc) of block 0: library and its test | Synthetic | On request, with `SNR_TOKENIZER_ROOT`; the test only in a standalone client build |
 
 `snr_ssh.py` connects `snr-ffn-client --stdio` to a remote `snr-ffn-server --stdio` over one SSH
 session. Shared contracts: `src/include/common/snr/wire.hpp` (V0) and `ffn.h` (QFF1).
@@ -90,6 +91,42 @@ Without `snr_ssh.py`, give the same two options to `snr-ffn-client --port PORT`.
 **This proves the dataflow only.** The rows are raw token embeddings: they are not normalized and
 are not a valid input of the full block, which applies other operations before its FFN. The result
 rows are not Qwen4 hidden states and have no meaning for the text.
+
+## Hyper-connections (snrhc)
+
+`snrhc` is a static library, not yet used by a program. `src/include/client/snr/hc.h` gives the
+operations around each block-0 module, on the local CPU: `init` (copies of the embedding), `norm`
+(RMSNorm of each stream), `pre` (block input and scatter weights) and `post` (residual combination).
+They follow `build_hc_mix()` and `build_hc_combine()` of `qwen4exp.cpp`. The GGML of
+`SNR_TOKENIZER_ROOT` is required, with its shared `libggml-cpu`: other trees may lack the
+`ggml_dsv4_hc_*` operations.
+
+```bash
+cmake -S src/client/snr -B build-snr-hc -DCMAKE_BUILD_TYPE=Release \
+  -DSNR_TOKENIZER_ROOT=/path/to/compatible/llama.cpp
+cmake --build build-snr-hc --target snr-hc-test
+ctest --test-dir build-snr-hc -R '^snr_hc$' --output-on-failure --no-tests=error
+```
+
+The test uses small synthetic FP32 weights and compares each stage with scalar formulas written
+without GGML. It covers neither the real weights nor Q8_0.
+
+`HyperConnection::create` reads a GGUF v3 package of at most 64 MiB. **No exporter writes it yet.**
+It needs `snr.hc_package.version` = 1 (uint32) and, copied from the model, `general.architecture`,
+`qwen4exp.embedding_length` (2048), `qwen4exp.hyper_connection.count` (4),
+`qwen4exp.hyper_connection.low_rank` (256) and `qwen4exp.attention.layer_norm_rms_epsilon`.
+The block-0 tensors, for `MODULE` = `attn` (before the token mixer) and `ffn` (before the MoE), with
+GGML dimensions, fastest first:
+
+| Tensor | Dimensions | Type |
+|---|---|---|
+| `blk.0.hc_MODULE_norm.weight` | 8192, or 2048 × 4 | F32 |
+| `blk.0.hc_MODULE_up.weight` | 256 × 8192 | F32 or Q8_0 |
+| `blk.0.hc_MODULE_down_inject.weight` | 8192 × 260 | F32 or Q8_0 |
+
+The converter merges `down` and `inject` into the last one. A model without it has
+`blk.0.hc_MODULE_down.weight` (8192 × 256) and `blk.0.hc_MODULE_inject.weight` (8192 × 4) instead.
+Copy `norm` unchanged: the converter has already added 1 to it.
 
 ## Reproducing the tests
 
