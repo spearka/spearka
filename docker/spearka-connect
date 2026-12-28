@@ -770,7 +770,9 @@ SUPERVISE_BACKOFF_MAX=60
 supervise() {
     command -v "$TUNNEL_CLIENT" >/dev/null || die "tunnel-client is not installed in this image"
 
-    echo $$ > "$RUN/supervise.pid"
+    # stop signals the process group, which flock leads and not this shell.
+
+    cut -d' ' -f5 "/proc/$$/stat" > "$RUN/supervise.pid"
     say "supervision: watching the MCP tunnel; a broken tunnel is restarted, never the bridge"
 
     local failures=0 backoff=$SUPERVISE_BACKOFF_START

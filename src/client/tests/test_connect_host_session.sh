@@ -18,14 +18,14 @@ fail() { echo "FAIL: $*" >&2; exit 1; }
 src="$tmp/src"
 home="$tmp/home"
 mkdir -p "$src/src/include/client/bridge" "$src/client" "$src/docker" "$src/scripts/docker" \
-    "$tmp/app/bin" "$tmp/bin" "$tmp/state" "$home"
+    "$tmp/app/bin" "$tmp/bin" "$tmp/state" "$tmp/host" "$tmp/container" "$home"
 : > "$src/src/include/client/bridge/chatgpt_bridge.h"
 cp "$repo/docker/spearka-chat-container" "$src/docker/"
 git -C "$src" init -q
 
 grep -q '^in_container() {' "$repo/docker/spearka-connect" || fail "no in_container in spearka-connect"
-sed 's/^in_container() {.*/in_container() { false; }/' "$repo/docker/spearka-connect" > "$tmp/connect-host"
-sed 's/^in_container() {.*/in_container() { true; }/' "$repo/docker/spearka-connect" > "$tmp/connect-container"
+sed 's/^in_container() {.*/in_container() { false; }/' "$repo/docker/spearka-connect" > "$tmp/host/spearka-connect"
+sed 's/^in_container() {.*/in_container() { true; }/' "$repo/docker/spearka-connect" > "$tmp/container/spearka-connect"
 
 # The fixtures.
 
@@ -59,7 +59,7 @@ connect() {
     shift
     PATH="$tmp/bin:$PATH" HOME="$home" SPEARKA_SOURCE="$src" SPEARKA_STATE_DIR="$tmp/state" \
         SPEARKA_CONNECT_RUN="$tmp/run" SPEARKA_BRIDGE_PORT=1 SPEARKA_CONNECT_LOCAL_PROXY=1 \
-        SPEARKA_BRIDGE_TOKEN=fixture bash "$tmp/connect-$side" "$@" > "$tmp/out" 2>&1
+        SPEARKA_BRIDGE_TOKEN=fixture bash "$tmp/$side/spearka-connect" "$@" > "$tmp/out" 2>&1
 }
 
 # given ARG: the bridge was started with it.
@@ -91,7 +91,14 @@ connect host status || fail "a refused restart stopped the bridge: $(cat "$tmp/o
 connect host restart --no-net-watch || fail "restart: $(cat "$tmp/out")"
 ! grep -q host-session "$tmp/bridge.args" || fail "the option was kept"
 given --spearka-arg=--auto || fail "the mode was lost"
+
+# stop ends the watcher too: one left behind would start the tunnel again.
+
+connect host start || fail "start with the watcher: $(cat "$tmp/out")"
+watcher="$(cat "$tmp/run/supervise.pid")"
+kill -0 -- "-$watcher" || fail "the watcher is not recorded by its process group"
 connect host stop || fail "stop: $(cat "$tmp/out")"
+! kill -0 -- "-$watcher" 2>/dev/null || fail "the watcher outlives stop"
 
 # A session's container: the state at its place there, the launcher's own
 # options apart from the session's.
