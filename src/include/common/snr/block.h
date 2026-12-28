@@ -78,6 +78,10 @@ public:
 	 */
 
 	int finish(void);
+
+	/** @brief Refuses every later request, after an error outside the request order. */
+
+	void fail(void);
 };
 
 /** @brief The computations behind the protocol. They own the state of the sequence. */
@@ -165,6 +169,67 @@ public:
 	 */
 
 	static int serve(int in, int out, uint32_t backend, Stages *stages);
+};
+
+/**
+ * @brief The requesting side of one connection, in the order of Session.
+ *
+ * Any error is final: later calls fail too.
+ */
+
+class BlockClient
+{
+	int in;
+	int out;
+	uint64_t last = 0;
+	Session session;
+
+	int request(uint32_t op, const std::vector<uint8_t> &body);
+	int reply(uint32_t op);
+
+public:
+	/* Bytes of the complete frames, headers included. */
+
+	uint64_t sent = 0;
+	uint64_t received = 0;
+
+	/** @brief Uses two distinct descriptors, which may refer to the same socket. */
+
+	BlockClient(int input, int output);
+
+	/**
+	 * @brief Sends the hello and checks the capabilities.
+	 *
+	 * @param seconds  Longest wait for the answer: the worker loads its weights first.
+	 * @param backend  Receives backend_cpu or backend_cuda.
+	 * @return 0, or -1 with pending error.
+	 * @exception ValueError if the answer or a capability is not the expected one.
+	 * @exception OSError on timeout, end of stream or I/O error.
+	 */
+
+	int hello(unsigned seconds, uint32_t *backend);
+
+	/**
+	 * @brief Runs one remote stage on one row.
+	 *
+	 * @param op      attention_op, then moe_op, for each token.
+	 * @param row     Block input, hidden finite values.
+	 * @param result  Receives the stage output, hidden finite values.
+	 * @return 0, or -1 with pending error.
+	 * @exception ValueError if the order, the row or the answer is invalid.
+	 * @exception OSError on timeout, end of stream or I/O error.
+	 */
+
+	int exchange(uint32_t op, const std::vector<float> &row, std::vector<float> *result);
+
+	/**
+	 * @brief Closes the output, then waits for the worker to end the stream.
+	 * @return 0, or -1 with pending error.
+	 * @exception ValueError if the worker sends another frame.
+	 * @exception OSError if a token is not complete, or on timeout or I/O error.
+	 */
+
+	int finish(void);
 };
 
 }

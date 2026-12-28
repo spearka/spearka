@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: Apache-2.0
 # Copyright (c) 2026 REDS Institute (HEIG-VD), Author: daniel.rossier@heig-vd.ch
-"""Operator-side persistent QFF1 SSH transport. No network listener or key handling."""
+"""Operator-side persistent QFF1 or SNBK SSH transport. No network listener or key handling."""
 
 import argparse
 import os
@@ -9,40 +9,66 @@ import re
 import shlex
 import socket
 import subprocess
+import tempfile
 
 ROW_BYTES = 2048 * 4
 MAX_ROWS = 4096
 
 
-def main():
-	"""Connect the two process streams; preserve their independent diagnostics."""
+def check_input(parser, options):
+	"""Refuse local files that the client would refuse.
+
+	The client validates the rows completely; these checks only avoid opening an
+	SSH session that is bound to fail.
+	"""
+	if not os.path.isfile(options.input_f32):
+		parser.error("the FP32 input is not a regular file")
+	size = os.path.getsize(options.input_f32)
+	if size % ROW_BYTES or not 1 <= size // ROW_BYTES <= MAX_ROWS:
+		parser.error(f"the FP32 input must hold 1 to {MAX_ROWS} rows of {ROW_BYTES} bytes")
+	if os.path.lexists(options.output_f32):
+		parser.error("the FP32 output already exists")
+
+
+def parse_options():
+	"""Parse and check the arguments of both modes."""
 	parser = argparse.ArgumentParser(description=__doc__)
+	parser.add_argument("--mode", choices=("ffn", "block"), default="ffn",
+			    help="ffn: QFF1 shared expert (default); block: SNBK block 0")
 	parser.add_argument("--host", required=True, help="operator-approved USER@HOST")
 	parser.add_argument("--client", required=True)
 	parser.add_argument("--worker", required=True, help="absolute path on REDS")
 	parser.add_argument("--shard", action="append", required=True)
-	parser.add_argument("--backend", choices=("cpu", "cuda"), default="cuda")
-	parser.add_argument("--rounds", type=int, help="synthetic requests (default: 20)")
-	parser.add_argument("--verify", action="store_true")
+	parser.add_argument("--backend", choices=("cpu", "cuda"),
+			    help="worker backend (default: cuda for ffn, cpu for block)")
+	parser.add_argument("--rounds", type=int, help="ffn: synthetic requests (default: 20)")
+	parser.add_argument("--verify", action="store_true", help="ffn only")
+	parser.add_argument("--hc-package", metavar="FILE",
+			    help="block: local hyper-connection weights, never sent")
 	parser.add_argument("--input-f32", metavar="FILE", help="local native FP32 rows")
 	parser.add_argument("--output-f32", metavar="FILE", help="new local file for the results")
 	options = parser.parse_args()
+
 	if (options.input_f32 is None) != (options.output_f32 is None):
 		parser.error("--input-f32 and --output-f32 go together")
+	if options.mode == "block":
+		if options.rounds is not None or options.verify:
+			parser.error("--rounds and --verify do not exist in block mode")
+		if options.input_f32 is None or options.hc_package is None:
+			parser.error("block mode needs --hc-package, --input-f32 and --output-f32")
+		if not os.path.isfile(options.hc_package):
+			parser.error("the HC package is not a regular file")
+		if not os.path.isdir(os.path.dirname(os.path.abspath(options.output_f32))):
+			parser.error("the directory of the FP32 output does not exist")
+	elif options.hc_package is not None:
+		parser.error("--hc-package needs --mode block")
+
+	if options.backend is None:
+		options.backend = "cpu" if options.mode == "block" else "cuda"
 	if options.input_f32 is not None:
 		if options.rounds is not None:
 			parser.error("--rounds is incompatible with --input-f32")
-
-		# The client validates the rows completely; these checks only avoid
-		# opening an SSH session that is bound to fail.
-
-		if not os.path.isfile(options.input_f32):
-			parser.error("the FP32 input is not a regular file")
-		size = os.path.getsize(options.input_f32)
-		if size % ROW_BYTES or not 1 <= size // ROW_BYTES <= MAX_ROWS:
-			parser.error(f"the FP32 input must hold 1 to {MAX_ROWS} rows of {ROW_BYTES} bytes")
-		if os.path.lexists(options.output_f32):
-			parser.error("the FP32 output already exists")
+		check_input(parser, options)
 	elif options.rounds is None:
 		options.rounds = 20
 	if not re.fullmatch(r"[A-Za-z0-9_][A-Za-z0-9_.-]*@[A-Za-z0-9][A-Za-z0-9.-]*",
@@ -53,21 +79,15 @@ def main():
 	if (options.rounds is not None and not 1 <= options.rounds <= 10000) or \
 	   len(options.shard) > 32:
 		parser.error("invalid rounds or shard count")
+	return options
 
-	worker = [options.worker, "--stdio", "--backend", options.backend]
-	for path in options.shard:
-		worker.extend(("--shard", path))
-	client = [options.client, "--stdio"]
-	if options.input_f32 is None:
-		client.extend(("--rounds", str(options.rounds)))
-	else:
-		client.extend(("--input-f32", options.input_f32, "--output-f32", options.output_f32))
-	if options.verify:
-		worker.append("--verify")
-		client.append("--verify")
+
+def relay(options, worker, client):
+	"""Connect the two process streams; return 0 only if both processes succeed."""
 
 	# Only the operator invokes this program. No text, token ids or activations
 	# are arguments; the actual binary protocol travels via the socketpair.
+
 	ssh = ["ssh", "-T", "-o", "BatchMode=yes", "-o", "StrictHostKeyChecking=yes",
 	       "-o", "ClearAllForwardings=yes", options.host, shlex.join(worker)]
 	left, right = socket.socketpair()
@@ -91,6 +111,50 @@ def main():
 				except subprocess.TimeoutExpired:
 					child.kill()
 					child.wait()
+
+
+def run_ffn(options):
+	"""Run the QFF1 pair; the client writes its own output."""
+	worker = [options.worker, "--stdio", "--backend", options.backend]
+	for path in options.shard:
+		worker.extend(("--shard", path))
+	client = [options.client, "--stdio"]
+	if options.input_f32 is None:
+		client.extend(("--rounds", str(options.rounds)))
+	else:
+		client.extend(("--input-f32", options.input_f32, "--output-f32", options.output_f32))
+	if options.verify:
+		worker.append("--verify")
+		client.append("--verify")
+	return relay(options, worker, client)
+
+
+def run_block(options):
+	"""Run the SNBK pair and publish the result only if both sides succeed.
+
+	The worker or SSH may still fail after the last row, when the client has
+	already written its file. That file is therefore private until both statuses
+	are known. os.link() refuses an existing name.
+	"""
+	worker = [options.worker, "--backend", options.backend]
+	for path in options.shard:
+		worker.extend(("--shard", path))
+
+	parent = os.path.dirname(os.path.abspath(options.output_f32))
+	with tempfile.TemporaryDirectory(prefix=".snr-block-", dir=parent) as staging:
+		result = os.path.join(staging, "result.f32")
+		status = relay(options, worker, [
+			options.client, "--stdio", "--hc-package", options.hc_package,
+			"--input-f32", options.input_f32, "--output-f32", result])
+		if status == 0:
+			os.link(result, options.output_f32)
+		return status
+
+
+def main():
+	"""Run the selected mode and return the status of the pair."""
+	options = parse_options()
+	return run_block(options) if options.mode == "block" else run_ffn(options)
 
 
 if __name__ == "__main__":

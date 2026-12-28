@@ -5,7 +5,12 @@
 #include <common/snr/block.h>
 #include <common/snr/ffn.h>
 
+#include <poll.h>
+#include <sys/socket.h>
+#include <unistd.h>
 #include <algorithm>
+#include <cerrno>
+#include <chrono>
 
 namespace snr::block {
 
@@ -59,6 +64,13 @@ int Session::finish(void)
 		return SP_RAISE_INT(&OSError, "SNBK stream ended before the hello or inside a token");
 
 	return 0;
+}
+
+/** @brief Refuses every later request. */
+
+void Session::fail(void)
+{
+	phase = Phase::FAILED;
 }
 
 int BlockProtocol::body_size(uint32_t op)
@@ -206,6 +218,138 @@ int BlockProtocol::serve(int in, int out, uint32_t backend, Stages *stages)
 		if (rc < 0 || send_row(out, header.op | response_bit, header.id, result) < 0)
 			return -1;
 	}
+}
+
+/**
+ * @brief Waits until a stream is readable or ended.
+ * @return 0, or -1 with pending error.
+ * @exception OSError on timeout or poll error.
+ */
+
+static int block_wait(int fd, unsigned seconds)
+{
+	const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(seconds);
+	struct pollfd pfd = {fd, POLLIN, 0};
+	int64_t remaining;
+	int rc;
+
+	for (;;) {
+		remaining = std::chrono::duration_cast<std::chrono::milliseconds>(
+			deadline - std::chrono::steady_clock::now()).count();
+		if (remaining <= 0)
+			return SP_RAISE_INT(&TimeoutError, "the SNBK worker did not become ready");
+
+		rc = poll(&pfd, 1, static_cast<int>(remaining));
+		if (rc > 0)
+			return 0;
+		if (rc < 0 && errno != EINTR)
+			return SP_RAISE_INT(&OSError, "cannot wait for the SNBK worker");
+	}
+}
+
+BlockClient::BlockClient(int input, int output) : in(input), out(output)
+{
+}
+
+/** @brief Sends the next request, if the order allows it. The errors are those of send(). */
+
+int BlockClient::request(uint32_t op, const std::vector<uint8_t> &body)
+{
+	if (session.accept({op, static_cast<uint32_t>(body.size()), last + 1}) < 0)
+		return -1;
+
+	last++;
+	if (BlockProtocol::send(out, op, last, body) < 0)
+		return -1;
+
+	sent += header_size + body.size();
+
+	return 0;
+}
+
+/**
+ * @brief Receives the header that answers the last request.
+ * @return 0, or -1 with pending error.
+ * @exception ValueError if it answers something else.
+ * @exception OSError on timeout, end of stream or I/O error.
+ */
+
+int BlockClient::reply(uint32_t op)
+{
+	Header header;
+	int rc;
+
+	rc = BlockProtocol::receive(in, &header);
+	if (rc < 0)
+		return -1;
+	if (!rc)
+		return SP_RAISE_INT(&OSError, "the SNBK worker closed the connection");
+	if (header.op != (op | response_bit) || header.id != last)
+		return SP_RAISE_INT(&ValueError, "SNBK answer to another request");
+
+	return 0;
+}
+
+int BlockClient::hello(unsigned seconds, uint32_t *backend)
+{
+	std::vector<uint8_t> caps(caps_size);
+
+	if (request(hello_op, {}) < 0 || block_wait(in, seconds) < 0 || reply(hello_op) < 0 ||
+	    FfnProtocol::read_body(in, caps.data(), caps.size()) < 0) {
+		session.fail();
+		return -1;
+	}
+
+	*backend = FfnProtocol::get32(caps.data() + 16);
+	if (FfnProtocol::get32(caps.data()) != graph_id ||
+	    FfnProtocol::get32(caps.data() + 4) != model_block ||
+	    FfnProtocol::get32(caps.data() + 8) != hidden ||
+	    FfnProtocol::get32(caps.data() + 12) != frame_tokens ||
+	    (*backend != backend_cpu && *backend != backend_cuda)) {
+		session.fail();
+		return SP_RAISE_INT(&ValueError, "unexpected SNBK capabilities");
+	}
+
+	received += header_size + caps.size();
+
+	return 0;
+}
+
+int BlockClient::exchange(uint32_t op, const std::vector<float> &row, std::vector<float> *result)
+{
+	std::vector<uint8_t> body;
+
+	if (FfnProtocol::encode(row, &body) < 0 || request(op, body) < 0 || reply(op) < 0 ||
+	    BlockProtocol::receive_row(in, result) < 0) {
+		session.fail();
+		return -1;
+	}
+
+	received += header_size + row_size;
+
+	return 0;
+}
+
+int BlockClient::finish(void)
+{
+	Header header;
+	int rc;
+
+	if (session.finish() < 0)
+		return -1;
+
+	/* The input may be the same socket: closing one descriptor would not end the stream. */
+
+	shutdown(out, SHUT_WR);
+	close(out);
+
+	rc = BlockProtocol::receive(in, &header);
+	if (rc < 0)
+		return -1;
+	if (rc)
+		return SP_RAISE_INT(&ValueError, "SNBK frame after the last answer");
+
+	return 0;
 }
 
 }

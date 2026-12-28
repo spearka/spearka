@@ -13,9 +13,11 @@ inference adapter: no program here generates text. Worker, tests and architectur
 | `snr-token-client` | Local tokenization and embedding lookup; no network code | Text on stdin | Only with `SNR_TOKENIZER_ROOT` |
 | `snrhc`, `snr-hc-test` | [Hyper-connections](#hyper-connections-snrhc) of block 0: library and its test | Synthetic | On request, with `SNR_TOKENIZER_ROOT`; the test only in a standalone client build |
 | `snr-hc-verify` | [Checks `snrhc` on real weights](#real-weight-verification-snr-hc-verify) | Private weight package and local FP32 rows | On request, with `SNR_TOKENIZER_ROOT` |
+| `snr-block-client` | [Block 0](#block-0-client-snr-block-client): local hyper-connections, remote attention and MoE | Private weight package and local FP32 rows | On request, with `SNR_TOKENIZER_ROOT` |
 
-`snr_ssh.py` connects `snr-ffn-client --stdio` to a remote `snr-ffn-server --stdio` over one SSH
-session. Shared contracts: `src/include/common/snr/wire.hpp` (V0) and `ffn.h` (QFF1).
+`snr_ssh.py` connects a client to its remote worker over one SSH session: `snr-ffn-client` and
+`snr-ffn-server` by default, `snr-block-client` and `snr-block-server` with `--mode block`. Shared
+contracts: `src/include/common/snr/wire.hpp` (V0), `ffn.h` (QFF1) and `block.h` (SNBK).
 
 ## Build
 
@@ -95,7 +97,7 @@ rows are not Qwen4 hidden states and have no meaning for the text.
 
 ## Hyper-connections (snrhc)
 
-`snrhc` is a static library, not yet used by a program. `src/include/client/snr/hc.h` gives the
+`snrhc` is a static library, used by [`snr-block-client`](#block-0-client-snr-block-client). `src/include/client/snr/hc.h` gives the
 operations around each block-0 module, on the local CPU: `init` (copies of the embedding), `norm`
 (RMSNorm of each stream), `pre` (block input and scatter weights) and `post` (residual combination).
 They follow `build_hc_mix()` and `build_hc_combine()` of `qwen4exp.cpp`. The GGML of
@@ -182,6 +184,50 @@ its tolerance, at most 1. `unrounded_ratio` is a control: the same ratio for a r
 not round the activations. Above 1, the tolerance is strict enough to detect a missing rounding; at
 or below 1, it is not. `library_ms` is one call without warm-up, graph construction included.
 
+## Block-0 client (snr-block-client)
+
+For each input row, the client runs the hyper-connections of block 0 locally and asks the worker for
+the attention, then for the MoE, over [SNBK](../../server/snr/docs/QWEN4_FFN.md#block-0-worker-and-snbk-protocol).
+The rows are one sequence: the worker keeps the recurrent state from one row to the next.
+
+```bash
+cmake -S src/client/snr -B build-snr-block-client -DCMAKE_BUILD_TYPE=Release \
+  -DSNR_TOKENIZER_ROOT=/path/to/compatible/llama.cpp
+cmake --build build-snr-block-client --target snr-block-client
+python3 src/client/snr/snr_ssh.py --mode block --host USER@REDS_HOST \
+    --client ./build-snr-block-client/snr-block-client \
+    --worker /absolute/remote/snr-block-server \
+    --shard /absolute/model-00001-of-00003.gguf \
+    --shard /absolute/model-00002-of-00003.gguf \
+    --shard /absolute/model-00003-of-00003.gguf \
+    --hc-package hc.gguf --input-f32 rows.f32 --output-f32 residual.f32
+```
+
+- `--hc-package` is the local [HC package](#hyper-connections-snrhc). It is never sent.
+- The input is that of `snr-ffn-client --input-f32`: 1 to 4096 rows of 2048 finite FP32 values.
+- The output holds the residual streams after block 0: for each row, 4 streams of 2048 FP32 values,
+  one after the other (32768 bytes), in the machine's byte order.
+- The output is a new file of mode 0600. An existing file is never overwritten. `snr_ssh.py`
+  publishes it only if the client and the remote worker both exit with status 0.
+- The worker backend is `cpu` by default, not `cuda` as in the QFF1 mode. `--rounds` and `--verify`
+  are refused.
+- The client waits up to 600 seconds for the hello: the worker loads its weights first.
+- The time of each step goes to stderr. `attention_cut` and `moe_cut` include the network and the
+  worker.
+
+The test runs the client and `snr_ssh.py` locally, with a synthetic HC package, a mock worker and a
+fake `ssh`:
+
+```bash
+cmake --build build-snr-block-client --target snr-block-client
+ctest --test-dir build-snr-block-client -R '^snr_block_client$' --output-on-failure --no-tests=error
+```
+
+It compares the requests (order, ids, bytes) and the output exactly. It also checks the refusal of
+malformed answers and disconnections, that nothing is published when the worker fails, and the
+command lines of the QFF1 mode. It covers neither the real worker, SSH and weights, nor the general
+hyper-connection formulas, which `snr_hc` checks.
+
 ## Reproducing the tests
 
 These are procedures, not results; recorded results are in
@@ -240,8 +286,9 @@ Still missing:
 
 - **The same path on CUDA.** It was not launched: only 443 MiB of GPU memory was free at the
   precheck, and no inference service was stopped to make room.
-- **Complete distributed block.** QFF1 covers only the shared-expert projections of block 0. It has
-  no normalization, residuals, attention, state or routed experts.
+- **Complete distributed block.** QFF1 covers only the shared-expert projections of block 0.
+  `snr-block-client` and `snr-block-server` cover the whole block, but no run of the two together,
+  with real weights, is recorded.
 - **Text generation.** The rows skip everything that precedes the FFN in the block. There is no
   output head, sampling or detokenization either.
 - **Confidentiality.** Keeping text and token IDs local does not stop a worker from inferring them

@@ -305,9 +305,10 @@ ctest --test-dir build-snr-moe -R '^snr_moe$' --output-on-failure --no-tests=err
 ## Block-0 worker and SNBK protocol
 
 `snr-block-server` runs `RecurrentStage` and `moe::Stage` for a client that keeps
-the text, the token IDs, the normalizations and the hyper-connections. **No client
-exists yet.** SNBK is not QFF1: the magic differs, and each protocol refuses the
-frames of the other.
+the text, the token IDs, the normalizations and the hyper-connections:
+[`snr-block-client`](../../../client/snr/README.md#block-0-client-snr-block-client).
+SNBK is not QFF1: the magic differs, and each protocol refuses the frames of the
+other.
 
 A frame is a 24-byte header, then the body. The integers are big-endian:
 
