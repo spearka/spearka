@@ -13,6 +13,7 @@ inference adapter: no program here generates text. Worker, tests and architectur
 | `snr-token-client` | Local tokenization and embedding lookup; no network code | Text on stdin | Only with `SNR_TOKENIZER_ROOT` |
 | `snrhc`, `snr-hc-test` | [Hyper-connections](#hyper-connections-snrhc) of one block: library and its test | Synthetic | On request, with `SNR_TOKENIZER_ROOT`; the test only in a standalone client build |
 | `snr-hc-verify` | [Checks `snrhc` on real weights](#real-weight-verification-snr-hc-verify) | Private weight package and local FP32 rows | On request, with `SNR_TOKENIZER_ROOT` |
+| `snr_ple`, `snr-ple-test` | [N-gram hash embedding](#n-gram-hash-embedding-snr_ple) of block 1: library and its test | Synthetic | On request, with `SNR_TOKENIZER_ROOT`; the test only in a standalone client build |
 | `snr-block-client` | [Block 0](#block-0-client-snr-block-client): local hyper-connections, remote attention and MoE | Private weight package and local FP32 rows | On request, with `SNR_TOKENIZER_ROOT` |
 
 `snr_ssh.py` connects a client to its remote worker over one SSH session: `snr-ffn-client` and
@@ -192,6 +193,61 @@ In the report, `normalized` is the L2 norm of the error divided by that of the r
 its tolerance, at most 1. `unrounded_ratio` is a control: the same ratio for a reference that does
 not round the activations. Above 1, the tolerance is strict enough to detect a missing rounding; at
 or below 1, it is not. `library_ms` is one call without warm-up, graph construction included.
+
+## N-gram hash embedding (snr_ple)
+
+`snr_ple` is a static library; no program uses it yet. `src/include/client/snr/ple.h` gives the PLE
+module, which the reference applies to the residual streams before the hyper-connections of block 1.
+It follows `set_input()`, `build_inp_ple()` and `build_ple()` of `qwen4exp.cpp`, on the local CPU and
+with the GGML of `SNR_TOKENIZER_ROOT`.
+
+```bash
+cmake -S src/client/snr -B build-snr-ple -DCMAKE_BUILD_TYPE=Release \
+  -DSNR_TOKENIZER_ROOT=/path/to/compatible/llama.cpp
+cmake --build build-snr-ple --target snr-ple-test
+ctest --test-dir build-snr-ple -R '^snr_ple$' --output-on-failure --no-tests=error
+```
+
+`PleStage::run` takes 1 to 512 consecutive tokens of one sequence and their residual streams:
+
+- The state holds the last two tokens, the last 9 inputs of the convolution and the next position.
+  Start with `reset()`. The given position must be the next one.
+- The state and the output change only if the whole run succeeds.
+- `placeholder` stands for a position without a token, such as a part of an image. It is hashed as
+  the image token, or as EOS if the package has none. Each position counts as one token: the
+  repeated positions of M-RoPE are not supported.
+
+`PleStage::create` maps a GGUF v3 package. **No program writes this package yet.** It holds the
+following tensors and no other one, with GGML dimensions, fastest first:
+
+| Tensor | Dimensions | Type |
+|---|---|---|
+| `per_layer_token_embd.weight` | 128 × 160003584 | F32 or IQ4_NL |
+| `per_layer_token_embd.scale` (optional) | 1 | F32 |
+| `blk.1.ple_key.weight` | 2048 × 8192 | F32, BF16 or Q8_0 |
+| `blk.1.ple_value.weight` | 2048 × 2048 | F32, BF16 or Q8_0 |
+| `blk.1.ple_norm_key.weight`, `ple_norm_query`, `ple_norm_conv` | 8192, or 2048 × 4 | F32 |
+| `blk.1.ple_conv1d.weight` | 4 × 8192, or 4 × 1 × 8192 | F32 or BF16 |
+
+The metadata are:
+
+- `snr.ple_package.version` (uint32, 1) and `snr.ple_package.layer` (uint32, the block).
+- Copied from the model: `general.architecture`, `qwen4exp.embedding_length`,
+  `qwen4exp.embedding_length_per_layer_input`, `qwen4exp.hyper_connection.count`,
+  `qwen4exp.attention.layer_norm_rms_epsilon`, and the `qwen4exp.ple.*` fields `layers`,
+  `ngram_size`, `heads_per_ngram`, `conv_kernel`, `eos_token_id`, `image_token_id` (optional),
+  `layer_multipliers`, `head_offsets` and `head_vocab_sizes`. The last three are uint64 arrays.
+
+The table takes 11.5 GB, so it is never read completely. `create` checks its type, dimensions and
+span; each run checks and reads only its 16 rows per token. Invalid values in other rows are
+therefore not detected. Do not truncate or modify the package while it is open: reading a missing
+page of a mapped file kills the process.
+
+The test compares the row indices exactly, and the streams with scalar formulas written without GGML,
+within 2e-5 plus the effect of an uncertain BF16 rounding. It uses F32 weights, then IQ4_NL, Q8_0 and
+BF16 ones, in one run, in chunks and token by token. It also checks the refusal of invalid metadata,
+tensors, truncated files, inputs and states. It covers neither the real weights nor a comparison with
+a run of the original graph.
 
 ## Block-0 client (snr-block-client)
 

@@ -73,6 +73,15 @@ if(SNR_TOKENIZER_ROOT)
     BUILD_RPATH "${SNR_TOKENIZER_ROOT}/build/bin")
   target_link_libraries(snr-hc-verify PRIVATE snrhc)
 
+  # The n-gram hash embedding, on the same GGML.
+  add_library(snr_ple STATIC EXCLUDE_FROM_ALL ple.cpp)
+  target_compile_features(snr_ple PUBLIC cxx_std_20)
+  target_compile_options(snr_ple PRIVATE -Wall -Wextra)
+  target_include_directories(snr_ple PUBLIC
+    "${CMAKE_CURRENT_LIST_DIR}/../../include" "${SNR_TOKENIZER_ROOT}/ggml/include")
+  target_link_libraries(snr_ple PUBLIC snrffnprotocol ${SNR_TOKENIZER_GGML_CPU_LIBRARY}
+    ${SNR_TOKENIZER_GGML_LIBRARY})
+
   # Built on request only, like the block-0 worker it talks to.
   add_executable(snr-block-client EXCLUDE_FROM_ALL block_client.cpp)
   target_compile_options(snr-block-client PRIVATE -Wall -Wextra)
@@ -101,5 +110,13 @@ if(SNR_TOKENIZER_ROOT)
     target_link_libraries(snr-hc-test PRIVATE snrhc)
     add_test(NAME snr_hc COMMAND snr-hc-test)
     set_tests_properties(snr_hc PROPERTIES TIMEOUT 30)
+    add_executable(snr-ple-test EXCLUDE_FROM_ALL tests/ple_test.cpp)
+    target_compile_options(snr-ple-test PRIVATE -Wall -Wextra)
+    target_link_options(snr-ple-test PRIVATE -Wl,--disable-new-dtags)
+    set_target_properties(snr-ple-test PROPERTIES
+      BUILD_RPATH "${SNR_TOKENIZER_ROOT}/build/bin")
+    target_link_libraries(snr-ple-test PRIVATE snr_ple)
+    add_test(NAME snr_ple COMMAND snr-ple-test)
+    set_tests_properties(snr_ple PROPERTIES TIMEOUT 60)
   endif()
 endif()
