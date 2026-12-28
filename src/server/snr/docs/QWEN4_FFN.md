@@ -192,6 +192,36 @@ ctest --test-dir build-snr-hc-export -R '^snr_hc_export$' --output-on-failure --
 To build only the exporter, use `--target snr-hc-export`; `SNR_TOKENIZER_ROOT` is
 then not needed.
 
+## Linear-attention input stage
+
+`snrlinear` is an experimental static library, not yet used by a program. It
+follows the start of `build_layer_attn_linear()` of `qwen4exp.cpp` for block 0
+and one sequence:
+
+- the QKV, `z`, `beta` and `alpha` projections, with merged or separate weights;
+- `sigmoid(beta)`, and the gate `softplus(alpha + ssm_dt) * ssm_a`;
+- the causal convolution of QKV, then SiLU. The caller owns the state: the last
+  `kernel - 1` projected rows.
+
+The projections are F32, BF16 or Q8_0, the other weights F32. Non-finite
+weights, inputs, states and results are refused, and a failed run does not
+advance the sequence.
+
+**Not implemented:** the L2 norm of Q and K, the recurrent delta attention and
+its state, the gated norm with `z`, the output projection, multiple sequences
+and state replay. The outputs are therefore not those of the attention layer.
+
+The test compares small synthetic F32 models with scalar formulas, as one run
+and in chunks. It covers neither BF16 and Q8_0, nor split files, CUDA or the
+real weights.
+
+```sh
+cmake -S src/server/snr -B build-snr-linear -DCMAKE_BUILD_TYPE=Release \
+    -DGGML_SOURCE_DIR="$PWD/llama.cpp-next/ggml" -DSNR_LINEAR_ATTN=ON
+cmake --build build-snr-linear --target snr-linear-attn-test -j4
+ctest --test-dir build-snr-linear -R '^snr_linear_attn$' --output-on-failure --no-tests=error
+```
+
 ## Observed laptop–REDS dataflow, 2026-12-28
 
 Local text to local embeddings on the laptop, then QFF1 to the REDS worker and

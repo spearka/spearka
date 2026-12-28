@@ -1,0 +1,586 @@
+/* SPDX-License-Identifier: Apache-2.0 */
+/* Copyright (c) 2026 REDS Institute (HEIG-VD), Author: daniel.rossier@heig-vd.ch */
+/* Linear-attention input stage, following build_layer_attn_linear() of qwen4exp.cpp. */
+
+#include <server/snr/linear_attn.h>
+
+#include <ggml-alloc.h>
+
+#include <sys/stat.h>
+#include <unistd.h>
+#include <cerrno>
+#include <cmath>
+
+namespace snr::linear {
+
+/* The order of WeightId. ssm_a has no suffix and ssm_dt is a bias. */
+
+static const char *const weight_names[weight_count] = {
+	"blk.0.attn_qkv_gate.weight",
+	"blk.0.attn_qkv.weight",
+	"blk.0.attn_gate.weight",
+	"blk.0.ssm_beta_alpha.weight",
+	"blk.0.ssm_beta.weight",
+	"blk.0.ssm_alpha.weight",
+	"blk.0.ssm_conv1d.weight",
+	"blk.0.ssm_dt.bias",
+	"blk.0.ssm_a"
+};
+
+/** @brief One weight read from a shard, empty until it is found. */
+
+struct HostWeight {
+	ggml_type type;
+	int64_t input;
+	int64_t output;
+	std::vector<uint8_t> bytes;
+};
+
+/** @brief Progress of the loading across the shards. */
+
+struct Loader {
+	HostWeight weights[weight_count];
+	int64_t declared;
+	int64_t total;
+};
+
+/** @brief Reads a bounded, non-zero dimension. @exception ValueError if it is invalid. */
+
+static int linear_dimension(const gguf_context *meta, const char *key, int64_t maximum,
+			    int64_t *value)
+{
+	int64_t id;
+
+	id = gguf_find_key(meta, key);
+	if (id < 0 || gguf_get_kv_type(meta, id) != GGUF_TYPE_UINT32)
+		return SP_RAISE_INT(&ValueError, "missing or mistyped metadata: %s", key);
+
+	*value = gguf_get_val_u32(meta, id);
+	if (!*value || *value > maximum)
+		return SP_RAISE_INT(&ValueError, "unsupported dimension: %s", key);
+
+	return 0;
+}
+
+/**
+ * @brief Checks the model identity and gets the dimensions from the first shard.
+ * @return 0 on success, -1 with pending error.
+ * @exception ValueError if a field is missing or not supported.
+ */
+
+static int linear_metadata(InputStage *self, const gguf_context *meta)
+{
+	const char *const layers = "qwen4exp.attention.recurrent_layers";
+	int64_t id, inner;
+
+	id = gguf_find_key(meta, "general.architecture");
+	if (id < 0 || gguf_get_kv_type(meta, id) != GGUF_TYPE_STRING ||
+	    strcmp(gguf_get_val_str(meta, id), "qwen4exp"))
+		return SP_RAISE_INT(&ValueError, "expected qwen4exp");
+
+	if (linear_dimension(meta, "qwen4exp.embedding_length", max_hidden, &self->hidden) < 0 ||
+	    linear_dimension(meta, "qwen4exp.ssm.state_size", max_head_dim, &self->head_dim) < 0 ||
+	    linear_dimension(meta, "qwen4exp.ssm.group_count", max_key_heads,
+			     &self->key_heads) < 0 ||
+	    linear_dimension(meta, "qwen4exp.ssm.time_step_rank", max_value_heads,
+			     &self->value_heads) < 0 ||
+	    linear_dimension(meta, "qwen4exp.ssm.conv_kernel", max_kernel, &self->kernel) < 0 ||
+	    linear_dimension(meta, "qwen4exp.ssm.inner_size", max_head_dim * max_value_heads,
+			     &inner) < 0)
+		return -1;
+
+	/* The recurrent attention broadcasts each key head to its value heads. */
+
+	if (self->kernel < 2 || inner != self->value_dim() || self->value_heads % self->key_heads)
+		return SP_RAISE_INT(&ValueError, "inconsistent linear-attention dimensions");
+
+	id = gguf_find_key(meta, layers);
+	if (id < 0 || gguf_get_kv_type(meta, id) != GGUF_TYPE_ARRAY ||
+	    gguf_get_arr_type(meta, id) != GGUF_TYPE_BOOL || !gguf_get_arr_n(meta, id))
+		return SP_RAISE_INT(&ValueError, "missing or mistyped metadata: %s", layers);
+	if (!static_cast<const int8_t *>(gguf_get_arr_data(meta, id))[0])
+		return SP_RAISE_INT(&ValueError, "block 0 is not a linear-attention block");
+
+	return 0;
+}
+
+/**
+ * @brief Checks the position of a shard in the split. A single file may be unsplit.
+ * @return 0 on success, -1 with pending error.
+ * @exception ValueError if the shards are incomplete, reordered or inconsistent.
+ */
+
+static int linear_split(Loader *loader, const gguf_context *meta, size_t index, size_t count)
+{
+	int64_t field, declared;
+
+	field = gguf_find_key(meta, "split.count");
+	if (field < 0 && count == 1) {
+		loader->declared = gguf_get_n_tensors(meta);
+		return 0;
+	}
+	if (field < 0 || gguf_get_kv_type(meta, field) != GGUF_TYPE_UINT16 ||
+	    gguf_get_val_u16(meta, field) != count)
+		return SP_RAISE_INT(&ValueError, "incorrect split count");
+
+	field = gguf_find_key(meta, "split.no");
+	if (field < 0 || gguf_get_kv_type(meta, field) != GGUF_TYPE_UINT16 ||
+	    gguf_get_val_u16(meta, field) != index)
+		return SP_RAISE_INT(&ValueError, "incorrect split order");
+
+	field = gguf_find_key(meta, "split.tensors.count");
+	if (field < 0 || gguf_get_kv_type(meta, field) != GGUF_TYPE_INT32)
+		return SP_RAISE_INT(&ValueError, "invalid split tensor count");
+	declared = gguf_get_val_i32(meta, field);
+	if (!index)
+		loader->declared = declared;
+	if (declared <= 0 || declared != loader->declared)
+		return SP_RAISE_INT(&ValueError, "inconsistent split tensor count");
+
+	return 0;
+}
+
+/** @brief Tells whether a weight has the dimensions and a type the graph accepts. */
+
+static bool linear_matches(const InputStage *self, int id, const ggml_tensor *tensor)
+{
+	const int64_t heads = self->value_heads;
+	int64_t input = self->hidden, output = 1;
+	bool matrix = true;
+
+	switch (id) {
+
+	case weight_qkvz:
+		output = self->channels() + self->value_dim();
+		break;
+
+	case weight_qkv:
+		output = self->channels();
+		break;
+
+	case weight_z:
+		output = self->value_dim();
+		break;
+
+	case weight_beta_alpha:
+		output = 2 * heads;
+		break;
+
+	case weight_beta:
+	case weight_alpha:
+		output = heads;
+		break;
+
+	case weight_conv:
+		input = self->kernel;
+		output = self->channels();
+		matrix = false;
+		break;
+
+	default:
+		input = heads;
+		matrix = false;
+		break;
+	}
+
+	if (tensor->ne[0] != input || tensor->ne[1] != output ||
+	    ggml_nelements(tensor) != input * output)
+		return false;
+
+	/* The convolution kernel of GGML reads its weights as FP32 without a check. */
+
+	return tensor->type == GGML_TYPE_F32 ||
+	       (matrix && (tensor->type == GGML_TYPE_BF16 || tensor->type == GGML_TYPE_Q8_0));
+}
+
+/**
+ * @brief Checks one selected weight, then reads its bytes.
+ * @return 0 on success, -1 with pending error.
+ * @exception ValueError if the weight is duplicate, incompatible or truncated.
+ * @exception OSError if it cannot be read.
+ */
+
+static int linear_read(const InputStage *self, Loader *loader, int id, FILE *file,
+		       uint64_t file_size, const gguf_context *meta, int64_t index,
+		       const ggml_tensor *tensor)
+{
+	const char *name = weight_names[id];
+	HostWeight *weight = &loader->weights[id];
+	uint64_t data, offset, bytes, got = 0;
+	ssize_t rc;
+
+	if (!weight->bytes.empty())
+		return SP_RAISE_INT(&ValueError, "duplicate tensor: %s", name);
+	if (!tensor || !linear_matches(self, id, tensor))
+		return SP_RAISE_INT(&ValueError, "tensor shape/type mismatch: %s", name);
+
+	data = gguf_get_data_offset(meta);
+	offset = gguf_get_tensor_offset(meta, index);
+	bytes = ggml_nbytes(tensor);
+	if (bytes != gguf_get_tensor_size(meta, index) || data > file_size ||
+	    offset > file_size - data || bytes > file_size - data - offset)
+		return SP_RAISE_INT(&ValueError, "truncated tensor: %s", name);
+
+	weight->type = tensor->type;
+	weight->input = tensor->ne[0];
+	weight->output = tensor->ne[1];
+	weight->bytes.resize(bytes);
+	while (got < bytes) {
+		rc = pread(fileno(file), weight->bytes.data() + got, bytes - got,
+			   static_cast<off_t>(data + offset + got));
+		if (rc < 0 && errno == EINTR)
+			continue;
+		if (rc <= 0)
+			return SP_RAISE_INT(&OSError, "cannot read tensor: %s", name);
+
+		got += static_cast<uint64_t>(rc);
+	}
+	if (!ggml_validate_row_data(weight->type, weight->bytes.data(), bytes))
+		return SP_RAISE_INT(&ValueError, "invalid values in %s", name);
+
+	fprintf(stderr, "loaded %s %s %lldx%lld bytes=%llu\n", name, ggml_type_name(weight->type),
+		static_cast<long long>(weight->input), static_cast<long long>(weight->output),
+		static_cast<unsigned long long>(bytes));
+
+	return 0;
+}
+
+/**
+ * @brief Checks one opened shard and reads the selected weights it holds.
+ * @return 0 on success, -1 with pending error.
+ * @exception ValueError if the shard does not belong to a compatible model.
+ * @exception OSError if a weight cannot be read.
+ */
+
+static int linear_tensors(InputStage *self, Loader *loader, FILE *file, uint64_t file_size,
+			  const gguf_context *meta, ggml_context *ctx, size_t index, size_t count)
+{
+	int64_t tensor;
+	int id;
+
+	if (gguf_get_version(meta) != 3)
+		return SP_RAISE_INT(&ValueError, "expected GGUF v3");
+	if (linear_split(loader, meta, index, count) < 0)
+		return -1;
+	if (!index && linear_metadata(self, meta) < 0)
+		return -1;
+
+	for (id = 0; id < weight_count; id++) {
+		tensor = gguf_find_tensor(meta, weight_names[id]);
+		if (tensor < 0)
+			continue;
+		if (linear_read(self, loader, id, file, file_size, meta, tensor,
+				ggml_get_tensor(ctx, weight_names[id])) < 0)
+			return -1;
+	}
+	loader->total += gguf_get_n_tensors(meta);
+
+	return 0;
+}
+
+/**
+ * @brief Opens one shard, without reading its other weights, and processes it.
+ * @return 0 on success, -1 with pending error.
+ * @exception ValueError if the file is not a GGUF shard of a compatible model.
+ * @exception OSError if the file cannot be read.
+ */
+
+static int linear_shard(InputStage *self, Loader *loader, const char *path, size_t index,
+			size_t count)
+{
+	FILE *file;
+	struct stat st;
+	gguf_context *meta;
+	ggml_context *ctx = NULL;
+	gguf_init_params params = {true, &ctx};
+	int rc;
+
+	file = fopen(path, "rb");
+	if (!file)
+		return SP_RAISE_INT(&OSError, "cannot open model shard: %s", path);
+	if (fstat(fileno(file), &st) || !S_ISREG(st.st_mode)) {
+		fclose(file);
+		return SP_RAISE_INT(&ValueError, "model shard is not a regular file: %s", path);
+	}
+
+	meta = gguf_init_from_file_ptr(file, params);
+	if (meta && ctx)
+		rc = linear_tensors(self, loader, file, static_cast<uint64_t>(st.st_size), meta,
+				    ctx, index, count);
+	else
+		rc = SP_RAISE_INT(&ValueError, "invalid GGUF shard: %s", path);
+
+	if (meta)
+		gguf_free(meta);
+	if (ctx)
+		ggml_free(ctx);
+	fclose(file);
+
+	return rc;
+}
+
+/**
+ * @brief Checks that one projection pair is merged or separate, complete and not both.
+ * @return 0 on success, -1 with pending ValueError.
+ */
+
+static int linear_pair(const Loader *loader, int merged, int first, int second)
+{
+	const bool has_merged = !loader->weights[merged].bytes.empty();
+	const bool has_first = !loader->weights[first].bytes.empty();
+	const bool has_second = !loader->weights[second].bytes.empty();
+
+	if (has_merged && (has_first || has_second))
+		return SP_RAISE_INT(&ValueError, "both merged and separate weights: %s",
+				    weight_names[merged]);
+	if (!has_merged && (!has_first || !has_second))
+		return SP_RAISE_INT(&ValueError, "missing weight: %s, or %s and %s",
+				    weight_names[merged], weight_names[first],
+				    weight_names[second]);
+
+	return 0;
+}
+
+int64_t InputStage::channels(void) const
+{
+	return head_dim * (2 * key_heads + value_heads);
+}
+
+int64_t InputStage::value_dim(void) const
+{
+	return head_dim * value_heads;
+}
+
+int InputStage::create(InputStage *self, ggml_backend_t backend,
+		       const std::vector<std::string> &paths)
+{
+	Loader loader = {};
+	ggml_init_params params = {weight_count * ggml_tensor_overhead(), NULL, true};
+	size_t i;
+	int id;
+
+	if (!backend || paths.empty() || paths.size() > 32)
+		return SP_RAISE_INT(&ValueError, "provide a backend and the ordered GGUF shards");
+
+	for (i = 0; i < paths.size(); i++)
+		if (linear_shard(self, &loader, paths[i].c_str(), i, paths.size()) < 0)
+			return -1;
+
+	if (loader.total != loader.declared)
+		return SP_RAISE_INT(&ValueError, "incomplete GGUF split");
+	if (linear_pair(&loader, weight_qkvz, weight_qkv, weight_z) < 0 ||
+	    linear_pair(&loader, weight_beta_alpha, weight_beta, weight_alpha) < 0)
+		return -1;
+	for (id = weight_conv; id < weight_count; id++)
+		if (loader.weights[id].bytes.empty())
+			return SP_RAISE_INT(&ValueError, "missing weight: %s", weight_names[id]);
+
+	self->backend = backend;
+	self->ctx = ggml_init(params);
+	if (!self->ctx)
+		return SP_RAISE_INT(&RuntimeError, "cannot allocate the weight context");
+
+	for (id = 0; id < weight_count; id++) {
+		const HostWeight &weight = loader.weights[id];
+
+		if (weight.bytes.empty())
+			continue;
+		self->weights[id] = ggml_new_tensor_2d(self->ctx, weight.type, weight.input,
+						       weight.output);
+		ggml_set_name(self->weights[id], weight_names[id]);
+	}
+
+	self->buffer = ggml_backend_alloc_ctx_tensors(self->ctx, backend);
+	if (!self->buffer)
+		return SP_RAISE_INT(&RuntimeError, "cannot allocate the weights");
+	for (id = 0; id < weight_count; id++)
+		if (self->weights[id])
+			ggml_backend_tensor_set(self->weights[id], loader.weights[id].bytes.data(),
+						0, loader.weights[id].bytes.size());
+
+	return 0;
+}
+
+void InputStage::close(void)
+{
+	if (buffer)
+		ggml_backend_buffer_free(buffer);
+	if (ctx)
+		ggml_free(ctx);
+
+	buffer = NULL;
+	ctx = NULL;
+}
+
+void InputStage::reset(SequenceState *state) const
+{
+	state->history.assign(static_cast<size_t>((kernel - 1) * channels()), 0.0f);
+	state->tokens = 0;
+}
+
+/**
+ * @brief Adds a pair of projections that read the same input.
+ *
+ * The halves of a merged product are strided views: they are made contiguous
+ * because the caller reads them back or gives them to unary operations.
+ */
+
+static void linear_project(ggml_context *run, ggml_tensor *input, ggml_tensor *merged,
+			   ggml_tensor *separate_first, ggml_tensor *separate_second,
+			   int64_t first_rows, ggml_tensor **first, ggml_tensor **second)
+{
+	ggml_tensor *both;
+
+	if (!merged) {
+		*first = ggml_mul_mat(run, separate_first, input);
+		*second = ggml_mul_mat(run, separate_second, input);
+		return;
+	}
+
+	both = ggml_mul_mat(run, merged, input);
+	*first = ggml_cont(run, ggml_view_2d(run, both, first_rows, both->ne[1], both->nb[1], 0));
+	*second = ggml_cont(run, ggml_view_2d(run, both, both->ne[0] - first_rows, both->ne[1],
+					      both->nb[1], ggml_row_size(both->type, first_rows)));
+}
+
+InputTensors InputStage::build(ggml_context *run, ggml_tensor *input, ggml_tensor *history) const
+{
+	ggml_tensor *qkv, *beta, *alpha, *window;
+	InputTensors out;
+
+	linear_project(run, input, weights[weight_qkvz], weights[weight_qkv], weights[weight_z],
+		       channels(), &qkv, &out.z);
+	linear_project(run, input, weights[weight_beta_alpha], weights[weight_beta],
+		       weights[weight_alpha], value_heads, &beta, &alpha);
+
+	out.beta = ggml_sigmoid(run, beta);
+
+	/* The converter already stores ssm_a as -exp(A_log). */
+
+	out.gate = ggml_mul(run, ggml_softplus(run, ggml_add(run, alpha, weights[weight_dt])),
+			    weights[weight_a]);
+
+	/* Time is the first dimension of the window: [kernel - 1 + tokens, channels]. */
+
+	window = ggml_concat(run, history, ggml_cont(run, ggml_transpose(run, qkv)), 0);
+	out.qkv = ggml_silu(run, ggml_ssm_conv(run, window, weights[weight_conv]));
+	out.history = ggml_cont(run, ggml_view_2d(run, window, kernel - 1, channels(),
+						  window->nb[1],
+						  ggml_row_size(window->type, input->ne[1])));
+
+	return out;
+}
+
+/** @brief Tells whether all the values are finite. */
+
+static bool linear_finite(const std::vector<float> &values)
+{
+	for (float value : values)
+		if (!std::isfinite(value))
+			return false;
+
+	return true;
+}
+
+/** @brief Copies a contiguous result. @exception ValueError if a value is not finite. */
+
+static int linear_output(const ggml_tensor *tensor, std::vector<float> *values)
+{
+	values->resize(static_cast<size_t>(ggml_nelements(tensor)));
+	ggml_backend_tensor_get(tensor, values->data(), 0, ggml_nbytes(tensor));
+	if (!linear_finite(*values))
+		return SP_RAISE_INT(&ValueError, "non-finite linear-attention result");
+
+	return 0;
+}
+
+/**
+ * @brief Allocates, checks and executes the graph of one run.
+ * @return 0 on success, -1 with pending error.
+ * @exception ValueError if a result is not finite.
+ * @exception RuntimeError if the backend lacks an operation or fails.
+ */
+
+int InputStage::compute(ggml_context *run, const std::vector<float> &input, SequenceState *state,
+			InputResult *out) const
+{
+	const int64_t tokens = static_cast<int64_t>(input.size()) / hidden;
+	ggml_tensor *rows, *history;
+	ggml_backend_buffer_t memory;
+	ggml_cgraph *graph;
+	InputTensors result;
+	std::vector<float> next;
+	int i, rc = 0;
+
+	rows = ggml_new_tensor_2d(run, GGML_TYPE_F32, hidden, tokens);
+	history = ggml_new_tensor_2d(run, GGML_TYPE_F32, kernel - 1, channels());
+	result = build(run, rows, history);
+
+	graph = ggml_new_graph(run);
+	for (ggml_tensor *tensor : {result.qkv, result.z, result.beta, result.gate, result.history})
+		ggml_build_forward_expand(graph, tensor);
+
+	memory = ggml_backend_alloc_ctx_tensors(run, backend);
+	if (!memory)
+		return SP_RAISE_INT(&RuntimeError, "cannot allocate the linear-attention graph");
+
+	for (i = 0; !rc && i < ggml_graph_n_nodes(graph); i++)
+		if (!ggml_backend_supports_op(backend, ggml_graph_node(graph, i)))
+			rc = SP_RAISE_INT(&RuntimeError, "operation not supported by the backend: %s",
+					  ggml_op_desc(ggml_graph_node(graph, i)));
+
+	if (!rc) {
+		ggml_backend_tensor_set(rows, input.data(), 0, ggml_nbytes(rows));
+		ggml_backend_tensor_set(history, state->history.data(), 0, ggml_nbytes(history));
+		if (ggml_backend_graph_compute(backend, graph) != GGML_STATUS_SUCCESS)
+			rc = SP_RAISE_INT(&RuntimeError, "linear-attention graph failed");
+	}
+
+	if (!rc && (linear_output(result.qkv, &out->qkv) < 0 ||
+		    linear_output(result.z, &out->z) < 0 ||
+		    linear_output(result.beta, &out->beta) < 0 ||
+		    linear_output(result.gate, &out->gate) < 0 ||
+		    linear_output(result.history, &next) < 0))
+		rc = -1;
+
+	/* Only a complete run advances the sequence. */
+
+	if (!rc) {
+		state->history.swap(next);
+		state->tokens += tokens;
+	}
+
+	ggml_backend_buffer_free(memory);
+
+	return rc;
+}
+
+int InputStage::run(const std::vector<float> &input, SequenceState *state, InputResult *out) const
+{
+	const size_t width = static_cast<size_t>(hidden);
+	ggml_init_params params = {32 * ggml_tensor_overhead() + ggml_graph_overhead(), NULL, true};
+	ggml_context *run_ctx;
+	int rc;
+
+	if (!buffer)
+		return SP_RAISE_INT(&ValueError, "the linear-attention weights are not loaded");
+	if (input.empty() || input.size() % width ||
+	    input.size() / width > static_cast<size_t>(max_tokens))
+		return SP_RAISE_INT(&ValueError, "input must hold 1 to %d complete tokens",
+				    static_cast<int>(max_tokens));
+	if (state->history.size() != static_cast<size_t>((kernel - 1) * channels()))
+		return SP_RAISE_INT(&ValueError, "sequence state does not match the model");
+	if (!linear_finite(input) || !linear_finite(state->history))
+		return SP_RAISE_INT(&ValueError, "non-finite input or sequence state");
+
+	run_ctx = ggml_init(params);
+	if (!run_ctx)
+		return SP_RAISE_INT(&RuntimeError, "cannot allocate the graph context");
+
+	rc = compute(run_ctx, input, state, out);
+	ggml_free(run_ctx);
+
+	return rc;
+}
+
+}

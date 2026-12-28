@@ -95,3 +95,21 @@ if(TARGET snrhc AND SNR_BUILD_TESTS AND (CMAKE_SOURCE_DIR STREQUAL CMAKE_CURRENT
   add_test(NAME snr_hc_export COMMAND snr-hc-export-test "$<TARGET_FILE:snr-hc-export>")
   set_tests_properties(snr_hc_export PROPERTIES TIMEOUT 30)
 endif()
+
+# No program uses this stage yet, so the default build and tests leave it out.
+option(SNR_LINEAR_ATTN "Build the experimental linear-attention input stage" OFF)
+if(SNR_LINEAR_ATTN)
+  add_library(snrlinear STATIC linear_attn.cpp)
+  target_compile_features(snrlinear PUBLIC cxx_std_20)
+  target_compile_options(snrlinear PRIVATE -Wall -Wextra -Wno-unused-parameter)
+  target_include_directories(snrlinear PUBLIC "${CMAKE_CURRENT_LIST_DIR}/../../include")
+  target_link_libraries(snrlinear PUBLIC ggml snrffnprotocol)
+
+  if(SNR_BUILD_TESTS AND (CMAKE_SOURCE_DIR STREQUAL CMAKE_CURRENT_SOURCE_DIR OR SPEARKA_BUILD_TESTS))
+    add_executable(snr-linear-attn-test tests/linear_attn_test.cpp)
+    target_compile_options(snr-linear-attn-test PRIVATE -Wall -Wextra -Wno-unused-parameter)
+    target_link_libraries(snr-linear-attn-test PRIVATE snrlinear)
+    add_test(NAME snr_linear_attn COMMAND snr-linear-attn-test)
+    set_tests_properties(snr_linear_attn PROPERTIES TIMEOUT 30)
+  endif()
+endif()

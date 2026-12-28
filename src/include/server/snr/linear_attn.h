@@ -1,0 +1,155 @@
+/* SPDX-License-Identifier: Apache-2.0 */
+/* Copyright (c) 2026 REDS Institute (HEIG-VD), Author: daniel.rossier@heig-vd.ch */
+/* Input stage of the Qwen4exp block-0 linear attention: projections and causal convolution. */
+
+#ifndef SNR_LINEAR_ATTN_H
+#define SNR_LINEAR_ATTN_H
+
+#include <common/sp_core.h>
+
+#include <ggml.h>
+#include <ggml-backend.h>
+#include <gguf.h>
+
+#include <string>
+#include <vector>
+
+namespace snr::linear {
+
+/* The dimensions of the reference model. A smaller model is only a fixture. */
+
+constexpr int64_t max_hidden = 2048;
+constexpr int64_t max_head_dim = 128;
+constexpr int64_t max_key_heads = 16;
+constexpr int64_t max_value_heads = 32;
+constexpr int64_t max_kernel = 4;
+constexpr int64_t max_tokens = 512;
+
+/** @brief The selected weights. The merged and the separate forms exclude each other. */
+
+enum WeightId {
+	weight_qkvz,
+	weight_qkv,
+	weight_z,
+	weight_beta_alpha,
+	weight_beta,
+	weight_alpha,
+	weight_conv,
+	weight_dt,
+	weight_a,
+	weight_count
+};
+
+/**
+ * @brief Convolution state of one sequence, owned by the caller.
+ *
+ * The history holds the last kernel - 1 projected QKV rows, before the
+ * convolution, as [kernel - 1, channels] with the oldest token first.
+ */
+
+struct SequenceState {
+	std::vector<float> history;
+	int64_t tokens;
+};
+
+/** @brief The graph tensors of the stage. */
+
+struct InputTensors {
+	ggml_tensor *qkv;
+	ggml_tensor *z;
+	ggml_tensor *beta;
+	ggml_tensor *gate;
+	ggml_tensor *history;
+};
+
+/**
+ * @brief The values of the stage, one row per token.
+ *
+ * A qkv row holds Q, K (head_dim * key_heads each), then V (head_dim *
+ * value_heads), after the convolution and SiLU, before the L2 norm of Q and K.
+ */
+
+struct InputResult {
+	std::vector<float> qkv;
+	std::vector<float> z;
+	std::vector<float> beta;
+	std::vector<float> gate;
+};
+
+/** @brief Projections and causal convolution that feed the recurrent attention. */
+
+class InputStage
+{
+	ggml_backend_t backend;
+	ggml_context *ctx;
+	ggml_backend_buffer_t buffer;
+	ggml_tensor *weights[weight_count];
+
+	int compute(ggml_context *run, const std::vector<float> &input, SequenceState *state,
+		    InputResult *out) const;
+
+public:
+	int64_t hidden;
+	int64_t head_dim;
+	int64_t key_heads;
+	int64_t value_heads;
+	int64_t kernel;
+
+	/** @brief Gives the width of a qkv row. */
+
+	int64_t channels(void) const;
+
+	/** @brief Gives the width of a z row. */
+
+	int64_t value_dim(void) const;
+
+	/**
+	 * @brief Loads only the weights of this stage from the ordered GGUF shards.
+	 *
+	 * @param self     Zeroed object; call close() even on failure.
+	 * @param backend  Backend that holds the weights; it must outlive the object.
+	 * @param paths    All the shards, in order.
+	 * @return 0 on success, -1 with pending error.
+	 * @exception ValueError if the metadata, a shape or a type is not supported.
+	 * @exception OSError if a shard cannot be read.
+	 * @exception RuntimeError if GGML cannot allocate the weights.
+	 */
+
+	static int create(InputStage *self, ggml_backend_t backend,
+			  const std::vector<std::string> &paths);
+
+	/** @brief Releases the memory owned by GGML, not the backend. */
+
+	void close(void);
+
+	/** @brief Starts a sequence: the convolution sees zeros before the first token. */
+
+	void reset(SequenceState *state) const;
+
+	/**
+	 * @brief Adds the stage to a caller's graph, for one sequence.
+	 *
+	 * @param run      Context of the graph.
+	 * @param input    Mixed block input, [hidden, tokens].
+	 * @param history  Previous rows, [kernel - 1, channels].
+	 */
+
+	InputTensors build(ggml_context *run, ggml_tensor *input, ggml_tensor *history) const;
+
+	/**
+	 * @brief Runs the stage on consecutive tokens and advances the sequence.
+	 *
+	 * @param input  Mixed block input, native FP32 rows of hidden values.
+	 * @param state  State from reset() or from the previous call; unchanged on failure.
+	 * @param out    Receives the values; do not use it on failure.
+	 * @return 0 on success, -1 with pending error.
+	 * @exception ValueError if a size or a value is invalid.
+	 * @exception RuntimeError if the backend lacks an operation or fails.
+	 */
+
+	int run(const std::vector<float> &input, SequenceState *state, InputResult *out) const;
+};
+
+}
+
+#endif
