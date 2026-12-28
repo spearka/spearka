@@ -2103,7 +2103,11 @@ start_host_session() {
     HOST_SESSION_DIR="$(mktemp -d "$base/XXXXXX")" || die "--host-session: no directory in $base"
     add_exit_cleanup host_session_cleanup
 
-    setsid "$program" --auto --container "$HOST_SESSION_DIR" \
+    # What spearka-connect --host-session of the container needs, once run here.
+
+    SPEARKA_STATE_DIR="$STATE" SPEARKA_SOURCE="$SOURCE" SPEARKA_LAUNCH_ROOT="$PWD" \
+        SPEARKA_SESSION_SOCKET="$HOST_SESSION_DIR/host.sock" \
+        setsid "$program" --auto --container "$HOST_SESSION_DIR" \
         </dev/null >"$HOST_SESSION_DIR/log" 2>&1 &
     HOST_SESSION_PID=$!
     for ((tries = 0; tries < 50; tries++)); do

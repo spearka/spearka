@@ -22,6 +22,8 @@ set -eu
 die() { echo "REFUSED: $*"; exit 1; }
 BINDS=()
 ENVS=()
+STATE=/a/state
+SOURCE=/a/checkout
 BODY
     sed -n '/^add_exit_cleanup() {$/,/^}$/p' "$launcher"
     sed -n '/^HOST_SESSION_DIR=""$/,/^start_host_session$/p' "$launcher"
@@ -65,6 +67,7 @@ grep -q 'REFUSED:.*install-maintenance.sh' "$tmp/out" || fail "no advice: $(cat 
 cat > "$home/.local/bin/spearka-session" <<'EOS'
 #!/bin/bash
 echo "$*" > "$HOME/arguments"
+echo "$SPEARKA_STATE_DIR $SPEARKA_SOURCE $SPEARKA_SESSION_SOCKET" > "$HOME/environment"
 echo "listening on $3/host.sock"
 exec sleep 60
 EOS
@@ -72,6 +75,8 @@ chmod +x "$home/.local/bin/spearka-session"
 run_launcher 1 || fail "the host was not started: $(cat "$tmp/out")"
 dir="$(value DIR)"
 [ "$(cat "$home/arguments")" = "--auto --container $dir" ] || fail "arguments: $(cat "$home/arguments")"
+[ "$(cat "$home/environment")" = "/a/state /a/checkout $dir/host.sock" ] ||
+    fail "environment of the host: $(cat "$home/environment")"
 [ "$(value BINDS)" = "--mount type=bind,source=$dir,target=/run/spearka-session,readonly" ] ||
     fail "mounts: $(value BINDS)"
 [ "$(value ENVS)" = "-e SPEARKA_SESSION_SOCKET=/run/spearka-session/host.sock" ] || fail "environment: $(value ENVS)"

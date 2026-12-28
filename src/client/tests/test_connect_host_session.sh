@@ -66,10 +66,11 @@ connect() {
 
 given() { grep -qxF -- "$1" "$tmp/bridge.args"; }
 
-# In a container it is refused, and nothing is started.
+# In a container without a session host it is refused, and nothing is started.
 
-connect container start --host-session && fail "accepted in a container"
-grep -q 'bridge on the host' "$tmp/out" || fail "no reason: $(cat "$tmp/out")"
+unset SPEARKA_SESSION_SOCKET
+connect container start --host-session && fail "accepted without a session host"
+grep -q 'spearka --host-session' "$tmp/out" || fail "no reason: $(cat "$tmp/out")"
 connect host start --host-session=host.sock && fail "a relative socket was accepted"
 [ ! -e "$tmp/bridge.args" ] || fail "refused, yet a bridge was started"
 
@@ -99,6 +100,29 @@ watcher="$(cat "$tmp/run/supervise.pid")"
 kill -0 -- "-$watcher" || fail "the watcher is not recorded by its process group"
 connect host stop || fail "stop: $(cat "$tmp/out")"
 ! kill -0 -- "-$watcher" 2>/dev/null || fail "the watcher outlives stop"
+
+# From a container that has a session host, the command is run there, and what
+# the container runs is stopped only once that host answers.
+
+cat > "$tmp/bin/spearka-session" <<'EOF'
+#!/bin/bash
+[ ! -e "$TEST_DOWN" ] || exit 125
+printf '%s\n' "${@: -1}" >> "$TEST_LOG"
+EOF
+chmod +x "$tmp/bin/spearka-session"
+export TEST_DOWN="$tmp/down" TEST_LOG="$tmp/session.log" SPEARKA_SESSION_SOCKET=/run/spearka-session/host.sock
+connect container start --no-net-watch || fail "a bridge in the container: $(cat "$tmp/out")"
+: > "$tmp/down"
+connect container restart --host-session && fail "a host that does not answer was accepted"
+connect container status || fail "the bridge was stopped for a host that does not answer"
+rm "$tmp/down"
+connect container restart --auto --spearka-arg "a 'b" --host-session || fail "from a container: $(cat "$tmp/out")"
+connect container status && fail "the bridge of the container still runs"
+printf '%s\n' '#!/bin/sh' 'printf "%s\n" "$@"' > "$src/docker/spearka-connect"
+chmod +x "$src/docker/spearka-connect"
+[ "$(SPEARKA_SOURCE="$src" sh -c "$(tail -n 1 "$tmp/session.log")" | paste -sd '|')" = \
+    "restart|--auto|--spearka-arg|a 'b|--host-session" ] || fail "command: $(cat "$tmp/session.log")"
+unset SPEARKA_SESSION_SOCKET
 
 # A session's container: the state at its place there, the launcher's own
 # options apart from the session's.

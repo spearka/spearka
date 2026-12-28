@@ -46,11 +46,18 @@
 # $SPEARKA_STATE_DIR/connect/thinking, so it outlives a restart of the bridge
 # or of the container, until a start or restart names another.
 #
-# --host-session, on the host only, offers ChatGPT the host_command tool: a
-# shell of this account, outside any container. It is never kept, a start or
-# restart without it is without the tool, and it runs nothing until the
-# operator also runs `spearka-session --auto`, whose Ctrl-C ends the access.
-# SOCKET is the one that host prints, by default the account's.
+# --host-session offers ChatGPT the host_command tool: a shell of this
+# account, outside any container, by a bridge that runs on the host. It is
+# never kept: a start or restart without it is without the tool. The tool runs
+# nothing without a session host the operator activated.
+#
+# In a container started with `spearka --host-session`, any command given
+# --host-session is run on the host: restart moves the bridge there, status and
+# stop are about that one. The session host is the container's, and the tool
+# stops working when the container ends.
+#
+# On the host, the session host is `spearka-session --auto`, whose Ctrl-C ends
+# the access. SOCKET is the one it prints, by default the account's.
 #
 # On the host, each session ChatGPT starts still runs in a container, of its
 # own (spearka-chat-container).
@@ -464,14 +471,44 @@ keep_token() {
 
 # ── on the host ───────────────────────────────────────────────────────
 
-# The socket of the session host, by its canonical path. The bridge refuses it
-# in a container; it is refused here first, before a restart stops anything.
+# From a container, the command as given is run on the host, by the session host
+# the launcher started. That host has the checkout, the state and its own socket
+# in its environment: a path of the container means nothing there.
+
+run_on_host() {
+    local client command='exec "$SPEARKA_SOURCE/docker/spearka-connect"' arg
+
+    [ "$HOST_SESSION" = default ] || die "--host-session takes no socket in a container"
+    [ -n "${SPEARKA_SESSION_SOCKET:-}" ] ||
+        die "--host-session needs a container started with it: spearka --host-session"
+    client="$(command -v spearka-session)" || client="$SRC_BIN/spearka-session"
+    [ -x "$client" ] || die "no spearka-session in this image nor in $SRC_BIN"
+
+    for arg in "$ACTION" "${GIVEN[@]}"; do
+        command="$command ${arg@Q}"
+    done
+
+    # Nothing is stopped here before the host is known to answer.
+
+    if [ "$ACTION" = restart ]; then
+        "$client" -- 'test -x "$SPEARKA_SOURCE/docker/spearka-connect"' 2>/dev/null ||
+            die "the session host does not answer, or has no checkout: nothing was stopped"
+        check_state
+        migrate_legacy_mode
+        stop_all
+    fi
+
+    exec "$client" --timeout 300 -- "$command"
+}
+
+# The socket of the session host, by its canonical path. A wrong one is refused
+# here, before a restart stops anything.
 
 check_host_session() {
     [ -n "$HOST_SESSION" ] || return 0
-    [ "$ON_HOST" = 1 ] ||
-        die "--host-session is for a bridge on the host: run $SRC/docker/spearka-connect there"
+    [ "$ON_HOST" = 1 ] || run_on_host
 
+    [ "$HOST_SESSION" != default ] || HOST_SESSION="${SPEARKA_SESSION_SOCKET:-default}"
     [ "$HOST_SESSION" != default ] ||
         HOST_SESSION="$(readlink -m "$HOME/.local/state")/spearka-maintenance/session/host.sock"
     case "$HOST_SESSION" in
@@ -899,9 +936,9 @@ host_session_status() {
     if [ -z "$socket" ] || ! bridge_pid >/dev/null; then
         echo "  host    host_command off  ${DIM}--host-session offers it${OFF}"
     elif [ -S "$socket" ]; then
-        echo "  host    ${RED}host_command runs commands on this machine${OFF}  ${DIM}Ctrl-C on spearka-session ends it${OFF}"
+        echo "  host    ${RED}host_command runs commands on this machine${OFF}  ${DIM}until its session host ends${OFF}"
     else
-        echo "  host    host_command listed, runs nothing  ${DIM}until you run spearka-session --auto${OFF}"
+        echo "  host    host_command listed, runs nothing  ${DIM}no session host: spearka-session --auto, or restart from spearka --host-session${OFF}"
     fi
 }
 
@@ -1077,6 +1114,8 @@ case "${1:-}" in
         ;;
 esac
 
+GIVEN=("$@")
+
 while [ $# -gt 0 ]; do
     case "$1" in
         --safe)      MODE=(); MODE_GIVEN=1; shift ;;
@@ -1104,8 +1143,12 @@ while [ $# -gt 0 ]; do
 done
 
 case "$ACTION" in
+    start|restart|status|stop) check_host_session ;;
+    *) [ -z "$HOST_SESSION" ] || die "--host-session is for start, restart, status and stop" ;;
+esac
+
+case "$ACTION" in
     start)
-        check_host_session
         check_source
         check_state
         host_tunnel_client
@@ -1119,7 +1162,6 @@ case "$ACTION" in
         status
         ;;
     restart)
-        check_host_session
         check_source
         check_state
         host_tunnel_client

@@ -112,8 +112,22 @@ Commands on the host
 
 ``host_command`` gives the client a shell of the operator's account, outside
 any container, through the :ref:`dedicated session host <session_host>`.  It
-is off: the tool is not listed and its name is unknown until the operator does
-both of these, on the host itself, in two terminals:
+is off: the tool is not listed and its name is unknown until the operator asks
+for it.  In a container, that is at its start, then once inside:
+
+.. code-block:: console
+
+   $ spearka --host-session
+   $ spearka-connect restart --host-session     # in the container
+
+The bridge and the tunnel then run on the host, moved there from the container
+when they ran in it, and the tool uses the container's own session host
+(:ref:`session_host_container`): it stops working when the container ends,
+while the bridge goes on.  From the next container, the same command gives it
+the new one.  ``start``, ``status`` and ``stop`` take the option too and are then
+about the bridge of the host.  A session the bridge drives cannot do this.
+
+Without a container, on the host itself, in two terminals:
 
 .. code-block:: console
 
@@ -127,12 +141,11 @@ bridge that serves this state from a container must be stopped there first
 a ``start`` or ``restart`` without it is without the tool.  ``spearka-connect
 status`` says whether the tool is listed and whether it can run anything.
 
-The option alone runs nothing: the activation by ``spearka-session --auto`` is
-checked for each command, and its Ctrl-C ends the access at once while the
-bridge goes on.  Commands start in the directory it was typed in.  The option is
-refused as root, in a container, and for a bridge that listens beyond the
-loopback; a bridge in a container cannot have it, and nothing is mounted there
-for it.
+The option alone runs nothing: the activation of the session host is checked for
+each command, and Ctrl-C on ``spearka-session --auto`` ends the access at once
+while the bridge goes on.  Commands start in the directory the session host was
+started in.  The bridge refuses the option as root, in a container, and when it
+listens beyond the loopback.
 
 On the host the bridge starts each session in a container of its own, through
 the ``spearka`` launcher (``docker/spearka-chat-container``): ``--auto`` gives
@@ -166,7 +179,8 @@ or the sessions it serves.
 
 It also runs on the host, from the checkout, where it takes the
 ``tunnel-client`` of the configured image and goes on until ``spearka-connect
-stop``.  ``--host-session`` is for that case only (:ref:`bridge_host_session`).
+stop``.  ``--host-session`` runs it there, from a container too
+(:ref:`bridge_host_session`).
 
 Turn-finished events
 --------------------
