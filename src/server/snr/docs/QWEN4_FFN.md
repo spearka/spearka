@@ -246,6 +246,62 @@ cmake --build build-snr-linear --target snr-linear-attn-test -j4
 ctest --test-dir build-snr-linear -R '^snr_linear_attn$' --output-on-failure --no-tests=error
 ```
 
+## Mixture of experts
+
+`snrmoe` is an experimental static library, not yet used by a program. It
+computes the whole FFN of block 0 from its normalized input, without state. It
+follows `build_layer_ffn()` of `src/models/qwen4exp.cpp` and `build_moe_ffn()` of
+`src/llama-graph.cpp`, llama.cpp revision `489b7443`:
+
+```text
+p      = softmax(ffn_gate_inp x)
+routes = the expert_used_count most probable experts, in descending order
+w      = p[routes] / max(sum(p[routes]), 2^-14)
+routed = sum of w[i] * down_e(silu(gate_e(x)) * up_e(x)), e = routes[i]
+shared = sigmoid(ffn_gate_inp_shexp x) * down(silu(gate(x)) * up(x))
+output = routed + shared
+```
+
+| Weight, `blk.0.*.weight` | REDS model dimensions | Accepted types |
+|---|---|---|
+| `ffn_gate_inp` | 2048 x 256 | F32 |
+| `ffn_gate_exps`, `ffn_up_exps` | 2048 x 512 x 256 | F32, BF16, Q8_0 |
+| `ffn_down_exps` | 512 x 2048 x 256 | F32, BF16, Q8_0 |
+| `ffn_gate_inp_shexp` | 2048 | F32 |
+| `ffn_gate_shexp`, `ffn_up_shexp` | 2048 x 512 | F32, BF16, Q8_0 |
+| `ffn_down_shexp` | 512 x 2048 | F32, BF16, Q8_0 |
+
+The metadata of the REDS model gives 256 experts, 8 used per token, and a width
+of 512 for the routed and the shared experts. Its shared-expert matrices are
+Q8_0. The types of its routers and routed experts have not been read from the
+shards: at this revision, the Q8_0 conversion keeps both routers in F32 and
+gives Q8_0 experts. In Q8_0, the three routed tensors take 816 MiB.
+
+Limits:
+
+- Block 0 only, 1 to 512 rows per run, and at most the dimensions above.
+- Merged `ffn_gate_up_exps`, expert groups and any other type, F16 included, are
+  refused. So are non-finite weights, inputs and results, and an input large
+  enough to overflow the router.
+- The normalization before the FFN and the hyper-connections are not included.
+- The order of experts with equal probabilities is not defined.
+
+The test compares small synthetic models with scalar formulas that do not use
+GGML: routes and their weights, routed experts, gated shared expert and output,
+in one batch and row by row. The tolerance is 2e-5 of the peak value in F32. It
+is 5 % in BF16 and Q8_0, because GGML also rounds the activations. The test
+covers neither CUDA nor the real weights.
+
+`LLAMA` is a llama.cpp tree at the revision above. Use a Release build: the
+assertions of a debug GGML abort on the non-finite result that the test provokes.
+
+```sh
+cmake -S src/server/snr -B build-snr-moe -DCMAKE_BUILD_TYPE=Release \
+    -DGGML_SOURCE_DIR="$LLAMA/ggml" -DSNR_MOE=ON
+cmake --build build-snr-moe --target snr-moe-test -j4
+ctest --test-dir build-snr-moe -R '^snr_moe$' --output-on-failure --no-tests=error
+```
+
 ## Observed laptop–REDS dataflow, 2026-12-28
 
 Local text to local embeddings on the laptop, then QFF1 to the REDS worker and
