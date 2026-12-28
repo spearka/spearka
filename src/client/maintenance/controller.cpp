@@ -769,9 +769,30 @@ static bool suspend_sessions(Context &c)
 }
 
 /**
+ * @brief Tells the terminal of the container that it is about to be stopped.
+ *
+ * Best effort: the message goes to the standard output of the container's first
+ * process, and a failure to show it is ignored. The command is fixed, and has
+ * the user and the rights of the container.
+ *
+ * @param c  The run.
+ */
+
+static void notify_container(Context &c)
+{
+	// A terminal whose output is suspended would block the write: the time
+	// limit keeps it from holding the deployment.
+
+	c.r.run({docker, "exec", c.p().container, "timeout", "-k", "1", "3", "sh", "-c",
+		 "printf '\\r\\nSPEARKA: The Maintenance Controller is updating the Docker image. "
+		 "This container will stop and restart automatically.\\r\\n' > /proc/1/fd/1"});
+}
+
+/**
  * @brief Step: stops the container, with the bridge and the tunnel it may run.
  *
  * Beside a bridge of the host it runs neither: the next step stops them there.
+ * Its terminal is told just before, as far as that is possible.
  *
  * @param c  The run.
  * @return true on success.
@@ -787,10 +808,13 @@ static bool stop_container(Context &c)
     if (!running)
         return true;
     std::string mount;
-    return check_containers(c.p(), c.r, c.p().container, c.why, true, &mount) &&
-        (c.p().host.on() ||
-         c.r.run({docker, "exec", c.p().container, mount + "/docker/spearka-connect", "stop"})) &&
-        c.r.run({docker, "stop", "-t", "30", c.p().container});
+    if (!check_containers(c.p(), c.r, c.p().container, c.why, true, &mount))
+        return false;
+    if (!c.p().host.on() &&
+        !c.r.run({docker, "exec", c.p().container, mount + "/docker/spearka-connect", "stop"}))
+        return false;
+    notify_container(c);
+    return c.r.run({docker, "stop", "-t", "30", c.p().container});
 }
 
 /**

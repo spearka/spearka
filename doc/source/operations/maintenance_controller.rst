@@ -378,7 +378,11 @@ What it does
    so that its work is in the stored conversation, and the conversations are
    put in a checkpoint (``CheckpointManager``).
 #. Stop the bridge, the tunnel and the container, and check that no container
-   uses the directories.
+   uses the directories. Just before the container stops, a notice is written
+   to the standard output of its first process, which is the terminal it was
+   started in. This display is best effort: a shell joined with ``spearka
+   --attach`` does not show it, and a failure to write it, or a terminal that
+   does not take it within a few seconds, does not hold the deployment.
 #. Check that the checkout is still the commit and nothing else, build and
    test, publish the binaries and give the new image its name; the former one
    stays as ``spearka-previous``. With a candidate, rename first with

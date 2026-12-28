@@ -52,6 +52,10 @@ class Machine final : public Runner {
 public:
     Plan p;
     bool running = true, restarted = false, dirty = false;
+
+    // Whether showing the notice of the stop was tried, even in vain.
+
+    bool noticed = false;
     std::string label, head = old_commit, fail, kill;
     std::string mounts, other_mounts;
     std::map<std::string, std::string> images{{"spearka:1-project", "old"},
@@ -187,6 +191,12 @@ public:
         const bool former = a[0] == "/usr/bin/env" && head == old_commit;
         if (line.find("source/docker/spearka-connect start") != std::string::npos)
             host_attempts++;
+        if (line.find("/proc/1/fd/1") != std::string::npos) {
+            require(running && a[1] == "exec" && a[2] == id &&
+                line.find("SPEARKA: The Maintenance Controller") != std::string::npos,
+                "the notice goes to the container while it runs");
+            noticed = true;
+        }
         if (!former && !fail.empty() && line.find(fail) != std::string::npos)
             return false;
         bool ok = act(a, line, out);
@@ -305,7 +315,10 @@ private:
                 require(!host_up, "a session is stopped after its bridge");
                 session = false;
             } else if (a[1] == "stop") {
+                require(noticed, "the terminal is told before the stop");
                 running = false;
+            } else if (has("/proc/1/fd/1")) {
+                return true;
             } else {
                 require(!p.host.on(), "a bridge of the host is not stopped from a container");
                 return line == "/usr/bin/docker exec " + id +
@@ -615,6 +628,21 @@ static void test_success(Layout layout)
     require(execute(f.j, f.m, why) && why.empty() && f.j.state == COMPLETE, "full run");
     f.check_new("full run");
     require(f.m.suspended == 1 && f.m.resumed == 1, "sessions carried over");
+}
+
+/**
+ * @brief A notice that cannot be shown does not hold the deployment.
+ */
+
+static void test_notice_failure()
+{
+	Fixture f(IN_PLACE);
+	std::string why;
+
+	f.m.fail = "/proc/1/fd/1";
+	require(execute(f.j, f.m, why) && why.empty() && f.j.state == COMPLETE, "notice not shown: " + why);
+	require(f.m.noticed && !f.m.running, "notice not shown: tried, then stopped");
+	f.check_new("notice not shown");
 }
 
 /**
@@ -1637,6 +1665,7 @@ int main()
         test_failures(layout);
         test_interruptions(layout);
     }
+    test_notice_failure();
     test_find_container();
     test_offline();
     test_find_host_bridge();
