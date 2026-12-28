@@ -9,7 +9,7 @@ inference adapter: no program here generates text. Worker, tests and architectur
 | Target | Function | Input | Built |
 |---|---|---|---|
 | `snr-client` | V0 linear graph, 1024 × 1024, checked against a scalar reference computed in the client | Synthetic | Always |
-| `snr-ffn-client` | [QFF1](../../server/snr/docs/QWEN4_FFN.md): remote gate/up projections, local SwiGLU, remote down projection | Synthetic | Always |
+| `snr-ffn-client` | [QFF1](../../server/snr/docs/QWEN4_FFN.md): remote gate/up projections, local SwiGLU, remote down projection | Synthetic, or local FP32 rows | Always |
 | `snr-token-client` | Local tokenization and embedding lookup; no network code | Text on stdin | Only with `SNR_TOKENIZER_ROOT` |
 
 `snr_ssh.py` connects `snr-ffn-client --stdio` to a remote `snr-ffn-server --stdio` over one SSH
@@ -58,6 +58,39 @@ snr-token-client CLIENT_GGUF < local_text > local_embeddings
   token order. The token count goes to stderr; token IDs are not printed.
 - Exit status is 1 on error. Rows may already have been written: discard the output.
 
+## snr-ffn-client with local rows
+
+By default the client sends synthetic input, `--rounds` times. With `--input-f32` it processes the
+rows of a local file instead, such as the output of `snr-token-client`, over one connection:
+
+```bash
+snr-token-client client.gguf < input.txt > rows.f32 &&
+python3 src/client/snr/snr_ssh.py --host USER@REDS_HOST \
+    --client ./build-snr-client/snr-ffn-client \
+    --worker /absolute/remote/snr-ffn-server \
+    --shard /absolute/model-00001-of-00003.gguf \
+    --shard /absolute/model-00002-of-00003.gguf \
+    --shard /absolute/model-00003-of-00003.gguf \
+    --verify --input-f32 rows.f32 --output-f32 result.f32
+```
+
+Without `snr_ssh.py`, give the same two options to `snr-ffn-client --port PORT`.
+
+- `--input-f32` and `--output-f32` go together and exclude `--rounds`. Both files are local: their
+  paths are not passed to the SSH worker.
+- The input is 1 to 4096 rows of 2048 finite FP32 values in the machine's byte order. The client
+  checks the whole file before sending any frame. `snr_ssh.py` checks the size and that the output
+  does not exist before it opens SSH; a non-finite value is found only after SSH is started.
+- Each row goes through gate/up, local SwiGLU and down; `--verify` also compares it with the
+  worker's reference. In the report, `rounds` is the number of rows.
+- The output has the same format, one result row per input row. It is created with mode 0600, only
+  after every row succeeded, and an existing file is never overwritten.
+- Text and token IDs are not sent, but the rows and the activations derived from them are.
+
+**This proves the dataflow only.** The rows are raw token embeddings: they are not normalized and
+are not a valid input of the full block, which applies other operations before its FFN. The result
+rows are not Qwen4 hidden states and have no meaning for the text.
+
 ## Reproducing the tests
 
 These are procedures, not results; recorded results are in
@@ -95,17 +128,30 @@ stat -c %s rows.f32
 ```
 
 Expect status 0 and a size of 8192 times the token count on stderr. This checks the output shape
-only. Checking the values requires comparing the token IDs and rows with an independent tokenizer
-and Q8_0 reader on the same shards; the tree has no tool for that. Record the llama.cpp revision and
-the package digest with the result.
+only. `tests/token_integration.py` checks the values, locally and without a GPU:
+
+```bash
+python3 src/client/snr/tests/token_integration.py --package client.gguf \
+    --tokenizer /path/to/compatible/llama.cpp/build/bin/llama-tokenize \
+    --client ./build-snr-token/snr-token-client
+```
+
+It compares every value with its own Q8_0 reader of the package. The token IDs come from
+`llama-tokenize`, which must be from the same llama.cpp build as the client: they are not an
+independent reference. Record the llama.cpp revision and the package digest with the result.
 
 ## Not demonstrated
 
-- **Client package on the laptop.** The recorded run took place on REDS. The laptop still needs the
-  package and a llama.cpp that implements `qwen4exp`.
+The path from local text through local embeddings to the REDS worker and back has run from the laptop
+with the worker's CPU backend: see the
+[2026-12-28 result](../../server/snr/docs/QWEN4_FFN.md#observed-laptopreds-dataflow-2026-12-28).
+Still missing:
+
+- **The same path on CUDA.** It was not launched: only 443 MiB of GPU memory was free at the
+  precheck, and no inference service was stopped to make room.
 - **Complete distributed block.** QFF1 covers only the shared-expert projections of block 0. It has
   no normalization, residuals, attention, state or routed experts.
-- **Text to worker.** `snr-ffn-client` generates its own synthetic input; nothing connects the
-  output of `snr-token-client` to it. There is no output head, sampling or detokenization either.
+- **Text generation.** The rows skip everything that precedes the FFN in the block. There is no
+  output head, sampling or detokenization either.
 - **Confidentiality.** Keeping text and token IDs local does not stop a worker from inferring them
   from activations, and this has not been evaluated. Send only synthetic data.

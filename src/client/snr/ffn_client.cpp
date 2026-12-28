@@ -4,13 +4,101 @@
 
 #include <common/snr/ffn.h>
 #include <common/sp_app.h>
+#include <common/sp_fs.h>
 
 #include <arpa/inet.h>
+#include <fcntl.h>
+#include <sys/stat.h>
 #include <unistd.h>
 #include <algorithm>
+#include <cerrno>
 #include <chrono>
+#include <cmath>
 
 namespace snr::ffn {
+
+constexpr unsigned max_rows = 4096;
+
+/**
+ * @brief Loads and validates all local native FP32 rows before any exchange.
+ * @return 0 on success, -1 with pending error otherwise.
+ * @exception ValueError if the file is not 1 to 4096 complete finite rows.
+ * @exception OSError on file access failure.
+ */
+
+static int ffn_load(const char *path, std::vector<float> *rows)
+{
+	int fd, rc = -1;
+	struct stat st;
+	size_t size, done = 0;
+	ssize_t n;
+
+	/* Without O_NONBLOCK, opening a FIFO would wait for a writer. */
+
+	fd = sp_fd_open(path, O_RDONLY | O_NONBLOCK, 0);
+	if (fd < 0)
+		return -1;
+
+	if (fstat(fd, &st) || !S_ISREG(st.st_mode)) {
+		sp_raise(&OSError, "FP32 input is not a regular file");
+		goto done;
+	}
+	if (st.st_size <= 0 || st.st_size % max_bytes || st.st_size / max_bytes > max_rows) {
+		sp_raise(&ValueError, "FP32 input must hold 1 to %u complete rows of %u values",
+			 max_rows, hidden);
+		goto done;
+	}
+
+	size = static_cast<size_t>(st.st_size);
+	rows->resize(size / sizeof(float));
+	while (done < size) {
+		n = sp_fd_read(fd, reinterpret_cast<uint8_t *>(rows->data()) + done, size - done);
+		if (n < 0)
+			goto done;
+		if (!n) {
+			sp_raise(&ValueError, "truncated FP32 input");
+			goto done;
+		}
+
+		done += static_cast<size_t>(n);
+	}
+
+	for (float value : *rows) {
+		if (!std::isfinite(value)) {
+			sp_raise(&ValueError, "non-finite FP32 input");
+			goto done;
+		}
+	}
+	rc = 0;
+
+done:
+	close(fd);
+
+	return rc;
+}
+
+/**
+ * @brief Writes the result rows to a new private file, removed if incomplete.
+ * @return 0 on success, -1 with pending error otherwise.
+ * @exception OSError if the file exists or cannot be written.
+ */
+
+static int ffn_save(const char *path, const std::vector<float> &rows)
+{
+	int fd, rc;
+
+	fd = sp_fd_open(path, O_WRONLY | O_CREAT | O_EXCL, 0600);
+	if (fd < 0)
+		return -1;
+
+	rc = sp_fd_write_all(fd, rows.data(), rows.size() * sizeof(float));
+	if (sp_fd_close(fd) < 0)
+		rc = -1;
+	if (rc < 0)
+		unlink(path);
+
+	return rc;
+}
 
 /** @brief Opens the loopback side of an operator's tunnel. @exception OSError on failure. */
 
@@ -35,14 +123,18 @@ static int ffn_dial(unsigned port)
 }
 
 /**
- * @brief Exercises one persistent stream with independent synthetic requests.
+ * @brief Exercises one persistent stream with independent requests.
+ * @param rounds  Number of requests; the number of rows when rows is not empty.
+ * @param rows    Local input rows; empty selects the synthetic input.
+ * @param results Receives one result row per input row; unused for synthetic input.
  * @return 0 on success, -1 with pending error otherwise.
  * @exception ValueError if the peer or tensor shape is invalid.
  * @exception RuntimeError if numerical verification fails.
  * @exception OSError if transport fails.
  */
 
-static int ffn_run(int in, int out, unsigned rounds, bool verify)
+static int ffn_run(int in, int out, unsigned rounds, bool verify,
+		   const std::vector<float> &rows, std::vector<float> *results)
 {
 	uint64_t id = 1;
 	uint32_t code;
@@ -65,7 +157,11 @@ static int ffn_run(int in, int out, unsigned rounds, bool verify)
 		return SP_RAISE_INT(&ValueError, "unexpected QFF1 capabilities");
 
 	for (i = 0; i < rounds; i++) {
-		FfnProtocol::sample(i + 1, &x);
+		if (rows.empty())
+			FfnProtocol::sample(i + 1, &x);
+		else
+			x.assign(rows.data() + i * hidden, rows.data() + (i + 1) * hidden);
+
 		start = std::chrono::steady_clock::now();
 		if (FfnProtocol::encode(x, &input) < 0 ||
 		    FfnProtocol::transact(in, out, gate_up_op, id++, input,
@@ -92,6 +188,8 @@ static int ffn_run(int in, int out, unsigned rounds, bool verify)
 							   0.0001 + 0.002 * error.peak))
 				return SP_RAISE_INT(&RuntimeError, "FFN reference tolerance exceeded");
 		}
+		if (!rows.empty())
+			results->insert(results->end(), result.begin(), result.end());
 	}
 
 	std::sort(timings.begin(), timings.end());
@@ -112,13 +210,17 @@ SP_PROGRAM int main(int argc, char **argv)
 {
 	using namespace snr::ffn;
 	unsigned port = 39128, rounds = 10;
-	bool verify = false, stdio = false;
+	bool verify = false, stdio = false, rounds_set = false;
 	int i, fd = -1, rc = -1;
+	const char *input_path = NULL, *output_path = NULL;
+	struct stat st;
+	std::vector<float> rows, results;
 
 	sp_init();
 	for (i = 1; i < argc; i++) {
 		if (!strcmp(argv[i], "--help")) {
-			printf("snr-ffn-client [--stdio|--port PORT] [--rounds N] [--verify]\n");
+			printf("snr-ffn-client [--stdio|--port PORT] [--verify] "
+			       "[--rounds N | --input-f32 FILE --output-f32 FILE]\n");
 			return 0;
 		}
 		if (!strcmp(argv[i], "--verify")) {
@@ -139,18 +241,41 @@ SP_PROGRAM int main(int argc, char **argv)
 		} else if (!strcmp(argv[i], "--rounds")) {
 			if (FfnProtocol::number(argv[++i], 1, 10000, &rounds) < 0)
 				goto done;
+			rounds_set = true;
+		} else if (!strcmp(argv[i], "--input-f32")) {
+			input_path = argv[++i];
+		} else if (!strcmp(argv[i], "--output-f32")) {
+			output_path = argv[++i];
 		} else {
 			sp_raise(&ValueError, "invalid client option");
 			goto done;
 		}
 	}
+	if (!input_path != !output_path || (input_path && rounds_set)) {
+		sp_raise(&ValueError, "--input-f32 and --output-f32 go together, without --rounds");
+		goto done;
+	}
+	if (input_path) {
+		/* Early refusal only: O_EXCL is what prevents overwriting. */
+
+		if (!lstat(output_path, &st) || errno != ENOENT) {
+			sp_raise(&OSError, "FP32 output exists or its path is not usable");
+			goto done;
+		}
+		if (ffn_load(input_path, &rows) < 0)
+			goto done;
+
+		rounds = static_cast<unsigned>(rows.size() / hidden);
+	}
 	if (stdio)
-		rc = ffn_run(STDIN_FILENO, STDOUT_FILENO, rounds, verify);
+		rc = ffn_run(STDIN_FILENO, STDOUT_FILENO, rounds, verify, rows, &results);
 	else {
 		fd = ffn_dial(port);
 		if (fd >= 0)
-			rc = ffn_run(fd, fd, rounds, verify);
+			rc = ffn_run(fd, fd, rounds, verify, rows, &results);
 	}
+	if (!rc && output_path)
+		rc = ffn_save(output_path, results);
 
 done:
 	if (fd >= 0)

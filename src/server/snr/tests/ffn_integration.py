@@ -60,6 +60,49 @@ def open_port():
         return s.getsockname()[1]
 
 
+def refuse_file(source, target, *extra):
+    """The client must fail on local input or options without sending any frame."""
+    before = target.read_bytes() if target.exists() else None
+    proc = subprocess.run([client, "--stdio", "--input-f32", str(source),
+                           "--output-f32", str(target), *extra],
+                          stdin=subprocess.DEVNULL, capture_output=True, timeout=20)
+    assert proc.returncode == 1, proc.stderr
+    assert not proc.stdout, "a frame was sent before the refusal"
+    assert (target.read_bytes() if target.exists() else None) == before
+
+
+def check_files(root, port):
+    """Rows from a file: order, independence, private output and local refusals."""
+    rows = [struct.pack("=2048f", *(((i * 13 + seed * 29) % 101 - 50) / 64
+                                    for i in range(2048))) for seed in range(3)]
+    source, target = root / "rows.f32", root / "result.f32"
+    source.write_bytes(b"".join(rows))
+    check([client, "--port", str(port), "--verify",
+           "--input-f32", str(source), "--output-f32", str(target)])
+    result = target.read_bytes()
+    assert len(result) == 3 * 8192
+    assert target.stat().st_mode & 0o777 == 0o600
+
+    last, last_result = root / "last.f32", root / "last-result.f32"
+    last.write_bytes(rows[2])
+    check([client, "--port", str(port),
+           "--input-f32", str(last), "--output-f32", str(last_result)])
+    assert last_result.read_bytes() == result[2 * 8192:]
+    assert result[:8192] != result[2 * 8192:]
+
+    refuse_file(source, target)
+    absent = root / "absent.f32"
+    refuse_file(source, absent, "--rounds", "3")
+    refuse_file(root / "missing.f32", absent)
+    bad = root / "bad.f32"
+    for content in (b"", rows[0][:-4], rows[0] + b"\0", rows[0] * 4097,
+                    rows[0] + struct.pack("=f", float("nan")) + rows[1][4:]):
+        bad.write_bytes(content)
+        refuse_file(bad, absent)
+    check([client, "--port", str(port), "--input-f32", str(source)], False)
+    check([client, "--port", str(port), "--output-f32", str(absent)], False)
+
+
 def reject(port, opcode, size, body=b""):
     with socket.create_connection(("127.0.0.1", port), timeout=5) as s:
         s.sendall(struct.pack(">IIIIQ", 0x534e5231, 1, opcode, size, 1) + body)
@@ -107,6 +150,7 @@ with tempfile.TemporaryDirectory() as tmp:
         reject(port, 2, 8196)
         reject(port, 2, 8192, struct.pack(">f", float("nan")) + b"\0"*8188)
         check([client, "--port", str(port), "--rounds", "5", "--verify"])
+        check_files(root, port)
     finally:
         worker.terminate()
         worker.wait(timeout=5)

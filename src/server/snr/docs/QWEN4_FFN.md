@@ -15,7 +15,7 @@ local model files.
 
 | Step | Where | Real weights / shape |
 |---|---|---|
-| Synthetic hidden activation | Laptop | F32 2048 |
+| Synthetic activation or raw token embedding | Laptop | F32 2048 |
 | Gate and up projections | REDS | blk.0.ffn_gate_shexp.weight and blk.0.ffn_up_shexp.weight, Q8_0 2048 x 512 each |
 | SwiGLU: SiLU(gate) * up | Laptop | F32 512 |
 | Down projection | REDS | blk.0.ffn_down_shexp.weight, Q8_0 512 x 2048 |
@@ -23,9 +23,9 @@ local model files.
 
 This is the shared-expert MLP mathematical subgraph, **not a complete
 Qwen4 block**: it omits normalization, residuals, shared-expert gating,
-routing and all attention/SSM/PLE/HC operations. No tokenizer, text,
-sampling or KV cache is connected yet. No claim of exact llama-server
-logits is made. The new QFF1 wire is separate from V0; fixed sizes,
+routing and all attention/SSM/PLE/HC operations. Local token embeddings
+can be used as input rows (`--input-f32`), but no sampling or KV cache is
+connected. No claim of exact llama-server logits is made. The new QFF1 wire is separate from V0; fixed sizes,
 finite values, monotonic request IDs, loopback-only listener. No
 arbitrary weights/graph selection over the network. Only in explicit
 verification mode is a CPU monolithic reference opcode available.
@@ -89,8 +89,8 @@ SSH encrypts transport but numeric activations can contain sensitive
 semantic information. This PoC is not cryptographic confidentiality
 against the server. Next steps: model/artifact identity hashes,
 authenticated sessions, quotas, activation leakage analysis, complete
-shared-expert gating and an exact qwen4exp block with state, local
-embedding/tokenization and measured real laptop/server RTT.
+shared-expert gating and an exact qwen4exp block with state, a CUDA run of
+the laptop–REDS dataflow and a separate measurement of the network RTT.
 
 ## Physical diagnostic across laptop and REDS (seed 7)
 
@@ -110,7 +110,8 @@ an operator-managed SSH forward. Do not expose QFF1 on a public interface.
 Use the exact authorized SSH host and strict host-key verification. The
 SPEARKA operator command interface currently accepts only isolated quoted
 SSH commands, not a duplex stream. The new transport is exercised with
-a socketpair in CI; the live SSH test requires operator-side transport.
+a socketpair in CI; the live SSH test requires operator-side transport and
+was run on 2026-12-28 (see the observed dataflow below).
 
 The SNR standalone build links the same SPEARKA common support library as
 the harness. Build the harness common target first, or point
@@ -149,9 +150,50 @@ native FP32 embedding rows on stdout. A caller must discard the output if the
 client exits with an error. Text and token IDs are never serialized by QFF1.
 
 A synthetic four-token local tokenizer run on REDS with the exact compatible
-library produced 32,768 bytes (four 2048-dimensional FP32 rows). This validates
-the package and local computation path, not yet laptop placement. The package
-still needs authorized transfer, and the first complete block graph remains
+library produced 32,768 bytes (four 2048-dimensional FP32 rows). That run validated
+the package and local computation path only; laptop placement was exercised on
+2026-12-28 (next section). The first complete block graph remains
 to be implemented. Block 0 is recurrent linear attention, four hyperconnection
 streams and 8-of-256 routed experts plus the shared expert. PLE starts at block 1;
 do not send token IDs to the server to implement it.
+
+## Observed laptop–REDS dataflow, 2026-12-28
+
+Local text to local embeddings on the laptop, then QFF1 to the REDS worker and
+back, over one persistent SSH connection:
+
+- Client package SHA-256:
+  `4fb8d0932fbf30ddbf80133d96b8574410bcf13c79c49b18037822d38b19e8d7`;
+  compatible llama.cpp revision `489b7443e8611f256bef3bdd0d3344ec4510060d`.
+- The synthetic text `SNR validates local embeddings.` gave 6 FP32 rows,
+  49,152 bytes. The output file has the same size and mode 0600.
+- The worker loaded the three real Q8_0 weights, 1,114,112 bytes each.
+- Exit status 0.
+- Local targeted CTest `snr_ffn_integration`: 1/1 passed, 2.41 s.
+
+Command, with local directories and the client, worker and shard options elided:
+
+```sh
+snr_ssh.py --host redsroot@reds-ml-2 --backend cpu --verify ... \
+    --input-f32 .../smoke.f32 --output-f32 .../ffn-smoke-cpu.f32
+```
+
+Client report:
+
+```text
+backend=cpu rounds=6 bytes_per_split=22624 p50_ms=18.093414 p95_ms=18.641873 max_abs=0 worst_rms=0 verified=1
+```
+
+Limits of this result:
+
+- **CPU backend only.** The CUDA run was deliberately not launched: 443 MiB of
+  GPU memory was free at the precheck. No inference service was stopped.
+- The reference runs in the worker and shares its GGML and weights, so
+  `max_abs=0` shows that the split matches the unsplit graph, not that either
+  matches an independent implementation.
+- The latencies cover six whole splits, local SwiGLU included, without warm-up.
+  They are not a network RTT or a model performance figure.
+- The rows are raw token embeddings, not normalized, and QFF1 is not a complete
+  transformer block. The output has no meaning for the text.
+- This is not evidence of confidentiality: the worker receives the embeddings
+  and activations, from which text might be inferred.
