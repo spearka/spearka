@@ -190,6 +190,7 @@ static ToolResult *execute(const Strv *argv, const struct claude_dispatch_opts *
 	struct tool_runtime_command_runner_opts runner_opts = {
 		.timeout_seconds = opts->timeout,
 		.max_output_chars = OUTPUT_CHARS,
+		.no_timeout = opts->timeout == CLAUDE_DISPATCH_NO_TIMEOUT,
 	};
 	struct delegation *run = SP_NEW(struct delegation);
 	Thread *thread;
@@ -393,7 +394,24 @@ static void record(const struct claude_dispatch_result *result)
 }
 
 /**
+ * @brief Parses what follows "/claude".
+ *
+ * @param argument  [--timeout <seconds>] <task>.
+ * @param task      Receives the task, unchanged.
+ * @param timeout   Receives the seconds asked for (1 through 86400), or
+ *                  CLAUDE_DISPATCH_NO_TIMEOUT when the option is absent.
+ * @return True for a nonempty task with a valid timeout.
+ */
+
+bool claude_dispatch_options(const char *argument, const char **task, int64_t *timeout)
+{
+	return operator_input_run_options(argument, task, timeout, CLAUDE_DISPATCH_NO_TIMEOUT);
+}
+
+/**
  * @brief Runs /claude in the session: its policy, its mode, its workspace, its audit.
+ *
+ * Without --timeout the delegation has no deadline.
  *
  * @param argument  What follows "/claude": [--timeout <seconds>] <task>.
  * @return The text to print; NULL with a pending error.
@@ -405,8 +423,9 @@ char *claude_dispatch_session_command(const char *argument)
 	struct claude_dispatch_result *result;
 	const char *task;
 
-	if (!operator_input_run_options(argument, &task, &opts.timeout))
-		return sp_strdup("Usage: /claude [--timeout <1..86400 seconds>] <task>");
+	if (!claude_dispatch_options(argument, &task, &opts.timeout))
+		return sp_strdup("Usage: /claude [--timeout <1..86400 seconds>] <task>\n"
+				 "Without --timeout there is no time limit; Ctrl-C stops it.");
 
 	opts.policy = session_workspace_command_policy();
 	opts.mode = session_workspace_execution_mode();

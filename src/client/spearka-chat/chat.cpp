@@ -2045,6 +2045,7 @@ static void tools_command(void)
 		 "\n"
 		 C_BOLD "Operator delegation to Claude Code (auto mode only, file tools only):" C_RST "\n"
 		 "  /claude [--timeout <seconds>] <task>\n"
+		 "                      No time limit without --timeout; Ctrl-C stops it\n"
 		 "\n"
 		 C_BOLD "Operator fine-tuning control (never sent to the LLM):" C_RST "\n"
 		 "  /finetune status\n"

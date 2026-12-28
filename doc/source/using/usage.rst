@@ -135,6 +135,10 @@ Remote operator commands retain classification and audit. ``!run``,
 change the command's authorisation. ``!run claude agents --json`` queries
 the local Claude agent inventory without granting other Claude operations.
 
+``/claude <task>``, which delegates a task to Claude Code in ``AUTO`` mode, has
+no deadline: it runs until it ends or until Ctrl-C. ``/claude --timeout 1800
+<task>`` sets one, in the same range as ``!run``.
+
 ``!gitlab`` reaches the whole GitLab API with the operator's token
 (``client/GITLAB.md``): ``!gitlab pages``, ``!gitlab pipeline [ref]`` and
 ``!gitlab log <job-id>`` are reports, ``!gitlab GET|POST|PUT|PATCH|DELETE

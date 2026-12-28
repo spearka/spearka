@@ -61,16 +61,22 @@ char *operator_input_auto_detect_and_run(const char *user_msg, const Vec *collec
 
 bool operator_input_local_operator_terminal(void);
 
+/** Deadline of a remote operator shell command that names none, in seconds. */
+
+#define OPERATOR_INPUT_RUN_TIMEOUT 600
+
 /**
- * @brief Parses timeout options for a remote operator shell command.
+ * @brief Parses timeout options for a remote operator command.
  *
- * @param arg      Arguments after the bang command.
- * @param command  Receives the command without its timeout option.
- * @param timeout  Receives seconds (default 600; explicit range 1 through 86400).
+ * @param arg              Arguments after the command's name.
+ * @param command          Receives the command without its timeout option.
+ * @param timeout          Receives seconds (explicit range 1 through 86400).
+ * @param default_timeout  What `timeout` receives when the option is absent.
  * @return True for valid arguments; false for an invalid timeout or empty command.
  */
 
-bool operator_input_run_options(const char *arg, const char **command, int64_t *timeout);
+bool operator_input_run_options(const char *arg, const char **command, int64_t *timeout,
+				int64_t default_timeout = OPERATOR_INPUT_RUN_TIMEOUT);
 
 /**
  * @brief Dispatches an explicit operator command; the default route is agent policy.

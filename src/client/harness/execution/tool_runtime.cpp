@@ -23,6 +23,17 @@
 
 extern char **environ;
 
+/* Seconds between two looks at the cancellation token while a command runs. */
+
+#define POLL_SECONDS 0.1
+
+/*
+ * Seconds the pipes stay open after an unlimited command has exited: no
+ * deadline ends the wait for a descendant that left the group and holds them.
+ */
+
+#define DRAIN_SECONDS 1.0
+
 /**
  * @brief Creates a command runner.
  *
@@ -40,6 +51,7 @@ ToolRuntimeCommandRunner *ToolRuntimeCommandRunner::create(const struct tool_run
 
 	self->timeout_seconds = opts->timeout_seconds ? opts->timeout_seconds : 45;
 	self->max_output_chars = opts->max_output_chars ? opts->max_output_chars : 10000;
+	self->no_timeout = opts->no_timeout;
 
 	return self;
 }
@@ -214,6 +226,10 @@ static void stop_group(Popen *process)
  * The descendants a command leaves behind in its group are killed once it
  * exits, so a background job cannot hold the pipes open past the command.
  *
+ * With no_timeout set, only the cancellation stops the command. Once it has
+ * exited, a descendant that left the group and still holds the pipes delays
+ * the result by DRAIN_SECONDS at most.
+ *
  * @param workspace     Workspace the command runs in; NULL for the current
  *                      directory.
  * @param argv          Command, already classified and authorized.
@@ -230,7 +246,8 @@ ToolResult *ToolRuntimeCommandRunner::run(const Workspace *workspace, const Strv
 	struct sp_proc_result *completed;
 	ToolResult *result;
 	Popen *process;
-	double deadline, remaining;
+	double deadline, remaining, slice;
+	double drain_deadline = 0;
 	bool leader_done = false;
 
 	if (!argv || !argv->len)
@@ -267,16 +284,24 @@ ToolResult *ToolRuntimeCommandRunner::run(const Workspace *workspace, const Strv
 			return ToolResult::create("cancelled", "command cancelled");
 		}
 
-		remaining = deadline - monotonic_time();
+		slice = POLL_SECONDS;
 
-		if (remaining <= 0) {
-			stop_group(process);
+		if (!this->no_timeout) {
+			remaining = deadline - monotonic_time();
 
-			return ToolResult::create("timeout", sp_fmt("command timed out after %llds",
-								  (long long)this->timeout_seconds));
+			if (remaining <= 0) {
+				stop_group(process);
+
+				return ToolResult::create("timeout",
+							  sp_fmt("command timed out after %llds",
+								 (long long)this->timeout_seconds));
+			}
+
+			if (remaining < slice)
+				slice = remaining;
 		}
 
-		completed = Popen::communicate(process, NULL, 0, remaining > 0.1 ? 0.1 : remaining);
+		completed = Popen::communicate(process, NULL, 0, slice);
 
 		if (!completed)
 			return NULL;
@@ -286,8 +311,14 @@ ToolResult *ToolRuntimeCommandRunner::run(const Workspace *workspace, const Strv
 
 		if (!leader_done && Popen::poll(process)) {
 			leader_done = true;
+			drain_deadline = monotonic_time() + DRAIN_SECONDS;
 			process->killpg(SIGKILL);
 			sp_err_clear();
+		} else if (this->no_timeout && leader_done && monotonic_time() >= drain_deadline) {
+			/* The exit status is known, and `completed` holds all that was read. */
+
+			Popen::close(process);
+			break;
 		}
 	}
 

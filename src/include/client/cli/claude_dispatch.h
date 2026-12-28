@@ -29,6 +29,13 @@
 #define CLAUDE_DISPATCH_LAUNCHER COMMAND_POLICY_CLAUDE_LAUNCHER
 
 /**
+ * Timeout of a delegation that has none, the default: it runs until it ends or
+ * until Ctrl-C. Zero, so that zeroed options mean it too.
+ */
+
+#define CLAUDE_DISPATCH_NO_TIMEOUT 0
+
+/**
  * @brief How a delegation ended.
  */
 
@@ -36,7 +43,7 @@ enum claude_dispatch_state {
 	CLAUDE_DISPATCH_REFUSED,      /**< The policy refused it: nothing ran. */
 	CLAUDE_DISPATCH_NOT_APPROVED, /**< The operator declined it: nothing ran. */
 	CLAUDE_DISPATCH_SPAWN_FAILED, /**< The launcher could not be started. */
-	CLAUDE_DISPATCH_TIMED_OUT,    /**< The deadline passed: the process group was stopped. */
+	CLAUDE_DISPATCH_TIMED_OUT,    /**< The deadline asked for passed: the process group was stopped. */
 	CLAUDE_DISPATCH_INTERRUPTED,  /**< Ctrl-C: the process group was stopped. */
 	CLAUDE_DISPATCH_SIGNALLED,    /**< A signal ended the subprocess. */
 	CLAUDE_DISPATCH_FAILED,       /**< The subprocess exited with a non-zero status. */
@@ -59,7 +66,7 @@ struct claude_dispatch_opts {
 	command_policy_approve_fn approve; /**< NULL: nothing can be approved. */
 	void *approve_ctx;
 	const Workspace *workspace;        /**< Where it runs; NULL for the current directory. */
-	int64_t timeout;                   /**< Seconds; 0 for the runner's default. */
+	int64_t timeout;                   /**< Seconds, or CLAUDE_DISPATCH_NO_TIMEOUT. */
 };
 
 /**
@@ -122,7 +129,21 @@ struct claude_dispatch_result *claude_dispatch_run(const char *task,
 char *claude_dispatch_text(const struct claude_dispatch_result *result);
 
 /**
+ * @brief Parses what follows "/claude".
+ *
+ * @param argument  [--timeout <seconds>] <task>.
+ * @param task      Receives the task, unchanged.
+ * @param timeout   Receives the seconds asked for (1 through 86400), or
+ *                  CLAUDE_DISPATCH_NO_TIMEOUT when the option is absent.
+ * @return True for a nonempty task with a valid timeout.
+ */
+
+bool claude_dispatch_options(const char *argument, const char **task, int64_t *timeout);
+
+/**
  * @brief Runs /claude in the session: its policy, its mode, its workspace, its audit.
+ *
+ * Without --timeout the delegation has no deadline.
  *
  * @param argument  What follows "/claude": [--timeout <seconds>] <task>.
  * @return The text to print; NULL with a pending error.

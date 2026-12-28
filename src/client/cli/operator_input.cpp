@@ -721,13 +721,15 @@ static char *authorized(const char *cmd, int64_t timeout = 0)
 /**
  * @brief Parses the remote operator's timeout without changing the command text.
  *
- * @param arg      Arguments after the bang command.
- * @param command  Receives the command.
- * @param timeout  Receives its deadline in seconds, defaulting to ten minutes.
+ * @param arg              Arguments after the command's name.
+ * @param command          Receives the command.
+ * @param timeout          Receives its deadline in seconds.
+ * @param default_timeout  What `timeout` receives when the option is absent.
  * @return True for a nonempty command with a valid timeout.
  */
 
-bool operator_input_run_options(const char *arg, const char **command, int64_t *timeout)
+bool operator_input_run_options(const char *arg, const char **command, int64_t *timeout,
+				int64_t default_timeout)
 {
 	Strv *parts = sp_split_n(arg, NULL, 2);
 	int64_t seconds;
@@ -736,7 +738,7 @@ bool operator_input_run_options(const char *arg, const char **command, int64_t *
 		return false;
 
 	*command = arg;
-	*timeout = 600;
+	*timeout = default_timeout;
 
 	if (!sp_streq(parts->items[0], "--timeout"))
 		return true;

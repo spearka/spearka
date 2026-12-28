@@ -186,6 +186,43 @@ static void test_process_group(void)
 }
 
 /**
+ * @brief An unlimited duration is asked for by name, outlasts timeout_seconds,
+ *        and does not wait for a descendant that left the group.
+ */
+
+static void test_no_timeout(void)
+{
+	struct tool_runtime_command_runner_opts opts = { .timeout_seconds = 1, .no_timeout = true };
+	char *root = sp_fs_mkdtemp("unlimited-", NULL, NULL);
+	char *pidfile = sp_path_div(root, "pid", NULL);
+	Workspace *ws = Workspace::from_path(root, NULL);
+	ToolRuntimeCommandRunner *runner = ToolRuntimeCommandRunner::create(NULL);
+	ToolResult *result;
+	int64_t pid = 0;
+
+	SP_EXPECT(!runner->no_timeout);
+	SP_EXPECT_INT(runner->timeout_seconds, 45);
+
+	runner = ToolRuntimeCommandRunner::create(&opts);
+	result = sh(runner, ws, "sleep 1.3; echo done");
+	SP_EXPECT_STR(result->status, "ok");
+	SP_EXPECT_STR(result->stdout, "done\n");
+
+	/* The pause lets the descendant leave the group before its parent exits. */
+
+	result = sh(runner, ws, "setsid sleep 20 & echo $! > pid; sleep 0.3; echo left; exit 3");
+	SP_EXPECT_STR(result->status, "failed");
+	SP_EXPECT(spv_eq(result->exit_code, spv_int(3)));
+	SP_EXPECT_STR(result->stdout, "left\n");
+	SP_EXPECT(sp_parse_int(sp_strip(sp_fs_read_text(pidfile)), &pid));
+
+	/* Still there: the result did not wait for it. */
+
+	SP_EXPECT(pid > 0 && kill((pid_t)pid, SIGKILL) == 0);
+	sp_fs_rmtree(root, true);
+}
+
+/**
  * @brief git's non-interactive defaults, and the GitLab token handed to git
  *        only when it asks, through a helper whose words do not hold it.
  */
@@ -264,6 +301,7 @@ int main(void)
 	SP_RUN(test_scratch_prune);
 	SP_RUN(test_run);
 	SP_RUN(test_process_group);
+	SP_RUN(test_no_timeout);
 	SP_RUN(test_git_env);
 	SP_RUN(test_command_summary);
 	SP_RUN(test_record_fields);

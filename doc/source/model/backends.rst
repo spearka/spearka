@@ -444,8 +444,11 @@ The options are fixed:
 - ``--disallowedTools "mcp__*"``: no MCP tool, the corpus index of the image
   included.
 
-The deadline is 600 seconds unless ``--timeout`` gives another; it stops the
-whole process group, as Ctrl-C does, and the output read until then is not kept.
+A delegation has no time limit by default: it runs until Claude Code exits or
+until Ctrl-C. ``--timeout <seconds>`` (1 to 86400) sets a deadline for one
+delegation. Either the deadline or Ctrl-C stops the whole process group, and the
+output read until then is not kept. Nothing is retried. The commands of the
+terminal and the tools of the model keep their own deadlines.
 
 .. warning::
 

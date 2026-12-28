@@ -106,7 +106,7 @@ static bool ran(const char *path)
  * @param program   Launcher; NULL for the managed one.
  * @param mode      Mode of the session.
  * @param approve   Approval callback, or NULL.
- * @param timeout   Seconds.
+ * @param timeout   Seconds, or CLAUDE_DISPATCH_NO_TIMEOUT.
  * @param task      The task.
  * @return The outcome, never NULL.
  */
@@ -148,6 +148,46 @@ static void test_argv(void)
 		      "claude|--permission-mode|default|--tools|Read,Edit,Write,Glob,Grep|"
 		      "--allowedTools|Edit(*),Write(*)|--disallowedTools|mcp__*|-p|--|a b");
 	SP_EXPECT_STR(CLAUDE_DISPATCH_LAUNCHER, "/usr/local/bin/claude");
+}
+
+/**
+ * @brief /claude has no deadline unless --timeout gives one, in the range of !run.
+ */
+
+static void test_options(void)
+{
+	const char *task;
+	int64_t timeout = -1;
+
+	SP_EXPECT(claude_dispatch_options("fix the 'a  b' test", &task, &timeout));
+	SP_EXPECT_INT(timeout, CLAUDE_DISPATCH_NO_TIMEOUT);
+	SP_EXPECT_STR(task, "fix the 'a  b' test");
+	SP_EXPECT(claude_dispatch_options("--timeout 600 fix it", &task, &timeout));
+	SP_EXPECT_INT(timeout, 600);
+	SP_EXPECT_STR(task, "fix it");
+	SP_EXPECT(!claude_dispatch_options("", &task, &timeout));
+	SP_EXPECT(!claude_dispatch_options("--timeout 0 fix it", &task, &timeout));
+	SP_EXPECT(!claude_dispatch_options("--timeout 86401 fix it", &task, &timeout));
+
+	/* The same line under !run keeps its deadline. */
+
+	SP_EXPECT(operator_input_run_options("fix it", &task, &timeout));
+	SP_EXPECT_INT(timeout, OPERATOR_INPUT_RUN_TIMEOUT);
+}
+
+/**
+ * @brief Without a deadline the launcher runs to its end, its status kept.
+ */
+
+static void test_no_timeout(void)
+{
+	const char *path = fake("claude", "sleep 0.3; echo done; exit 7");
+	struct claude_dispatch_result *result = dispatch(path, EXECUTION_MODE_AUTO, NULL,
+							 CLAUDE_DISPATCH_NO_TIMEOUT, "t");
+
+	SP_EXPECT_STR(claude_dispatch_state_str(result->state), "failed");
+	SP_EXPECT_INT(result->code, 7);
+	SP_EXPECT_STR(result->out, "done\n");
 }
 
 /**
@@ -450,19 +490,24 @@ static void test_timeout(void)
 }
 
 /**
- * @brief Ctrl-C stops the subprocess, and no error is left pending.
+ * @brief Ctrl-C stops the subprocess, with a deadline or without, and no error
+ *        is left pending.
  */
 
 static void test_interrupt(void)
 {
+	static const int64_t timeouts[] = { 20, CLAUDE_DISPATCH_NO_TIMEOUT };
 	const char *path = fake("claude", "sleep 30 & echo $! > \"$0.pid\"; kill -INT $PPID; wait");
 	struct claude_dispatch_result *result;
 
 	sp_sigint_install();
-	result = dispatch(path, EXECUTION_MODE_AUTO, NULL, 20, "t");
-	SP_EXPECT_STR(claude_dispatch_state_str(result->state), "interrupted");
-	SP_EXPECT(!sp_err());
-	expect_stopped(path);
+
+	for (size_t i = 0; i < SP_ARRAY_LEN(timeouts); i++) {
+		result = dispatch(path, EXECUTION_MODE_AUTO, NULL, timeouts[i], "t");
+		SP_EXPECT_STR(claude_dispatch_state_str(result->state), "interrupted");
+		SP_EXPECT(!sp_err());
+		expect_stopped(path);
+	}
 }
 
 /**
@@ -514,6 +559,8 @@ int main(void)
 	sp_init();
 	top = sp_fs_mkdtemp("claude-dispatch-", NULL, NULL);
 	SP_RUN(test_argv);
+	SP_RUN(test_options);
+	SP_RUN(test_no_timeout);
 	SP_RUN(test_literal_task);
 	SP_RUN(test_auto);
 	SP_RUN(test_authorization);

@@ -34,6 +34,7 @@ class ToolRuntimeCommandRunner {
 public:
 	int64_t timeout_seconds;  /**< Wall timeout of a command; default 45. */
 	int64_t max_output_chars; /**< Kept per stream; default 10000. */
+	bool no_timeout;          /**< No wall timeout: timeout_seconds is ignored; default false. */
 
 	/**
 	 * @brief Creates a command runner.
@@ -49,6 +50,10 @@ public:
 	 *
 	 * On timeout or cancellation the whole process group is stopped, SIGTERM
 	 * then SIGKILL, with bounded waits only.
+	 *
+	 * With no_timeout set, the command lasts as long as it needs and only the
+	 * cancellation stops it. Once it has exited, a descendant that left its
+	 * group and still holds the pipes delays the result by a short bound only.
 	 *
 	 * @param workspace     Workspace the command runs in; NULL for the
 	 *                      current directory.
@@ -68,11 +73,16 @@ public:
  *
  * A zero member keeps its default; set the field of the returned runner to
  * force a literal zero.
+ *
+ * An unlimited duration is asked for by name, with no_timeout: no value of
+ * timeout_seconds means it, so none computed or received by a caller can lift
+ * the deadline by accident. Only the operator's /claude sets it.
  */
 
 struct tool_runtime_command_runner_opts {
 	int64_t timeout_seconds;
 	int64_t max_output_chars;
+	bool no_timeout;
 };
 
 /**
