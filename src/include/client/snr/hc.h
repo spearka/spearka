@@ -1,6 +1,6 @@
 /* SPDX-License-Identifier: Apache-2.0 */
 /* Copyright (c) 2026 REDS Institute (HEIG-VD), Author: daniel.rossier@heig-vd.ch */
-/* Client-side Qwen4exp hyper-connections of block 0, on the GGML CPU kernels. */
+/* Client-side Qwen4exp hyper-connections of one block, on the GGML CPU kernels. */
 
 #ifndef SNR_HC_H
 #define SNR_HC_H
@@ -47,7 +47,7 @@ class HyperConnection
 	ggml_tensor *down_inject;
 	float eps;
 
-	int load(const char *module);
+	int load(const char *module, uint32_t layer);
 
 public:
 	int64_t hidden;
@@ -60,12 +60,15 @@ public:
 	 * @param self    Zeroed object; call close() even on failure.
 	 * @param path    GGUF package, read completely into memory.
 	 * @param module  "attn" or "ffn".
+	 * @param layer   Block that the package must hold, from 0.
 	 * @return 0 on success, -1 with pending error.
-	 * @exception ValueError if the metadata, a shape or a type is not supported.
+	 * @exception ValueError if the package holds another block, or if the metadata,
+	 *                       a shape or a type is not supported.
 	 * @exception OSError if the package cannot be opened.
 	 */
 
-	static int create(HyperConnection *self, const char *path, const char *module);
+	static int create(HyperConnection *self, const char *path, const char *module,
+			  uint32_t layer = 0);
 
 	/** @brief Releases the memory owned by GGML. */
 

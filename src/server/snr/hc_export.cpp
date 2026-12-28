@@ -1,6 +1,6 @@
 /* SPDX-License-Identifier: Apache-2.0 */
 /* Copyright (c) 2026 REDS Institute (HEIG-VD), Author: daniel.rossier@heig-vd.ch */
-/* Export the block-0 hyper-connection weights as the package read by client/snr/hc.cpp. */
+/* Export the hyper-connection weights of one block as the package read by client/snr/hc.cpp. */
 
 #include <common/sp_core.h>
 #include <common/sp_app.h>
@@ -11,6 +11,7 @@
 #include <sys/mman.h>
 #include <sys/stat.h>
 #include <unistd.h>
+#include <charconv>
 #include <cmath>
 #include <cstdlib>
 #include <string>
@@ -23,8 +24,9 @@ constexpr uint64_t max_package = 64 * 1024 * 1024;
 
 constexpr size_t max_weights = 10;
 
-constexpr const char *hc_prefix = "blk.0.hc_";
 constexpr const char *key_arch = "general.architecture";
+constexpr const char *key_blocks = "qwen4exp.block_count";
+constexpr const char *key_nextn = "qwen4exp.nextn_predict_layers";
 constexpr const char *key_hidden = "qwen4exp.embedding_length";
 constexpr const char *key_streams = "qwen4exp.hyper_connection.count";
 constexpr const char *key_rank = "qwen4exp.hyper_connection.low_rank";
@@ -44,6 +46,10 @@ struct WeightMapping {
 
 struct HcExport {
 	gguf_context *package;
+	uint32_t layer;
+	char prefix[GGML_MAX_NAME];
+	uint32_t blocks;
+	uint32_t nextn;
 	int64_t hidden;
 	int64_t streams;
 	int64_t rank;
@@ -54,10 +60,9 @@ struct HcExport {
 	WeightMapping weights[max_weights];
 };
 
-/** @brief Copies a bounded, non-zero dimension. @exception ValueError if it is invalid. */
+/** @brief Reads a uint32 field. @exception ValueError if it is missing or mistyped. */
 
-static int hc_export_dimension(gguf_context *package, const gguf_context *meta, const char *key,
-			       int64_t maximum, int64_t *value)
+static int hc_export_u32(const gguf_context *meta, const char *key, uint32_t *value)
 {
 	int64_t id;
 
@@ -66,10 +71,51 @@ static int hc_export_dimension(gguf_context *package, const gguf_context *meta, 
 		return SP_RAISE_INT(&ValueError, "missing or mistyped HC metadata: %s", key);
 
 	*value = gguf_get_val_u32(meta, id);
-	if (!*value || *value > maximum)
+
+	return 0;
+}
+
+/** @brief Copies a bounded, non-zero dimension. @exception ValueError if it is invalid. */
+
+static int hc_export_dimension(gguf_context *package, const gguf_context *meta, const char *key,
+			       int64_t maximum, int64_t *value)
+{
+	uint32_t read;
+
+	if (hc_export_u32(meta, key, &read) < 0)
+		return -1;
+	if (!read || read > maximum)
 		return SP_RAISE_INT(&ValueError, "unsupported HC dimension: %s", key);
 
-	gguf_set_val_u32(package, key, static_cast<uint32_t>(*value));
+	*value = read;
+	gguf_set_val_u32(package, key, read);
+
+	return 0;
+}
+
+/**
+ * @brief Checks that the requested layer is one of the model's main blocks.
+ *
+ * As in the reference, the block count includes the final MTP blocks, whose
+ * number is optional. They are not part of the main graph.
+ *
+ * @return 0 on success, -1 with pending error.
+ * @exception ValueError if a count is invalid or the layer is out of range.
+ */
+
+static int hc_export_layer(HcExport *self, const gguf_context *meta)
+{
+	if (hc_export_u32(meta, key_blocks, &self->blocks) < 0)
+		return -1;
+	if (gguf_find_key(meta, key_nextn) >= 0 &&
+	    hc_export_u32(meta, key_nextn, &self->nextn) < 0)
+		return -1;
+	if (self->nextn >= self->blocks)
+		return SP_RAISE_INT(&ValueError, "invalid block count: %u, with %u MTP blocks",
+				    self->blocks, self->nextn);
+	if (self->layer >= self->blocks - self->nextn)
+		return SP_RAISE_INT(&ValueError, "layer %u is out of range: the model has %u blocks",
+				    self->layer, self->blocks - self->nextn);
 
 	return 0;
 }
@@ -91,6 +137,8 @@ static int hc_export_metadata(HcExport *self, const gguf_context *meta)
 		return SP_RAISE_INT(&ValueError, "expected qwen4exp");
 	gguf_set_val_str(self->package, key_arch, "qwen4exp");
 
+	if (hc_export_layer(self, meta) < 0)
+		return -1;
 	if (hc_export_dimension(self->package, meta, key_hidden, snr::hc::max_hidden,
 				&self->hidden) < 0 ||
 	    hc_export_dimension(self->package, meta, key_streams, snr::hc::max_streams,
@@ -109,13 +157,17 @@ static int hc_export_metadata(HcExport *self, const gguf_context *meta)
 		return SP_RAISE_INT(&ValueError, "invalid RMSNorm epsilon");
 	gguf_set_val_f32(self->package, key_eps, eps);
 
-	gguf_set_val_u32(self->package, "snr.hc_package.version", 1);
+	/* Block 0 keeps version 1, which existing clients read. */
+
+	gguf_set_val_u32(self->package, "snr.hc_package.version", self->layer ? 2 : 1);
+	if (self->layer)
+		gguf_set_val_u32(self->package, "snr.hc_package.layer", self->layer);
 
 	return 0;
 }
 
 /**
- * @brief Checks that a later shard does not contradict the copied metadata.
+ * @brief Checks that a later shard does not contradict the metadata of the first one.
  *
  * A split model normally has it only in its first shard.
  *
@@ -126,8 +178,17 @@ static int hc_export_metadata(HcExport *self, const gguf_context *meta)
 static int hc_export_same_metadata(const HcExport *self, const gguf_context *meta)
 {
 	const char *const keys[] = {key_arch, key_hidden, key_streams, key_rank, key_eps};
+	uint32_t blocks = self->blocks, nextn = self->nextn;
 	int64_t id, own;
 	bool same;
+
+	/* These two counts are not copied to the package. */
+
+	if ((gguf_find_key(meta, key_blocks) >= 0 && hc_export_u32(meta, key_blocks, &blocks) < 0) ||
+	    (gguf_find_key(meta, key_nextn) >= 0 && hc_export_u32(meta, key_nextn, &nextn) < 0))
+		return -1;
+	if (blocks != self->blocks || nextn != self->nextn)
+		return SP_RAISE_INT(&ValueError, "conflicting metadata between shards: block count");
 
 	for (const char *key : keys) {
 		id = gguf_find_key(meta, key);
@@ -186,15 +247,16 @@ static int hc_export_split(HcExport *self, const gguf_context *meta, int index, 
 	return 0;
 }
 
-/** @brief Gives the part of a block-0 HC weight, or NULL if the client does not know it. */
+/** @brief Gives the part of an HC weight of the block, or NULL if the client does not know it. */
 
-static const char *hc_export_part(const char *name)
+static const char *hc_export_part(const HcExport *self, const char *name)
 {
 	char known[GGML_MAX_NAME];
 
 	for (const char *module : hc_modules) {
 		for (const char *part : hc_parts) {
-			snprintf(known, sizeof(known), "%s%s_%s.weight", hc_prefix, module, part);
+			snprintf(known, sizeof(known), "blk.%u.hc_%s_%s.weight", self->layer, module,
+				 part);
 			if (!strcmp(name, known))
 				return part;
 		}
@@ -250,7 +312,7 @@ static int hc_export_weight(HcExport *self, FILE *file, uint64_t file_size,
 	WeightMapping *mapping;
 	uint64_t data, offset, bytes, start, delta, page;
 
-	part = hc_export_part(name);
+	part = hc_export_part(self, name);
 	if (!part)
 		return SP_RAISE_INT(&ValueError, "unknown HC tensor: %s", name);
 	if (gguf_find_tensor(self->package, name) >= 0)
@@ -295,7 +357,7 @@ static int hc_export_weight(HcExport *self, FILE *file, uint64_t file_size,
 }
 
 /**
- * @brief Checks one opened shard and adds its block-0 HC weights to the package.
+ * @brief Checks one opened shard and adds its HC weights of the block to the package.
  * @return 0 on success, -1 with pending error.
  * @exception ValueError if the shard does not belong to a compatible model.
  * @exception OSError if a weight cannot be mapped.
@@ -316,7 +378,7 @@ static int hc_export_tensors(HcExport *self, FILE *file, uint64_t file_size,
 
 	for (id = 0; id < gguf_get_n_tensors(meta); id++) {
 		name = gguf_get_tensor_name(meta, id);
-		if (strncmp(name, hc_prefix, strlen(hc_prefix)))
+		if (strncmp(name, self->prefix, strlen(self->prefix)))
 			continue;
 		if (hc_export_weight(self, file, file_size, meta, id,
 				     ggml_get_tensor(ctx, name)) < 0)
@@ -373,7 +435,7 @@ static bool hc_export_has(const HcExport *self, const char *module, const char *
 {
 	char name[GGML_MAX_NAME];
 
-	snprintf(name, sizeof(name), "%s%s_%s.weight", hc_prefix, module, part);
+	snprintf(name, sizeof(name), "blk.%u.hc_%s_%s.weight", self->layer, module, part);
 
 	return gguf_find_tensor(self->package, name) >= 0;
 }
@@ -451,17 +513,20 @@ static int hc_export_write(const gguf_context *package, const char *path)
 }
 
 /**
- * @brief Exports the block-0 HC weights of the ordered shards.
+ * @brief Exports the HC weights of one block of the ordered shards.
  * @return 0 on success, -1 with pending error.
- * @exception ValueError for an incompatible or incomplete model.
+ * @exception ValueError for an incompatible or incomplete model, or a layer it does not have.
  * @exception OSError for unreadable shards or an unwritable destination.
  */
 
-static int hc_export(const char *output, char **shards, int count)
+static int hc_export(uint32_t layer, const char *output, char **shards, int count)
 {
 	HcExport self = {};
 	size_t w;
 	int i, rc = 0;
+
+	self.layer = layer;
+	snprintf(self.prefix, sizeof(self.prefix), "blk.%u.hc_", layer);
 
 	self.package = gguf_init_empty();
 	if (!self.package)
@@ -474,7 +539,7 @@ static int hc_export(const char *output, char **shards, int count)
 	if (!rc)
 		rc = hc_export_write(self.package, output);
 	if (!rc)
-		fprintf(stderr, "exported %zu block-0 HC tensors\n", self.count);
+		fprintf(stderr, "exported %zu block-%u HC tensors\n", self.count, layer);
 
 	for (w = 0; w < self.count; w++)
 		munmap(self.weights[w].base, self.weights[w].size);
@@ -483,16 +548,34 @@ static int hc_export(const char *output, char **shards, int count)
 	return rc;
 }
 
+/** @brief Reads a complete decimal number. A sign, a space or an overflow is refused. */
+
+static bool hc_export_number(const char *text, uint32_t *value)
+{
+	const char *end = text + strlen(text);
+	const std::from_chars_result result = std::from_chars(text, end, *value);
+
+	return result.ec == std::errc() && result.ptr == end;
+}
+
 /** @brief Exports an HC weight package from the exact ordered shards. */
 
 SP_PROGRAM int main(int argc, char **argv)
 {
+	uint32_t layer = 0;
+	bool valid = true;
+
 	sp_init();
-	if (argc < 3 || argc > 34) {
-		fprintf(stderr, "usage: snr-hc-export OUTPUT SHARD1 [SHARD2 ...]\n");
+	if (argc > 2 && !strcmp(argv[1], "--layer")) {
+		valid = hc_export_number(argv[2], &layer);
+		argc -= 2;
+		argv += 2;
+	}
+	if (!valid || argc < 3 || argc > 34) {
+		fprintf(stderr, "usage: snr-hc-export [--layer N] OUTPUT SHARD1 [SHARD2 ...]\n");
 		return 1;
 	}
-	if (hc_export(argv[1], argv + 2, argc - 2) < 0) {
+	if (hc_export(layer, argv[1], argv + 2, argc - 2) < 0) {
 		fprintf(stderr, "SNR: %s\n", sp_err_format());
 		return 1;
 	}

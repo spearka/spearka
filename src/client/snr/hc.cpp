@@ -33,17 +33,61 @@ static int hc_dimension(const gguf_context *meta, const char *key, int64_t maxim
 }
 
 /**
- * @brief Finds one block-0 weight and checks its data.
+ * @brief Checks that the package holds the requested block, and only this one.
+ *
+ * Version 1 has no layer field and always holds block 0. Version 2 names its block.
+ *
+ * @return 0 on success, -1 with pending error.
+ * @exception ValueError if the version, the layer or a tensor name is different.
+ */
+
+static int hc_check_identity(const gguf_context *meta, uint32_t layer)
+{
+	char prefix[GGML_MAX_NAME];
+	uint32_t version, owner = 0;
+	int64_t field, id;
+
+	field = gguf_find_key(meta, "snr.hc_package.version");
+	if (gguf_get_version(meta) != 3 || field < 0 ||
+	    gguf_get_kv_type(meta, field) != GGUF_TYPE_UINT32)
+		return SP_RAISE_INT(&ValueError, "not an SNR HC weight package");
+	version = gguf_get_val_u32(meta, field);
+	if (version != 1 && version != 2)
+		return SP_RAISE_INT(&ValueError, "unsupported HC package version: %u", version);
+
+	field = gguf_find_key(meta, "snr.hc_package.layer");
+	if (version == 1) {
+		if (field >= 0)
+			return SP_RAISE_INT(&ValueError, "unexpected layer in an HC package of version 1");
+	} else {
+		if (field < 0 || gguf_get_kv_type(meta, field) != GGUF_TYPE_UINT32)
+			return SP_RAISE_INT(&ValueError, "missing or mistyped HC package layer");
+		owner = gguf_get_val_u32(meta, field);
+	}
+	if (owner != layer)
+		return SP_RAISE_INT(&ValueError, "the HC package holds block %u, not %u", owner, layer);
+
+	snprintf(prefix, sizeof(prefix), "blk.%u.hc_", layer);
+	for (id = 0; id < gguf_get_n_tensors(meta); id++)
+		if (strncmp(gguf_get_tensor_name(meta, id), prefix, strlen(prefix)))
+			return SP_RAISE_INT(&ValueError, "unexpected tensor in the HC package: %s",
+					    gguf_get_tensor_name(meta, id));
+
+	return 0;
+}
+
+/**
+ * @brief Finds one weight of a block and checks its data.
  * @return 0 on success, with a NULL tensor if it is absent; -1 with pending error.
  * @exception ValueError if the tensor holds invalid values.
  */
 
-static int hc_find(ggml_context *weights, const char *module, const char *part,
+static int hc_find(ggml_context *weights, uint32_t layer, const char *module, const char *part,
 		   ggml_tensor **tensor)
 {
 	char name[GGML_MAX_NAME];
 
-	snprintf(name, sizeof(name), "blk.0.hc_%s_%s.weight", module, part);
+	snprintf(name, sizeof(name), "blk.%u.hc_%s_%s.weight", layer, module, part);
 	*tensor = ggml_get_tensor(weights, name);
 	if (*tensor && !ggml_validate_row_data((*tensor)->type, (*tensor)->data,
 					       ggml_nbytes(*tensor)))
@@ -74,15 +118,12 @@ static int hc_check_matrix(const ggml_tensor *tensor, const char *part, int64_t 
 
 /** @brief Checks the package identity and dimensions, then its opened tensors. */
 
-int HyperConnection::load(const char *module)
+int HyperConnection::load(const char *module, uint32_t layer)
 {
 	int64_t field;
 
-	field = gguf_find_key(meta, "snr.hc_package.version");
-	if (gguf_get_version(meta) != 3 || field < 0 ||
-	    gguf_get_kv_type(meta, field) != GGUF_TYPE_UINT32 ||
-	    gguf_get_val_u32(meta, field) != 1)
-		return SP_RAISE_INT(&ValueError, "not an SNR HC weight package");
+	if (hc_check_identity(meta, layer) < 0)
+		return -1;
 
 	field = gguf_find_key(meta, "general.architecture");
 	if (field < 0 || gguf_get_kv_type(meta, field) != GGUF_TYPE_STRING ||
@@ -103,11 +144,11 @@ int HyperConnection::load(const char *module)
 	if (!std::isfinite(eps) || eps <= 0)
 		return SP_RAISE_INT(&ValueError, "invalid RMSNorm epsilon");
 
-	if (hc_find(weights, module, "norm", &gamma) < 0 ||
-	    hc_find(weights, module, "down", &down) < 0 ||
-	    hc_find(weights, module, "up", &up) < 0 ||
-	    hc_find(weights, module, "inject", &inject) < 0 ||
-	    hc_find(weights, module, "down_inject", &down_inject) < 0)
+	if (hc_find(weights, layer, module, "norm", &gamma) < 0 ||
+	    hc_find(weights, layer, module, "down", &down) < 0 ||
+	    hc_find(weights, layer, module, "up", &up) < 0 ||
+	    hc_find(weights, layer, module, "inject", &inject) < 0 ||
+	    hc_find(weights, layer, module, "down_inject", &down_inject) < 0)
 		return -1;
 
 	/* The converter writes gamma flat; the reference loader reshapes it. */
@@ -129,7 +170,8 @@ int HyperConnection::load(const char *module)
 	return hc_check_matrix(down_inject, "down_inject", hidden * streams, rank + streams);
 }
 
-int HyperConnection::create(HyperConnection *self, const char *path, const char *module)
+int HyperConnection::create(HyperConnection *self, const char *path, const char *module,
+			    uint32_t layer)
 {
 	FILE *file;
 	struct stat st;
@@ -152,7 +194,7 @@ int HyperConnection::create(HyperConnection *self, const char *path, const char 
 	if (!self->meta || !self->weights)
 		return SP_RAISE_INT(&ValueError, "invalid or truncated HC weight package");
 
-	return self->load(module);
+	return self->load(module, layer);
 }
 
 void HyperConnection::close(void)

@@ -9,6 +9,7 @@
 #include <stdlib.h>
 #include <unistd.h>
 #include <cmath>
+#include <string>
 
 using snr::hc::HyperConnection;
 
@@ -34,6 +35,18 @@ struct Weights {
 	floats up;
 	floats inject;
 };
+
+/** @brief What a package says about its block, and the block of its tensor names. */
+
+struct Identity {
+	uint32_t version;
+	gguf_type layer_type;	/* GGUF_TYPE_COUNT omits the field. */
+	uint32_t layer;
+	uint32_t block;
+};
+
+constexpr Identity block_zero = {1, GGUF_TYPE_COUNT, 0, 0};
+constexpr Identity block_five = {2, GGUF_TYPE_UINT32, 5, 5};
 
 /** @brief Counts and prints a failed condition. */
 
@@ -214,14 +227,14 @@ static std::vector<double> scalar_post(const floats &residual, const floats &blo
 
 /** @brief Adds a matrix to a package, converted to a type. */
 
-static void add_matrix(gguf_context *meta, ggml_context *ctx, const char *name, ggml_type type,
-		       const floats &values, size_t input)
+static void add_matrix(gguf_context *meta, ggml_context *ctx, const std::string &name,
+		       ggml_type type, const floats &values, size_t input)
 {
 	ggml_tensor *tensor;
 
 	tensor = ggml_new_tensor_2d(ctx, type, static_cast<int64_t>(input),
 				    static_cast<int64_t>(values.size() / input));
-	ggml_set_name(tensor, name);
+	ggml_set_name(tensor, name.c_str());
 	ggml_quantize_chunk(type, values.data(), tensor->data, 0, tensor->ne[1], tensor->ne[0], NULL);
 	gguf_add_tensor(meta, tensor);
 }
@@ -232,11 +245,15 @@ static void add_matrix(gguf_context *meta, ggml_context *ctx, const char *name, 
  * @param up_input  First dimension of the attn up matrix: R, or another one to
  *                  get a package that must be refused.
  * @param type      Type of the matrices. Gamma is always F32.
+ * @param identity  Version, layer field and tensor names.
+ * @param extra     Adds a tensor with this name, unless it is NULL.
  */
 
 static bool write_package(const char *path, const Weights &attn, const Weights &ffn,
-			  size_t up_input, ggml_type type)
+			  size_t up_input, ggml_type type, const Identity &identity = block_zero,
+			  const char *extra = NULL)
 {
+	const std::string prefix = "blk." + std::to_string(identity.block) + ".hc_";
 	ggml_init_params params = {1024 * 1024, NULL, false};
 	ggml_context *ctx = ggml_init(params);
 	gguf_context *meta = gguf_init_empty();
@@ -246,7 +263,11 @@ static bool write_package(const char *path, const Weights &attn, const Weights &
 	merged.insert(merged.end(), ffn.inject.begin(), ffn.inject.end());
 
 	gguf_set_val_str(meta, "general.architecture", "qwen4exp");
-	gguf_set_val_u32(meta, "snr.hc_package.version", 1);
+	gguf_set_val_u32(meta, "snr.hc_package.version", identity.version);
+	if (identity.layer_type == GGUF_TYPE_UINT32)
+		gguf_set_val_u32(meta, "snr.hc_package.layer", identity.layer);
+	else if (identity.layer_type == GGUF_TYPE_INT32)
+		gguf_set_val_i32(meta, "snr.hc_package.layer", static_cast<int32_t>(identity.layer));
 	gguf_set_val_u32(meta, "qwen4exp.embedding_length", H);
 	gguf_set_val_u32(meta, "qwen4exp.hyper_connection.count", S);
 	gguf_set_val_u32(meta, "qwen4exp.hyper_connection.low_rank", R);
@@ -254,13 +275,15 @@ static bool write_package(const char *path, const Weights &attn, const Weights &
 
 	/* Gamma is accepted flat, as converted, and already reshaped. */
 
-	add_matrix(meta, ctx, "blk.0.hc_attn_norm.weight", GGML_TYPE_F32, attn.gamma, HS);
-	add_matrix(meta, ctx, "blk.0.hc_attn_down.weight", type, attn.down, HS);
-	add_matrix(meta, ctx, "blk.0.hc_attn_up.weight", type, attn.up, up_input);
-	add_matrix(meta, ctx, "blk.0.hc_attn_inject.weight", type, attn.inject, HS);
-	add_matrix(meta, ctx, "blk.0.hc_ffn_norm.weight", GGML_TYPE_F32, ffn.gamma, H);
-	add_matrix(meta, ctx, "blk.0.hc_ffn_down_inject.weight", type, merged, HS);
-	add_matrix(meta, ctx, "blk.0.hc_ffn_up.weight", type, ffn.up, R);
+	add_matrix(meta, ctx, prefix + "attn_norm.weight", GGML_TYPE_F32, attn.gamma, HS);
+	add_matrix(meta, ctx, prefix + "attn_down.weight", type, attn.down, HS);
+	add_matrix(meta, ctx, prefix + "attn_up.weight", type, attn.up, up_input);
+	add_matrix(meta, ctx, prefix + "attn_inject.weight", type, attn.inject, HS);
+	add_matrix(meta, ctx, prefix + "ffn_norm.weight", GGML_TYPE_F32, ffn.gamma, H);
+	add_matrix(meta, ctx, prefix + "ffn_down_inject.weight", type, merged, HS);
+	add_matrix(meta, ctx, prefix + "ffn_up.weight", type, ffn.up, R);
+	if (extra)
+		add_matrix(meta, ctx, extra, GGML_TYPE_F32, attn.gamma, HS);
 
 	ok = gguf_write_to_file(meta, path, false);
 	gguf_free(meta);
@@ -271,7 +294,8 @@ static bool write_package(const char *path, const Weights &attn, const Weights &
 
 /** @brief Compares every stage of one module, then checks the refused inputs. */
 
-static void test_module(const char *path, const char *module, const Weights &w, bool bf16)
+static void test_module(const char *path, const char *module, const Weights &w, bool bf16,
+			uint32_t layer = 0)
 {
 	HyperConnection hc = {};
 	const floats rows = pattern(T * H, 40);
@@ -281,8 +305,8 @@ static void test_module(const char *path, const char *module, const Weights &w, 
 	std::vector<double> want, want_inject;
 	size_t i;
 
-	fprintf(stderr, "module %s, %s\n", module, bf16 ? "BF16" : "F32");
-	if (HyperConnection::create(&hc, path, module) < 0) {
+	fprintf(stderr, "block %u, module %s, %s\n", layer, module, bf16 ? "BF16" : "F32");
+	if (HyperConnection::create(&hc, path, module, layer) < 0) {
 		check(false, "create");
 		hc.close();
 		return;
@@ -328,6 +352,63 @@ static void test_module(const char *path, const char *module, const Weights &w, 
 	hc.close();
 }
 
+/** @brief Checks that a package is refused for a reason, not only because of another defect. */
+
+static void check_refused(const char *path, uint32_t layer, const char *reason, const char *what)
+{
+	HyperConnection hc = {};
+	const int rc = HyperConnection::create(&hc, path, "attn", layer);
+
+	check(rc == -1 && sp_err_is(&ValueError) && strstr(sp_err_format(), reason), what);
+	sp_err_clear();
+	hc.close();
+}
+
+/** @brief Loads a block other than 0, then refuses every contradictory identity. */
+
+static void test_layers(const char *path)
+{
+	const Weights attn = make_weights(3);
+	const Weights ffn = make_weights(13);
+	const struct {
+		Identity identity;
+		const char *extra;
+		const char *reason;
+		const char *what;
+	} refused[] = {
+		{{2, GGUF_TYPE_COUNT, 5, 5}, NULL, "package layer", "create accepts a missing layer"},
+		{{2, GGUF_TYPE_INT32, 5, 5}, NULL, "package layer", "create accepts a mistyped layer"},
+		{{2, GGUF_TYPE_UINT32, 4, 5}, NULL, "holds block 4", "create accepts a wrong layer field"},
+		{{2, GGUF_TYPE_UINT32, 5, 4}, NULL, "unexpected tensor", "create accepts tensors of block 4"},
+		{{2, GGUF_TYPE_UINT32, 5, 50}, NULL, "unexpected tensor", "create accepts tensors of block 50"},
+		{{1, GGUF_TYPE_COUNT, 0, 5}, NULL, "holds block 0", "create accepts block 5 in version 1"},
+		{{1, GGUF_TYPE_UINT32, 5, 5}, NULL, "version 1", "create accepts a layer in version 1"},
+		{{3, GGUF_TYPE_UINT32, 5, 5}, NULL, "package version", "create accepts version 3"},
+		{block_five, "blk.6.hc_attn_norm.weight", "unexpected tensor", "create accepts a second block"},
+	};
+
+	if (write_package(path, attn, ffn, R, GGML_TYPE_F32, block_five)) {
+		test_module(path, "attn", attn, false, 5);
+		test_module(path, "ffn", ffn, false, 5);
+		check_refused(path, 0, "holds block 5", "create reads block 5 as block 0");
+		check_refused(path, 4, "holds block 5", "create reads block 5 as block 4");
+	} else {
+		check(false, "write block-5 fixture");
+	}
+
+	for (const auto &test : refused) {
+		if (write_package(path, attn, ffn, R, GGML_TYPE_F32, test.identity, test.extra))
+			check_refused(path, 5, test.reason, test.what);
+		else
+			check(false, "write refused fixture");
+	}
+
+	if (write_package(path, attn, ffn, HS, GGML_TYPE_F32, block_five))
+		check_refused(path, 5, "shape/type mismatch", "create accepts a transposed weight in block 5");
+	else
+		check(false, "write transposed block-5 fixture");
+}
+
 SP_PROGRAM int main(void)
 {
 	char path[] = "/tmp/snr-hc-test-XXXXXX";
@@ -351,6 +432,9 @@ SP_PROGRAM int main(void)
 		test_module(path, "ffn", ffn, false);
 		check_rejected(HyperConnection::create(&hc, path, "moe"), "create accepts an unknown module");
 		hc.close();
+		check(!HyperConnection::create(&hc, path, "attn"), "create without a layer");
+		hc.close();
+		check_refused(path, 5, "holds block 0", "create reads block 0 as block 5");
 	} else {
 		check(false, "write fixture");
 	}
@@ -379,6 +463,8 @@ SP_PROGRAM int main(void)
 	} else {
 		check(false, "write transposed fixture");
 	}
+
+	test_layers(path);
 
 	unlink(path);
 	fprintf(stderr, "SNR HC: %d failure(s)\n", failures);
