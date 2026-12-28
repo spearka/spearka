@@ -5,10 +5,12 @@
 #include "test_former_parser.h"
 #include <cstdio>
 #include <cstdlib>
+#include <fcntl.h>
 #include <filesystem>
 #include <fstream>
 #include <functional>
 #include <map>
+#include <sys/file.h>
 #include <sys/stat.h>
 #include <unistd.h>
 
@@ -18,6 +20,7 @@ namespace fs = std::filesystem;
 static const std::string old_commit(40, 'a');
 static const std::string new_commit(40, 'b');
 static const std::string id(64, 'c');
+static const std::string session_id(64, 'e');
 
 /**
  * @brief Ends the test when a condition does not hold.
@@ -55,6 +58,116 @@ public:
                                               {"spearka:1-project-content", "content"}};
     int suspended = 0, resumed = 0, resumed_rolled_back = 0, bases_built = 0;
 
+    // The host: its processes, the lock its bridge holds, and what starting
+    // that bridge was asked. "seize" gives the lock to a stranger once the
+    // checkout is built; "session" is a container the bridge drives.
+
+    std::string proc, run_dir;
+    int lock = -1, host_attempts = 0;
+    bool host_up = false, seize = false, session = false, supported = true;
+    std::vector<std::string> host_started;
+
+    /**
+     * @brief Gives the process file system of the fixture.
+     *
+     * @return Its path.
+     */
+
+    std::string processes() const override { return proc; }
+
+    /**
+     * @brief Gives the state directory.
+     *
+     * @return Its path.
+     */
+
+    std::string state() const { return p.parent + "/spear-state"; }
+
+    /**
+     * @brief Writes a process of the host.
+     *
+     * @param pid    Its identifier.
+     * @param args   Its command line.
+     * @param space  Its PID namespace; the controller's is "pid:[1]".
+     */
+
+    void process(const std::string &pid, const std::vector<std::string> &args,
+                 const std::string &space = "pid:[1]")
+    {
+        fs::remove_all(proc + "/" + pid);
+        fs::create_directories(proc + "/" + pid + "/ns");
+        fs::create_symlink(space, proc + "/" + pid + "/ns/pid");
+        std::ofstream out(proc + "/" + pid + "/cmdline", std::ios::binary);
+        for (const auto &arg : args)
+            out << arg << '\0';
+    }
+
+    /**
+     * @brief Gives the command line spearka-connect starts a bridge with.
+     *
+     * @param given  The options that depend on the operator.
+     * @return The command line.
+     */
+
+    std::vector<std::string> bridge_line(const std::vector<std::string> &given) const
+    {
+        std::vector<std::string> args{"flock", "-n", "-E", "75", state() + "/connect/bridge.lock",
+            "/cache/app/bin/spearka-chat", "bridge", "serve", "--host", "127.0.0.1", "--port", "8765",
+            "--state-dir", state(), "--launcher", checkout() + "/docker/spearka-chat-container"};
+        args.insert(args.end(), given.begin(), given.end());
+        return args;
+    }
+
+    /**
+     * @brief Takes the lock of the bridge.
+     *
+     * @return true when it was free.
+     */
+
+    bool take_lock()
+    {
+        lock = open((state() + "/connect/bridge.lock").c_str(), O_CREAT | O_RDWR | O_CLOEXEC, 0600);
+        if (lock >= 0 && flock(lock, LOCK_EX | LOCK_NB) == 0)
+            return true;
+        close(lock);
+        lock = -1;
+        return false;
+    }
+
+    /**
+     * @brief Runs a bridge on the host, with its record.
+     *
+     * @param given  The options that depend on the operator.
+     * @param watch  Whether the watcher of the tunnel runs.
+     */
+
+    void host_bridge(const std::vector<std::string> &given, bool watch)
+    {
+        require(take_lock(), "one bridge at a time");
+        process("100", bridge_line(given));
+        if (watch)
+            process("101", {"flock", "-n", "-E", "75", state() + "/connect/supervise.lock", "bash",
+                            "spearka-connect", "supervise"});
+        std::ofstream(run_dir + "/bridge.pid") << "100\n";
+        host_up = true;
+    }
+
+    /**
+     * @brief Ends the bridge of the host, and leaves a session it drove.
+     */
+
+    void host_down()
+    {
+        if (!host_up)
+            return;
+        close(lock);
+        lock = -1;
+        for (const char *name : {"/100", "/101"})
+            fs::remove_all(proc + name);
+        fs::remove(run_dir + "/bridge.pid");
+        host_up = false;
+    }
+
     /**
      * @brief Simulates a command, or its failure, or the end of the controller after it.
      *
@@ -72,6 +185,8 @@ public:
         // The former version starts whatever happens to the new one.
 
         const bool former = a[0] == "/usr/bin/env" && head == old_commit;
+        if (line.find("source/docker/spearka-connect start") != std::string::npos)
+            host_attempts++;
         if (!former && !fail.empty() && line.find(fail) != std::string::npos)
             return false;
         bool ok = act(a, line, out);
@@ -96,6 +211,43 @@ private:
     }
 
     /**
+     * @brief Does what spearka-connect does on the host.
+     *
+     * @param a  The command.
+     * @return true when it succeeds.
+     */
+
+    bool connect_on_host(const std::vector<std::string> &a)
+    {
+        require(a[1] == "SPEARKA_SOURCE=" + checkout() && a[2] == "SPEARKA_STATE_DIR=" + state() &&
+            a[3] == "SPEARKA_CONNECT_RUN=" + run_dir &&
+            a[4] == "SPEARKA_LAUNCH_ROOT=" + p.parent + "/candidate", "on the directories of the bridge");
+        if (a[6] == "stop") {
+            host_down();
+            return true;
+        }
+        if (a[6] == "status")
+            return host_up;
+        if (host_up)
+            return true;
+        if (lock >= 0)
+            return false;
+
+        std::vector<std::string> given;
+        for (size_t i = 7; i < a.size(); ++i) {
+            if (a[i] == "--ask" || a[i] == "--auto")
+                given.push_back("--spearka-arg=" + a[i]);
+            else if (a[i].find('=') != std::string::npos)
+                given.push_back(a[i]);
+        }
+        given.push_back("--root=" + a[4].substr(a[4].find('=') + 1));
+        given.push_back("--root=" + checkout());
+        host_started.assign(a.begin() + 7, a.end());
+        host_bridge(given, a.back() == "--net-watch");
+        return true;
+    }
+
+    /**
      * @brief Does to the fixture what a command would do to a machine.
      *
      * @param a     The command.
@@ -115,6 +267,8 @@ private:
             if (a[1] == "clone")
                 return fs::create_directory(a.back());
             const bool main = a[2] == checkout();
+            if (has("cat-file"))
+                return supported;
             if (has("--show-toplevel"))
                 *out = a[2] + "\n";
             else if (has("rev-parse HEAD"))
@@ -139,12 +293,21 @@ private:
                 *out = running ? id + "\n" : "";
                 if (!other_mounts.empty())
                     *out += std::string(64, 'd') + "\n";
+                if (session)
+                    *out += session_id + "\n";
+            } else if (a[1] == "inspect" && a.back() == session_id) {
+                *out = session_id + "\ntrue\n\n\nabc\n" + checkout() + "|/opt/llm/spearka\n" + state() +
+                    "|/state\n";
             } else if (a[1] == "inspect") {
-                *out = a.back() + "\ntrue\n" + (a.back() == id ? label : "") + "\n\n" +
+                *out = a.back() + "\ntrue\n" + (a.back() == id ? label : "") + "\n\n\n" +
                     (a.back() == id ? mounts : other_mounts);
+            } else if (a[1] == "stop" && a.back() == session_id) {
+                require(!host_up, "a session is stopped after its bridge");
+                session = false;
             } else if (a[1] == "stop") {
                 running = false;
             } else {
+                require(!p.host.on(), "a bridge of the host is not stopped from a container");
                 return line == "/usr/bin/docker exec " + id +
                     " /opt/llm/spear/docker/spearka-connect stop";
             }
@@ -175,6 +338,8 @@ private:
             if (a[1] == "--build") {
                 fs::create_directory(a[2] + "/bin");
                 std::ofstream(a[2] + "/bin/spearka-chat") << "new";
+                if (seize && a[2] != p.work + "/build")
+                    seize = !take_lock();
             }
             return true;
         }
@@ -182,13 +347,13 @@ private:
             return true;
         if (a[0] == p.work + "/build/bin/spearka-chat") {
             if (has("suspend")) {
-                require(running, "suspended while it runs");
+                require(running || host_up, "suspended while it runs");
                 std::ofstream(p.work + "/sessions.json") << "{}";
                 suspended++;
             } else if (has("--rolled-back")) {
                 resumed_rolled_back++;
             } else {
-                require(restarted, "resumed on the new version");
+                require(restarted || host_up, "resumed on the new version");
                 resumed++;
             }
             return true;
@@ -204,12 +369,16 @@ private:
             images[a[9] + "-content"] = "new-base-content";
             return true;
         }
+        if (a[0] == "/usr/bin/env" && a.size() > 6 && a[5] == p.work + "/source/docker/spearka-connect")
+            return connect_on_host(a);
         if (a[0] == "/usr/bin/env") {
             require(a[1] == "SPEARKA_SOURCE=" + checkout() &&
                 a[2] == p.work + "/source/scripts/docker/spearka", "launcher of the copy, on the checkout");
             if (has("--stop"))
                 restarted = false;
-            else if (has("start"))
+            else if (has("start") && lock >= 0)
+                return false;
+            else if (has("start") || has("--attach true"))
                 restarted = true;
             return true;
         }
@@ -251,8 +420,11 @@ struct Fixture {
         top = fs::canonical(tmp);
         const std::string parent = top + "/llm";
         for (const char *dir : {"/llm", "/llm/spear", "/llm/spear/bin", "/llm/spear-state",
-                                "/llm/candidate", "/work"})
+                                "/llm/candidate", "/work", "/run", "/proc"})
             fs::create_directory(top + dir);
+        m.proc = top + "/proc";
+        m.run_dir = top + "/run";
+        m.process("self", {});
         std::ofstream(parent + "/spear/bin/spearka-chat") << "old";
         if (renamed) {
             fs::rename(parent + "/spear", parent + "/spearka");
@@ -276,7 +448,54 @@ struct Fixture {
      * @brief Removes the directories.
      */
 
-    ~Fixture() { fs::remove_all(top); }
+    ~Fixture()
+    {
+        if (m.lock >= 0)
+            close(m.lock);
+        fs::remove_all(top);
+    }
+
+    /**
+     * @brief Runs a bridge on the host, and plans for it as the controller does.
+     *
+     * @param container  Whether a container runs beside it.
+     */
+
+    void run_host_bridge(bool container)
+    {
+        std::string why;
+        fs::create_directory(m.state() + "/connect");
+        std::ofstream(m.state() + "/connect/control-plane.key") << "key\n";
+        setenv("SPEARKA_CONNECT_RUN", m.run_dir.c_str(), 1);
+        unsetenv("SPEARKA_BRIDGE_PORT");
+        unsetenv("CONTROL_PLANE_API_KEY");
+        m.host_bridge({"--spearka-arg=--auto", "--thinking=bounded", "--thinking-budget=4096",
+                       "--host-session=" + top + "/host.sock", "--root=" + m.p.parent + "/candidate",
+                       "--root=" + m.p.parent + "/spearka"}, true);
+        m.running = container;
+        if (!container)
+            m.p.container = "";
+        require(find_host_bridge(m.p, m, why) && m.p.host.on(), "the bridge of the host: " + why);
+        j.plan = m.p;
+    }
+
+    /**
+     * @brief Checks that the bridge of the host runs with the settings it had.
+     *
+     * @param what  What was tried.
+     */
+
+    void check_host(const std::string &what)
+    {
+        std::string why;
+        Plan now = m.p;
+        require(find_host_bridge(now, m, why) && now.host == m.p.host, what + ": bridge as before " + why);
+        require(m.host_started.empty() || m.host_started == std::vector<std::string>{"--auto",
+                "--thinking=bounded", "--thinking-budget=4096", "--host-session=" + top + "/host.sock",
+                "--net-watch"}, what + ": started with every setting");
+        require(m.p.container.empty() ? !m.restarted : m.running || m.restarted,
+            what + ": a container only where one ran");
+    }
 
     /**
      * @brief Runs the checks of the plan.
@@ -534,6 +753,233 @@ static void test_offline()
         require(text_of(f.m.p.parent + "/spearka/bin/spearka-chat") == (broken ? "old" : "new"),
             "closed: binaries");
     }
+}
+
+/**
+ * @brief A bridge of the host is read whole, or refused.
+ */
+
+static void test_find_host_bridge()
+{
+	Fixture f(IN_PLACE);
+	Machine &m = f.m;
+	std::string why;
+	Plan now = m.p;
+	require(find_host_bridge(now, m, why) && !now.host.on(), "none runs");
+	f.run_host_bridge(true);
+
+	const HostBridge &host = m.p.host;
+	require(host.mode == "auto" && host.thinking == "bounded 4096" && host.watch &&
+		host.session == f.top + "/host.sock" && host.root == m.p.parent + "/candidate" &&
+		host.run == m.run_dir, "every setting is read");
+	require(f.allowed(), "a container beside it");
+	m.session = true;
+	require(f.allowed(), "and a session it drives");
+	bool background = true;
+	require(find_container(now, m, background, why) && now.container == id, "which is not the container");
+	m.supported = false;
+	require(!f.allowed(), "a deployed version that could not run it again");
+	m.supported = true;
+	fs::resize_file(m.state() + "/connect/control-plane.key", 0);
+	require(!f.allowed(), "a tunnel whose key is not kept");
+	std::ofstream(m.state() + "/connect/control-plane.key") << "key\n";
+
+	// Without the bridge in the plan it would be started a second time, in a
+	// container.
+
+	m.p.host = {};
+	require(!f.allowed(), "a plan that does not know the bridge");
+
+	// host_command is not offered where it was not, and the mode is safe.
+
+	const std::string root = "--root=" + m.p.parent + "/spearka";
+	m.process("100", m.bridge_line({"--thinking=off", root}));
+	require(find_host_bridge(now, m, why) && now.host.session.empty() && now.host.mode == "safe",
+		"nothing is added");
+
+	const std::vector<std::vector<std::string>> refused{
+		{root},
+		{"--thinking=bounded", root},
+		{"--thinking=off", "--thinking-budget=5", root},
+		{"--thinking=off"},
+		{"--thinking=off", "--root=/elsewhere"},
+		{"--thinking=off", "--spearka-arg=--fresh", root},
+		{"--thinking=off", "--host-session=relative.sock", root},
+		{"--thinking=off", "--host-session=", root},
+		{"--thinking=off", "--allow-origin", "x", root},
+		{"--thinking=off", "--port", "9000", root},
+	};
+	for (const auto &given : refused) {
+		m.process("100", m.bridge_line(given));
+		require(!find_host_bridge(now, m, why) && !now.host.on(), "refused: " + given.front());
+	}
+	m.process("100", m.bridge_line({"--thinking=off", root}));
+
+	// The record of another process, or none, would make the stop do nothing.
+
+	std::ofstream(m.run_dir + "/bridge.pid") << "7\n";
+	require(!find_host_bridge(now, m, why), "another process recorded");
+	fs::remove(m.run_dir + "/bridge.pid");
+	require(!find_host_bridge(now, m, why), "no record");
+	std::ofstream(m.run_dir + "/bridge.pid") << "100\n";
+	m.process("102", m.bridge_line({"--thinking=off", root}));
+	require(!find_host_bridge(now, m, why), "two of them");
+
+	// A container can write any command line, but not be on the host.
+
+	m.process("102", m.bridge_line({"--spearka-arg=--auto", "--thinking=off", root}), "pid:[2]");
+	require(find_host_bridge(now, m, why) && now.host.mode == "safe", "a process of a container");
+	fs::remove(m.proc + "/102/ns/pid");
+	require(!find_host_bridge(now, m, why), "a process that cannot be placed");
+	fs::remove_all(m.proc + "/102");
+
+	close(m.lock);
+	m.lock = -1;
+	require(!find_host_bridge(now, m, why), "a process without the lock");
+	fs::remove(m.proc + "/self/ns/pid");
+	require(!find_host_bridge(now, m, why), "processes that cannot be read");
+
+	// A lock nobody accounts for is a bridge that would be in the way.
+
+	Fixture g(IN_PLACE);
+	g.m.p.container = "";
+	g.m.running = false;
+	require(g.allowed(), "closed");
+	fs::create_directory(g.m.state() + "/connect");
+	require(g.m.take_lock() && !g.allowed(), "a bridge that is not found");
+	unsetenv("SPEARKA_CONNECT_RUN");
+}
+
+/**
+ * @brief The bridge of the host goes through a deployment as it was.
+ *
+ * @param container  Whether a container runs beside it.
+ */
+
+static void test_host_bridge(bool container)
+{
+	{
+		Fixture f(IN_PLACE);
+		std::string why;
+		f.run_host_bridge(container);
+		f.m.session = true;
+		require(execute(f.j, f.m, why) && why.empty() && f.j.state == COMPLETE, "host: full run " + why);
+		require(f.m.host_attempts == 1 && !f.m.session, "host: started once, its session ended");
+		require(f.m.suspended == 1 && f.m.resumed == 1, "host: sessions carried over");
+		require(f.m.head == new_commit, "host: new source");
+		require(text_of(f.m.p.parent + "/spearka/bin/spearka-chat") == "new", "host: new binary");
+		f.check_host("host: full run");
+	}
+
+	for (const char *command : {"bridge suspend", "docker stop -t 30 cccc",
+				    "source/docker/spearka-connect stop", "ctest --test-dir CHECKOUT",
+				    "docker tag spearka-next:1-project spearka:1-project", "--attach true",
+				    "source/docker/spearka-connect start",
+				    "source/docker/spearka-connect status"}) {
+		const std::string name = command;
+		if (!container && (name == "--attach true" || name.starts_with("docker stop")))
+			continue;
+		Fixture f(IN_PLACE);
+		std::string why;
+		f.run_host_bridge(container);
+		f.m.fail = name;
+		if (auto at = f.m.fail.find("CHECKOUT"); at != std::string::npos)
+			f.m.fail.replace(at, 8, f.m.p.parent);
+		require(!execute(f.j, f.m, why) && f.j.state == ROLLED_BACK, "host: " + name + ": " + why);
+		f.check_host("host: " + name);
+		require(text_of(f.m.p.parent + "/spearka/bin/spearka-chat") == "old", "host: " + name + ": binary");
+
+		// Until its stop is begun the former bridge is not touched, nor its source.
+
+		const bool untouched = name == "bridge suspend" || name.starts_with("docker stop");
+		require(f.m.head == (untouched ? new_commit : old_commit), "host: " + name + ": source");
+		require(!untouched || f.m.host_attempts == 0, "host: " + name + ": not started again");
+	}
+
+	for (const char *command : {"bridge suspend", "source/docker/spearka-connect stop",
+				    "source/docker/spearka-connect start", "source/docker/spearka-connect status",
+				    "bridge resume"}) {
+		Fixture f(IN_PLACE);
+		const std::string name = command;
+		std::string why;
+		bool killed = false;
+		f.run_host_bridge(container);
+		f.m.kill = name;
+		try {
+			execute(f.j, f.m, why);
+		} catch (const Killed &) {
+			killed = true;
+		}
+		Journal again;
+		require(killed && load_journal(f.m.p.work, again) && again.plan.host == f.m.p.host,
+			"host: " + name + ": the journal has the bridge");
+		require(execute(again, f.m, why) && again.state == COMPLETE, "host: " + name + ": resumed " + why);
+		f.check_host("host: resumed after " + name);
+	}
+	unsetenv("SPEARKA_CONNECT_RUN");
+}
+
+/**
+ * @brief A bridge in the way is not tried twice, and a rollback waits for it.
+ */
+
+static void test_host_conflict()
+{
+	Fixture f(IN_PLACE);
+	std::string why;
+	f.run_host_bridge(false);
+	f.m.seize = true;
+	require(!execute(f.j, f.m, why) && f.j.state == ROLLING_BACK, "conflict: rollback incomplete");
+	require(f.m.host_attempts == 1 && why.find("another bridge") != std::string::npos,
+		"conflict: one attempt, " + why);
+	close(f.m.lock);
+	f.m.lock = -1;
+	require(!execute(f.j, f.m, why) && f.j.state == ROLLED_BACK, "conflict: then rolled back " + why);
+	f.check_host("conflict");
+
+	// The bridge a container was to run finds one of the host in its place.
+
+	Fixture g(IN_PLACE);
+	g.m.seize = true;
+	fs::create_directory(g.m.state() + "/connect");
+	require(!execute(g.j, g.m, why) && g.j.state == ROLLING_BACK, "conflict: a container " + why);
+	close(g.m.lock);
+	g.m.lock = -1;
+	require(!execute(g.j, g.m, why) && g.j.state == ROLLED_BACK, "conflict: the container is back");
+	g.check_old("conflict");
+	unsetenv("SPEARKA_CONNECT_RUN");
+}
+
+/**
+ * @brief The journal and the authorization are held to the bridge they name.
+ */
+
+static void test_host_records()
+{
+	Fixture f(IN_PLACE);
+	std::string why;
+	f.run_host_bridge(true);
+	require(save_authorization(f.m.p, old_commit, 100), "authorized");
+	Plan other = f.m.p;
+	other.host.session = "";
+	require(!take_authorization(other, old_commit, 10, why), "another bridge");
+	require(take_authorization(f.m.p, old_commit, 10, why), "this bridge");
+
+	const std::string path = f.m.p.work + "/journal";
+	Journal read;
+	require(save_journal(f.j) && load_journal(f.m.p.work, read) && read.plan.host == f.m.p.host, "read back");
+	const std::string good = text_of(path);
+	for (const auto &[from, to] : std::map<std::string, std::string>{
+			{"host_mode=auto", "host_mode="}, {"host_watch=1", "host_watch=2"},
+			{"host_thinking=bounded 4096", "host_thinking=bounded"},
+			{"host_session=/", "host_session="}, {"host_watch=1\n", ""}}) {
+		std::string bad = good;
+		const size_t at = bad.find(from);
+		require(at != std::string::npos, "the journal has " + from);
+		std::ofstream(path) << bad.replace(at, from.size(), to);
+		require(!load_journal(f.m.p.work, read), "a journal with " + to + " for " + from);
+	}
+	unsetenv("SPEARKA_CONNECT_RUN");
 }
 
 /**
@@ -1192,6 +1638,11 @@ int main()
     }
     test_find_container();
     test_offline();
+    test_find_host_bridge();
+    test_host_bridge(false);
+    test_host_bridge(true);
+    test_host_conflict();
+    test_host_records();
     test_automatic();
     test_authorization();
     test_base_policy();

@@ -2,6 +2,7 @@
 #include "controller.h"
 #include <algorithm>
 #include <cstdio>
+#include <cstdlib>
 #include <ctime>
 #include <filesystem>
 #include <sstream>
@@ -90,7 +91,7 @@ bool validate_plan(const Plan &p)
                                    "0123456789._/-") == std::string::npos &&
         (p.image.empty() || image_ok(p.image)) && valid_commit(p.request.commit) &&
         (p.container.empty() || (p.container.size() == 64 && valid_commit(p.container))) &&
-        base_policy_ok(p.base);
+        base_policy_ok(p.base) && (!p.host.on() || host_bridge_ok(p.host));
 }
 
 /**
@@ -183,6 +184,10 @@ static bool real_directory(const fs::path &path)
 struct Container {
     std::string id;
     std::vector<std::string> labels;
+
+    // The session of a bridge of the host it runs; "" for any other container.
+
+    std::string session;
     std::vector<std::pair<fs::path, std::string>> mounts;
 };
 
@@ -199,14 +204,17 @@ static bool inspect(Runner &r, const std::string &id, Container &c)
 {
     std::string text;
     if (!r.run({docker, "inspect", "--type", "container", "--format",
-        "{{.Id}}\n{{.State.Running}}\n{{index .Config.Labels \"spearka.editor\"}}\n{{index .Config.Labels \"spear.editor\"}}\n{{range .Mounts}}{{printf \"%s|%s\\n\" .Source .Destination}}{{end}}",
+        "{{.Id}}\n{{.State.Running}}\n{{index .Config.Labels \"spearka.editor\"}}\n{{index .Config.Labels \"spear.editor\"}}\n{{index .Config.Labels \"spearka.bridge-session\"}}\n{{range .Mounts}}{{printf \"%s|%s\\n\" .Source .Destination}}{{end}}",
         id}, &text))
         return false;
     std::istringstream lines(text);
     std::string running, label, former;
     if (!std::getline(lines, c.id) || c.id != id || !std::getline(lines, running) ||
-        running != "true" || !std::getline(lines, label) || !std::getline(lines, former))
+        running != "true" || !std::getline(lines, label) || !std::getline(lines, former) ||
+        !std::getline(lines, c.session))
         return false;
+    if (c.session == "<no value>")
+        c.session.clear();
     for (const auto &value : {label, former})
         if (!value.empty() && value != "<no value>")
             c.labels.push_back(value);
@@ -289,7 +297,32 @@ static std::string data_path(const Plan &p, const std::string &suffix)
 }
 
 /**
+ * @brief Finds the bridge that runs on the host on the directories of a plan.
+ *
+ * @param p    The plan; receives the bridge.
+ * @param r    The machine.
+ * @param why  Receives the reason of a refusal.
+ * @return true when there is none, or one that can be stopped and started again.
+ */
+
+bool find_host_bridge(Plan &p, const Runner &r, std::string &why)
+{
+	std::error_code ec, ec_source;
+	const std::string state = fs::weakly_canonical(data_path(p, "-state"), ec).string();
+	const std::string source = fs::weakly_canonical(data_path(p, ""), ec_source).string();
+
+	if (ec || ec_source) {
+		why = "the directories of " + p.parent + " cannot be read";
+		return false;
+	}
+
+	return read_host_bridge(r.processes(), state, source, p.host, why);
+}
+
+/**
  * @brief Finds the container that runs SPEARKA on the directories of a plan.
+ *
+ * The containers of the sessions a bridge of the host drives are not it.
  *
  * @param p           The plan; receives the container, "" when none runs.
  * @param r           Runs docker.
@@ -314,6 +347,8 @@ bool find_container(Plan &p, Runner &r, bool &background, std::string &why)
             why = "container " + id.substr(0, 12) + " cannot be inspected";
             return false;
         }
+        if (!c.session.empty())
+            continue;
         for (const auto &[from, to] : c.mounts) {
             if (to != "/state" || from != data_path(p, "-state"))
                 continue;
@@ -335,12 +370,13 @@ bool find_container(Plan &p, Runner &r, bool &background, std::string &why)
  * @param r            Runs docker.
  * @param selected_id  The container that is to be stopped; "" when none may run.
  * @param why          Receives the reason of a refusal.
+ * @param driven       Whether the sessions of the bridge of the host may still run.
  * @param source_dest  Receives where that container has the checkout; may be null.
  * @return true when only that container uses them, and none reaches the controller.
  */
 
 static bool check_containers(const Plan &p, Runner &r, const std::string &selected_id,
-                             std::string &why, std::string *source_dest = nullptr)
+                             std::string &why, bool driven, std::string *source_dest = nullptr)
 {
     std::vector<std::string> ids;
     if (!running_ids(r, ids)) {
@@ -374,7 +410,7 @@ static bool check_containers(const Plan &p, Runner &r, const std::string &select
             if (from == data_path(p, "") &&
                 (to == "/opt/llm/spear" || to == "/opt/llm/spearka")) {
                 source = true;
-                if (source_dest)
+                if (source_dest && id == selected_id)
                     *source_dest = to;
             }
             if (to == "/state" && (from == fs::path(p.parent) / "spear-state" ||
@@ -391,7 +427,8 @@ static bool check_containers(const Plan &p, Runner &r, const std::string &select
                 return false;
             }
             selected = true;
-        } else if (affected || ours) {
+        } else if ((affected || ours) &&
+                   !(driven && p.host.on() && state && !c.session.empty())) {
             why = "another running container uses the directories: " + id.substr(0, 12);
             return false;
         }
@@ -413,6 +450,68 @@ static bool check_containers(const Plan &p, Runner &r, const std::string &select
 bool needs_rename(const std::string &parent)
 {
     return !real_directory(parent + "/spearka");
+}
+
+/**
+ * @brief Checks that the bridge is where the plan has it, and can be put back.
+ *
+ * @param p         The plan.
+ * @param r         Runs git, and gives the processes.
+ * @param previous  The commit that is deployed.
+ * @param why       Receives the reason of a refusal.
+ * @return true when it is.
+ */
+
+static bool check_bridge(const Plan &p, Runner &r, const std::string &previous, std::string &why)
+{
+	Plan now = p;
+	bool held = false;
+
+	if (!find_host_bridge(now, r, why))
+		return false;
+
+	if (now.host != p.host) {
+		why = p.host.on() ? "the bridge of the host was stopped or started otherwise since" :
+			"a bridge runs on the host, which the plan does not know";
+		return false;
+	}
+
+	if (!p.host.on()) {
+		if (!p.container.empty())
+			return true;
+
+		if (!bridge_held(data_path(p, "-state"), held) || held) {
+			why = "a bridge serves " + data_path(p, "-state") +
+				" and is found neither in a container nor on the host";
+			return false;
+		}
+
+		return true;
+	}
+
+	if (p.rename) {
+		why = "a bridge runs on the host: stop it before the directories are renamed";
+		return false;
+	}
+
+	if (!r.run({git, "-C", data_path(p, ""), "cat-file", "-e",
+		    previous + ":docker/spearka-chat-container"})) {
+		why = "the version deployed cannot run a bridge on the host, so that a rollback could "
+		      "not start it: stop that bridge, deploy, then start it again";
+		return false;
+	}
+
+	// A key given for one run only went with the shell that gave it.
+
+	std::error_code ec;
+	const std::string key = data_path(p, "-state") + "/connect/control-plane.key";
+
+	if (!getenv("CONTROL_PLANE_API_KEY") && (fs::file_size(key, ec) == 0 || ec)) {
+		why = "the tunnel of the host could not be started again: its key is not kept in " + key;
+		return false;
+	}
+
+	return true;
 }
 
 /**
@@ -479,7 +578,7 @@ bool preflight(const Plan &p, Runner &r, std::string &previous, std::string &why
         why = "the commit does not descend from the one that is deployed";
         return false;
     }
-    return check_containers(p, r, p.container, why);
+    return check_bridge(p, r, previous, why) && check_containers(p, r, p.container, why, true);
 }
 
 struct Context {
@@ -659,6 +758,8 @@ static bool sessions(Context &c, const std::vector<std::string> &command)
 
 static bool suspend_sessions(Context &c)
 {
+    if (c.p().host.on())
+        return sessions(c, {"suspend"});
     if (c.p().container.empty())
         return true;
     bool running = false;
@@ -668,7 +769,9 @@ static bool suspend_sessions(Context &c)
 }
 
 /**
- * @brief Step: stops the bridge, the tunnel and the container.
+ * @brief Step: stops the container, with the bridge and the tunnel it may run.
+ *
+ * Beside a bridge of the host it runs neither: the next step stops them there.
  *
  * @param c  The run.
  * @return true on success.
@@ -684,13 +787,97 @@ static bool stop_container(Context &c)
     if (!running)
         return true;
     std::string mount;
-    return check_containers(c.p(), c.r, c.p().container, c.why, &mount) &&
-        c.r.run({docker, "exec", c.p().container, mount + "/docker/spearka-connect", "stop"}) &&
+    return check_containers(c.p(), c.r, c.p().container, c.why, true, &mount) &&
+        (c.p().host.on() ||
+         c.r.run({docker, "exec", c.p().container, mount + "/docker/spearka-connect", "stop"})) &&
         c.r.run({docker, "stop", "-t", "30", c.p().container});
 }
 
 /**
- * @brief Step: checks that no container uses the directories any more.
+ * @brief Runs spearka-connect on the host, on the bridge of the plan.
+ *
+ * It is the one of the copy, as the launcher is.
+ *
+ * @param c        The run.
+ * @param command  Its arguments.
+ * @return true on success.
+ */
+
+static bool host_connect(Context &c, const std::vector<std::string> &command)
+{
+	std::vector<std::string> args{env, "SPEARKA_SOURCE=" + c.checkout(),
+				      "SPEARKA_STATE_DIR=" + data_path(c.p(), "-state"),
+				      "SPEARKA_CONNECT_RUN=" + c.p().host.run,
+				      "SPEARKA_LAUNCH_ROOT=" + c.p().host.root,
+				      c.source() + "/docker/spearka-connect"};
+
+	args.insert(args.end(), command.begin(), command.end());
+
+	return c.r.run(args);
+}
+
+/**
+ * @brief Stops the containers of sessions whose bridge is gone.
+ *
+ * A bridge that had to be killed leaves them. One that ends meanwhile is no
+ * failure: what is left is looked for afterwards.
+ *
+ * @param c  The run.
+ * @return true when the containers could be listed.
+ */
+
+static bool stop_session_containers(Context &c)
+{
+	std::vector<std::string> ids;
+
+	if (!running_ids(c.r, ids))
+		return false;
+
+	for (const auto &id : ids) {
+		Container found;
+
+		if (!inspect(c.r, id, found) || found.session.empty())
+			continue;
+
+		for (const auto &[from, to] : found.mounts)
+			if (to == "/state" && from == data_path(c.p(), "-state"))
+				c.r.run({docker, "stop", "-t", "30", id});
+	}
+
+	return true;
+}
+
+/**
+ * @brief Step: stops the bridge and the tunnel of the host, and their sessions.
+ *
+ * The session host is another program, the operator's: it is left alone.
+ *
+ * @param c  The run.
+ * @return true on success.
+ */
+
+static bool stop_host_bridge(Context &c)
+{
+	bool held = false;
+
+	if (!c.p().host.on())
+		return true;
+
+	if (!host_connect(c, {"stop"}) || !stop_session_containers(c)) {
+		c.why = "the bridge of the host or its sessions could not be stopped";
+		return false;
+	}
+
+	if (!bridge_held(data_path(c.p(), "-state"), held) || held) {
+		c.why = "a bridge still serves " + data_path(c.p(), "-state");
+		return false;
+	}
+
+	return true;
+}
+
+/**
+ * @brief Step: checks that no container and no bridge uses the directories any more.
  *
  * @param c  The run.
  * @return true on success.
@@ -698,7 +885,14 @@ static bool stop_container(Context &c)
 
 static bool verify_offline(Context &c)
 {
-    return check_containers(c.p(), c.r, "", c.why);
+    bool held = false;
+    if (!check_containers(c.p(), c.r, "", c.why, false))
+        return false;
+    if (!bridge_held(data_path(c.p(), "-state"), held) || held) {
+        c.why = "a bridge still serves " + data_path(c.p(), "-state");
+        return false;
+    }
+    return true;
 }
 
 /**
@@ -798,7 +992,71 @@ static bool launcher(Context &c, const std::vector<std::string> &command)
 }
 
 /**
+ * @brief Starts the bridge and the tunnel where the plan has them.
+ *
+ * On the host every setting is named, so that none is taken from a record that
+ * changed meanwhile, and host_command is offered only when it was.
+ *
+ * @param c  The run.
+ * @return true on success.
+ */
+
+static bool start_bridge(Context &c)
+{
+	const HostBridge &host = c.p().host;
+
+	if (!host.on())
+		return launcher(c, {"--attach", "spearka-connect", "start"});
+
+	const size_t blank = host.thinking.find(' ');
+	std::vector<std::string> command{"start", "--" + host.mode,
+					 "--thinking=" + host.thinking.substr(0, blank)};
+
+	if (blank != std::string::npos)
+		command.push_back("--thinking-budget=" + host.thinking.substr(blank + 1));
+
+	if (!host.session.empty())
+		command.push_back("--host-session=" + host.session);
+
+	command.push_back(host.watch ? "--net-watch" : "--no-net-watch");
+
+	return host_connect(c, command);
+}
+
+/**
+ * @brief Tells whether a bridge that is not the plan's serves the state directory.
+ *
+ * @param c  The run; its reason is set when one does, or when it cannot be told.
+ * @return true when another attempt to start would fail as well.
+ */
+
+static bool bridge_conflict(Context &c)
+{
+	Plan now = c.p();
+	bool held = false;
+
+	if (!find_host_bridge(now, c.r, c.why))
+		return true;
+
+	if (!c.p().host.on()) {
+		if (now.host.on())
+			c.why = "a bridge of the host serves " + data_path(c.p(), "-state");
+
+		return now.host.on();
+	}
+
+	if (now.host.on() || (bridge_held(data_path(c.p(), "-state"), held) && !held))
+		return false;
+
+	c.why = "another bridge serves " + data_path(c.p(), "-state");
+
+	return true;
+}
+
+/**
  * @brief Step: starts the container, the bridge and the tunnel.
+ *
+ * Beside a bridge of the host, a container is started only where one ran.
  *
  * @param c  The run.
  * @return true on success.
@@ -806,16 +1064,19 @@ static bool launcher(Context &c, const std::vector<std::string> &command)
 
 static bool start(Context &c)
 {
+    if (c.p().host.on() && !c.p().container.empty() && !launcher(c, {"--attach", "true"}))
+        return false;
+
     // The tunnel may need a second attempt; starting twice starts nothing twice.
 
-    return launcher(c, {"--attach", "spearka-connect", "start"}) ||
-        launcher(c, {"--attach", "spearka-connect", "start"});
+    return start_bridge(c) || (!bridge_conflict(c) && start_bridge(c));
 }
 
 /**
  * @brief Step: checks that the bridge and the tunnel answer.
  *
  * Where nothing ran before, nothing is left running: the start was the check.
+ * A bridge of the host must have the settings it had.
  *
  * @param c  The run.
  * @return true on success.
@@ -823,6 +1084,14 @@ static bool start(Context &c)
 
 static bool verify_status(Context &c)
 {
+    if (c.p().host.on()) {
+        Plan now = c.p();
+        if (!host_connect(c, {"status"}) || !find_host_bridge(now, c.r, c.why))
+            return false;
+        if (now.host != c.p().host)
+            c.why = "the bridge of the host does not have its former settings";
+        return now.host == c.p().host;
+    }
     return launcher(c, {"--attach", "spearka-connect", "status"}) &&
         (!c.p().container.empty() || launcher(c, {"--stop"}));
 }
@@ -1094,6 +1363,7 @@ static const Step steps[] = {
     {"revalidate", revalidate},
     {"suspend sessions", suspend_sessions},
     {"stop container", stop_container},
+    {"stop host bridge", stop_host_bridge},
     {"verify offline", verify_offline},
     {"rename directories", rename_directories},
     {"fast-forward main", fast_forward},
@@ -1186,13 +1456,31 @@ static bool restore_main(Context &c)
 
 static bool roll_back(Context &c)
 {
-    if (step_of(c.j.step) >= step_of("start") && !launcher(c, {"--stop"})) {
-        c.why = "the new container does not stop";
-        return false;
+    const bool host = c.p().host.on();
+    if (step_of(c.j.step) >= step_of("start")) {
+        if ((!host || !c.p().container.empty()) && !launcher(c, {"--stop"})) {
+            c.why = "the new container does not stop";
+            return false;
+        }
+        if (!stop_host_bridge(c))
+            return false;
     }
     bool running = false;
     if (!c.p().container.empty() && !is_running(c.r, c.p().container, running))
         return false;
+
+    // Once its stop was begun, a bridge of the host may have lost its tunnel:
+    // it is started again, which leaves alone what still runs.
+
+    if (host) {
+        bool held = false;
+        if (!bridge_held(data_path(c.p(), "-state"), held)) {
+            c.why = "it cannot be told whether the bridge of the host runs";
+            return false;
+        }
+        running = held && (running || c.p().container.empty()) &&
+            step_of(c.j.step) < step_of("stop host bridge");
+    }
 
     // While the former container runs, nothing was changed under it yet.
 
@@ -1220,10 +1508,11 @@ static bool roll_back(Context &c)
             return false;
         }
     }
-    if (c.p().container.empty())
+    if (c.p().container.empty() && !host)
         return true;
     if (!running && !start(c)) {
-        c.why = "the former version is back in place, but does not start";
+        c.why = "the former version is back in place, but does not start" +
+            (c.why.empty() ? "" : ": " + c.why);
         return false;
     }
     if (present(c.p().work + "/sessions.json") &&

@@ -34,6 +34,11 @@ for name in SPEARKA_TRACE SPEARKA_TRACE_FILE SPEARKA_RECORD_TURNS \
     esac
     options="$options -e $name"
 done
+
+# The Maintenance Controller tells the containers of a bridge's sessions by it.
+
+[ -z "${SPEARKA_BRIDGE_SESSION:-}" ] ||
+    options="$options --label spearka.bridge-session=$SPEARKA_BRIDGE_SESSION"
 export SPEARKA_DOCKER_ARGS="${SPEARKA_DOCKER_ARGS:+$SPEARKA_DOCKER_ARGS }$options"
 
 # Without an option the launcher would open a shell.

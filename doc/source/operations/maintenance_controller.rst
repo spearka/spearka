@@ -387,6 +387,110 @@ continued when the bridge now gives other permission flags. A chat opened by
 hand in the container is not started again; its stored conversation is loaded
 the next time one is opened there.
 
+A bridge that runs on the host
+------------------------------
+
+A bridge started on the host (:ref:`bridge_host_session`) is found by the
+controller itself: the process of the host that holds
+``connect/bridge.lock`` of the state directory, and whose command line is the
+one ``spearka-connect`` gives. It is stopped and started again on the host,
+never in a container, by the ``spearka-connect`` of the commit, with the
+permission mode, the thinking profile, the ``--host-session`` socket, the launch
+directory and the watcher it had. ``host_command`` is not offered when it was
+not. The journal and the authorization name these settings, so that ``resume``
+and a rollback use them too. A container that ran beside it is stopped and
+started again without a bridge; none is started where none ran.
+
+``spearka-session --auto``, which the operator runs, is neither stopped nor
+started. The session host of a container (``spearka --host-session``) ends with
+that container: the bridge keeps its socket and ``host_command`` runs nothing
+until ``spearka-connect restart --host-session`` gives it another.
+
+The deployment is refused before anything stops when:
+
+* the bridge has an option that a restart would lose, such as
+  ``--spearka-arg``, another port or another checkout;
+* it is not the one recorded in the runtime directory (``SPEARKA_CONNECT_RUN``,
+  else ``XDG_RUNTIME_DIR``): run the controller in a session that has the same;
+* the key of the tunnel is not kept, or the directories are still to be renamed;
+* a bridge holds the state directory and is found neither on the host nor in a
+  container;
+* the version deployed has no ``docker/spearka-chat-container``: a rollback
+  could not start the bridge. That one deployment is done with the bridge
+  stopped (:ref:`first_host_deployment`).
+
+The containers of its sessions are known by the label
+``spearka.bridge-session``. Those started before a version that sets it count as
+other containers: end these sessions first.
+
+.. _first_host_deployment:
+
+The first deployment to a bridge on the host
+--------------------------------------------
+
+The version deployed cannot run a bridge on the host, so nothing may depend on
+one during this deployment. It is done offline: a failure puts the former version
+back and starts nothing. The sessions of the bridge end and are not resumed.
+Its stop cuts ``host_command`` too, so the work is done by a unit of the user's
+systemd and never by a command sent through the bridge.
+
+Commit first: the checkout must be clean, on ``develop``. Install the controller
+of that commit (``scripts/install-maintenance.sh``), and check that
+``spearka-deploy --auto status`` says ``off``. Note the settings of the bridge
+with ``spearka-connect status``: they are given explicitly below.
+
+Save this outside every mount, as ``~/.local/bin/spearka-first-host``, executable,
+with the mode, thinking profile and socket the bridge had; leave out
+``--host-session`` if ``host_command`` was not offered:
+
+.. code-block:: bash
+
+   #!/bin/bash
+   connect=/opt/llm/spearka/docker/spearka-connect
+   "$connect" stop || exit 1
+   "$HOME/.local/bin/spearka-maintenance" apply "$@" --preauthorized
+   status=$?
+
+   # 3: deployed, with sessions left behind.
+
+   [ "$status" = 0 ] || [ "$status" = 3 ] || exit "$status"
+   exec "$connect" start --auto --thinking=unrestricted --net-watch \
+       --host-session="$HOME/.local/state/spearka-maintenance/session/host.sock"
+
+Then, in a terminal of the host. ``authorize`` checks the offline plan, so it
+needs the bridge and the container stopped, and it asks the operator to type the
+commit. What follows it asks nothing::
+
+    cd /opt/llm
+    spearka/docker/spearka-connect stop
+    spearka --stop
+    COMMIT=$(git -C spearka rev-parse develop)
+    A="--parent /opt/llm --commit $COMMIT --previous FULL_COMMIT_DEPLOYED --image IMAGE"
+    spearka-maintenance authorize $A
+    systemd-run --user --collect --unit=spearka-first-host \
+        --property=KillMode=process --setenv=SPEARKA_LAUNCH_ROOT=/opt/llm \
+        ~/.local/bin/spearka-first-host $A
+
+``IMAGE`` is the ``SPEARKA_IMAGE`` of ``local.conf``. ``KillMode=process`` lets the
+bridge outlive the unit; ``SPEARKA_LAUNCH_ROOT`` is the directory its sessions
+start in. ``journalctl --user -u spearka-first-host`` has the log. Afterwards
+``spearka-maintenance status --commit $COMMIT`` must say ``complete`` and
+``spearka-connect status`` must show the bridge and the tunnel ready. From then
+on ``spearka-deploy`` handles the bridge of the host by itself.
+
+When the unit fails, no bridge is started, and ``status`` tells what to do:
+
+* ``refused``, or no journal: the checkout is as it was. Start the bridge on the
+  host with the ``start`` line of the script and the same
+  ``SPEARKA_LAUNCH_ROOT``;
+* ``rolled-back``: the former version is in place, detached. It runs a bridge in
+  a container only: ``spearka --attach spearka-connect start``, without
+  ``host_command``. Before another attempt, stop it with ``spearka --stop`` and
+  return with ``git switch develop``;
+* ``running`` or ``rolling-back``: start nothing; repair what the log names, then
+  run ``spearka-maintenance resume --commit $COMMIT``;
+* ``complete``: only the last start failed. Read its log, then run it again.
+
 Rollback and resume
 -------------------
 

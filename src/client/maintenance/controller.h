@@ -24,6 +24,45 @@ struct BasePolicy {
     std::string image;
 };
 
+/**
+ * @brief How the bridge that runs on the host was started.
+ *
+ * It is read from the running bridge, never chosen here: a deployment gives it
+ * back what the operator gave, and adds nothing. An empty mode means that no
+ * bridge runs on the host.
+ */
+
+struct HostBridge {
+	std::string mode;
+	std::string thinking;
+
+	// The socket of the session host; "" when host_command is not offered.
+
+	std::string session;
+
+	// The directory sessions start in, and the one of the runtime records.
+
+	std::string root;
+	std::string run;
+	bool watch = false;
+
+	/**
+	 * @brief Tells whether a bridge runs on the host.
+	 *
+	 * @return true when one does.
+	 */
+
+	bool on() const { return !mode.empty(); }
+
+	/**
+	 * @brief Compares every setting.
+	 *
+	 * @return true when all are the same.
+	 */
+
+	bool operator==(const HostBridge &) const = default;
+};
+
 struct Plan {
     std::string parent;
     std::string candidate;
@@ -53,6 +92,10 @@ struct Plan {
 
     std::string work;
     std::string program;
+
+    // The bridge to stop and start again on the host, beside any container.
+
+    HostBridge host{};
 };
 
 class Runner {
@@ -69,6 +112,14 @@ public:
 
     virtual bool run(const std::vector<std::string> &args,
                      std::string *output = nullptr) = 0;
+
+    /**
+     * @brief Gives where the processes of the machine are described.
+     *
+     * @return The process file system.
+     */
+
+    virtual std::string processes() const { return "/proc"; }
 };
 
 // What a run has reached. "step" names the step being run, so that a run cut
@@ -132,6 +183,50 @@ bool usable_image(const Plan &plan, Runner &runner);
  */
 
 bool find_container(Plan &plan, Runner &runner, bool &background, std::string &why);
+
+/**
+ * @brief Checks the settings of a bridge of the host.
+ *
+ * @param host  The settings.
+ * @return true when a bridge can be started with them.
+ */
+
+bool host_bridge_ok(const HostBridge &host);
+
+/**
+ * @brief Tells whether a bridge serves a state directory, wherever it runs.
+ *
+ * @param state  The state directory.
+ * @param held   Receives the answer.
+ * @return true when it could be told.
+ */
+
+bool bridge_held(const std::string &state, bool &held);
+
+/**
+ * @brief Reads the bridge of the host that serves a state directory.
+ *
+ * @param proc    The process file system.
+ * @param state   The state directory.
+ * @param source  The checkout.
+ * @param host    Receives its settings; empty when no bridge runs on the host.
+ * @param why     Receives the reason of a refusal.
+ * @return true when there is none, or one that can be stopped and started again.
+ */
+
+bool read_host_bridge(const std::string &proc, const std::string &state, const std::string &source,
+		      HostBridge &host, std::string &why);
+
+/**
+ * @brief Finds the bridge that runs on the host on the directories of a plan.
+ *
+ * @param plan    The plan; receives the bridge.
+ * @param runner  The machine.
+ * @param why     Receives the reason of a refusal.
+ * @return true when there is none, or one that can be stopped and started again.
+ */
+
+bool find_host_bridge(Plan &plan, const Runner &runner, std::string &why);
 
 /**
  * @brief Allows, or no longer allows, every commit of a branch to be deployed.

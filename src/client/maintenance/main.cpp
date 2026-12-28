@@ -345,6 +345,28 @@ static void show_commits(const Plan &plan, Runner &runner)
 }
 
 /**
+ * @brief Says what becomes of the bridge that runs on the host, if one does.
+ *
+ * @param plan  The plan.
+ */
+
+static void show_host_bridge(const Plan &plan)
+{
+	const HostBridge &host = plan.host;
+
+	if (!host.on())
+		return;
+
+	std::fprintf(stderr, "The bridge of the host is stopped, then started as it is: %s mode, "
+		"thinking %s, host_command %s%s.\n", host.mode.c_str(), host.thinking.c_str(),
+		host.session.empty() ? "off" : "through ", host.session.c_str());
+
+	if (!plan.container.empty() && host.session.find("/spearka-sessions/") != std::string::npos)
+		std::fputs("Its session host is the one of a container and ends with it: host_command "
+			"runs nothing until the bridge is given another.\n", stderr);
+}
+
+/**
  * @brief Gives the image the launcher is configured to run in the directory.
  *
  * The configuration is shell: it is read as the launcher reads it.
@@ -455,7 +477,7 @@ static int deploy(Plan plan, const std::string &state, bool automatic, bool mail
             plan.image.empty() ? "none is configured, or it" : plan.image.c_str());
         plan.image.clear();
     }
-    if (!find_container(plan, runner, background, why) ||
+    if (!find_host_bridge(plan, runner, why) || !find_container(plan, runner, background, why) ||
         !preflight(plan, runner, previous, why)) {
         std::fprintf(stderr, "Not deployed: %s.\n", why.c_str());
         return refused;
@@ -469,6 +491,7 @@ static int deploy(Plan plan, const std::string &state, bool automatic, bool mail
     show_commits(plan, runner);
     if (!plan.image.empty())
         std::fprintf(stderr, "The image %s is brought to it too.\n", plan.image.c_str());
+    show_host_bridge(plan);
     if (!automatic) {
         std::string answer;
         if (!isatty(STDIN_FILENO)) {
@@ -877,7 +900,8 @@ int main(int argc, char **argv)
                    stderr);
         return 1;
     }
-    if (chdir(plan.parent.c_str()) != 0 || !preflight(plan, runner, previous, why)) {
+    if (chdir(plan.parent.c_str()) != 0 || !find_host_bridge(plan, runner, why) ||
+        !preflight(plan, runner, previous, why)) {
         std::fprintf(stderr, "Preflight refused: %s.\n", why.c_str());
         return 1;
     }
@@ -909,6 +933,7 @@ int main(int argc, char **argv)
         plan.container.empty() ? "already offline" : plan.container.c_str(),
         plan.image.empty() ? "left as it is" : plan.image.c_str(),
         plan.rename ? "rename; " : "", plan.candidate.empty() ? "" : "fast-forward; ");
+    show_host_bridge(plan);
     if (action == "plan")
         return 0;
     if (!private_directory(plan.work)) {

@@ -104,6 +104,13 @@ given --spearka-arg=--auto || fail "the mode is not given"
 given "$src/docker/spearka-chat-container" || fail "the sessions would run on the host"
 grep -q 'runs nothing' "$tmp/out" || fail "the missing activation is not said: $(cat "$tmp/out")"
 
+# The Maintenance Controller recognizes the bridge by this command line
+# (src/client/maintenance/host_bridge.cpp): the two change together.
+
+[ "$(tr '\0' '\n' < "/proc/$(cat "$tmp/run/bridge.pid")/cmdline" | head -n 8 | paste -sd ' ')" = \
+    "flock -n -E 75 $tmp/state/connect/bridge.lock $tmp/app/bin/spearka-chat bridge serve" ] ||
+    fail "the bridge does not hold its lock the way the controller looks for"
+
 # A refused restart leaves the bridge up; one without the option drops the
 # tool and keeps the mode.
 
@@ -160,6 +167,8 @@ grep -qx 'SPEARKA_RECORD_TURNS=/state/bridge/sessions/abc/turns.jsonl' "$tmp/lau
     fail "the recording is not where the container has the state"
 grep -q '^SPEARKA_DOCKER_ARGS=.*-e SPEARKA_RECORD_TURNS -e SPEARKA_BRIDGE_SESSION' "$tmp/launcher.env" ||
     fail "the session's variables are not passed"
+grep -q '^SPEARKA_DOCKER_ARGS=.*--label spearka.bridge-session=abc' "$tmp/launcher.env" ||
+    fail "the container is not labelled as the one of a session"
 ! grep -q '^SPEARKA_APP_DIR=' "$tmp/launcher.env" || fail "the bridge's programs are given to the container"
 session || fail "a session without an option failed"
 [ "$(tail -n 1 "$tmp/launcher.args")" = --safe ] || fail "no option opens a shell"
