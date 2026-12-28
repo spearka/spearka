@@ -66,6 +66,26 @@ connect() {
 
 given() { grep -qxF -- "$1" "$tmp/bridge.args"; }
 
+# group_runs PGID: a process of the group still runs. kill -0 also finds the
+# dead ones nobody has reaped, which stay where process 1 is not an init.
+
+group_runs() {
+    local file line state pgrp _
+
+    for file in /proc/[0-9]*/stat; do
+        { read -r line < "$file"; } 2>/dev/null || continue
+        read -r state _ pgrp _ <<< "${line##*) }"
+        [ "$pgrp" = "$1" ] || continue
+
+        case "$state" in
+            Z|X) ;;
+            *) return 0 ;;
+        esac
+    done
+
+    return 1
+}
+
 # In a container without a session host it is refused, and nothing is started.
 
 unset SPEARKA_SESSION_SOCKET
@@ -97,9 +117,9 @@ given --spearka-arg=--auto || fail "the mode was lost"
 
 connect host start || fail "start with the watcher: $(cat "$tmp/out")"
 watcher="$(cat "$tmp/run/supervise.pid")"
-kill -0 -- "-$watcher" || fail "the watcher is not recorded by its process group"
+group_runs "$watcher" || fail "the watcher is not recorded by its process group"
 connect host stop || fail "stop: $(cat "$tmp/out")"
-! kill -0 -- "-$watcher" 2>/dev/null || fail "the watcher outlives stop"
+! group_runs "$watcher" || fail "the watcher outlives stop"
 
 # From a container that has a session host, the command is run there, and what
 # the container runs is stopped only once that host answers.
