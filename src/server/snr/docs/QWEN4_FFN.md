@@ -88,9 +88,9 @@ No service restart or server repository rename is part of this test.
 SSH encrypts transport but numeric activations can contain sensitive
 semantic information. This PoC is not cryptographic confidentiality
 against the server. Next steps: model/artifact identity hashes,
-authenticated sessions, quotas, activation leakage analysis, complete
-shared-expert gating and an exact qwen4exp block with state, a CUDA run of
-the laptop–REDS dataflow and a separate measurement of the network RTT.
+authenticated sessions, quotas, activation leakage analysis, the blocks after
+block 0, CUDA runs of the laptop–REDS dataflow and of block 0, and a separate
+measurement of the network RTT.
 
 ## Physical diagnostic across laptop and REDS (seed 7)
 
@@ -152,8 +152,9 @@ client exits with an error. Text and token IDs are never serialized by QFF1.
 A synthetic four-token local tokenizer run on REDS with the exact compatible
 library produced 32,768 bytes (four 2048-dimensional FP32 rows). That run validated
 the package and local computation path only; laptop placement was exercised on
-2026-12-28 (next section). The first complete block graph remains
-to be implemented. Block 0 is recurrent linear attention, four hyperconnection
+2026-12-28 ([dataflow result](#observed-laptopreds-dataflow-2026-12-28)). The
+complete block 0 is run by the
+[block-0 worker](#block-0-worker-and-snbk-protocol) and its client. Block 0 is recurrent linear attention, four hyperconnection
 streams and 8-of-256 routed experts plus the shared expert. PLE starts at block 1;
 do not send token IDs to the server to implement it.
 
@@ -366,6 +367,86 @@ ctest --test-dir build-snr-block -R '^snr_(block_protocol|linear_attn|moe)$' \
     --output-on-failure --no-tests=error
 ```
 
+## Block-0 reference from the llama.cpp graph
+
+`snr-block-reference` gives the expected output of `snr-block-client`, computed by
+libllama and not by SNR. It decodes the same embeddings through the whole model and
+copies the tensor `l_last-0`, the residual streams after block 0, with the
+evaluation callback of the scheduler. It uses no SNR hyper-connection, attention or
+MoE code.
+
+**Status: run on 2026-12-28, with exact agreement on one 6-row CPU test.** See the
+[recorded result](#observed-laptopreds-block-0-2026-12-28).
+
+`LLAMA` is a llama.cpp tree at revision `489b7443`, with its shared libraries in
+`build/bin`. The project is separate: no other build includes it.
+
+```sh
+cmake -S src/server/snr/reference -B build-snr-reference \
+    -DCMAKE_BUILD_TYPE=Release -DSNR_TOKENIZER_ROOT="$LLAMA"
+cmake --build build-snr-reference --target snr-block-reference -j4
+```
+
+As for the other programs, `-DSNR_COMMON_LIBRARY=...` selects another
+`libspearkacommon.a`. Run it where the shards are, with the input file given to
+`snr-block-client`:
+
+```sh
+build-snr-reference/snr-block-reference \
+    --model /absolute/model-00001-of-00003.gguf \
+    --input-f32 smoke.f32 --output-f32 block-reference.f32 --threads 4
+```
+
+- Give the first shard only: libllama finds the others from its name.
+- The input is 1 to 8 rows of 2048 finite native FP32 values. The output has the
+  layout of `snr-block-client`: 4 streams of 2048 values per row, 196,608 bytes for
+  6 rows.
+- The rows are decoded one by one, at positions 0, 1, 2..., in one context that
+  keeps the recurrent state, as the SNBK worker does.
+- The callback requires the exact name, FP32, `[2048, 4, 1]`, contiguous strides
+  and finite values, once per decode. Every decode must succeed through all the
+  blocks before the output appears, as a new file of mode 0600. An existing file is
+  never overwritten.
+- An embedding has no token ID. libllama then hashes its placeholder, the image
+  token or else EOS, for the n-gram memory. This is applied before block 1, so it
+  does not change `l_last-0`; the later blocks and the logits have no meaning.
+- Everything runs on the CPU, even with a CUDA libllama. The weights are memory
+  mapped and not repacked. **The whole model is read, not only block 0**: on a shared
+  host, check the free memory first, because the page cache competes with the
+  running services.
+
+### Comparison
+
+`compare_block.py` needs only the Python standard library. Copy the reference to the
+laptop, then:
+
+```sh
+python3 src/server/snr/reference/compare_block.py block-reference.f32 residual.f32
+```
+
+It prints the SHA-256 of both files, then the maximum absolute error, RMS,
+normalized error (L2 of the error over L2 of the reference) and reference peak, for
+the file, each row and each stream. Without a limit, it gives no verdict and exits
+with status 3. `--max-abs` and `--max-normalized` set limits, and need a `--reason`,
+which is printed. The normalized limit applies to each stream of each row.
+
+There is no default limit. The recorded run met a limit of 0, but this does not
+justify a limit for other inputs, CPUs or backends:
+
+- With the same GGML revision, build options and CPU, the expected difference is
+  small, possibly zero. `--max-abs 0` is the first test, and a failure there is a
+  difference to explain, not an error in itself.
+- With different CPUs, the kernels accumulate in another order. Q8_0 and BF16
+  products also round their input, so a tiny change can move a value by a whole
+  quantization step, and could change the selected experts.
+- To justify another limit, measure the reference against itself, for example built
+  or run on the two CPUs involved, and use that difference. Do not derive the limit
+  from the error being judged.
+
+The reference and SNR share the GGUF weights and, at the same revision, the GGML
+kernels. Agreement shows that SNR builds the same graph and keeps the same state; it
+does not validate the kernels. It covers neither CUDA nor the other blocks.
+
 ## Observed laptop–REDS dataflow, 2026-12-28
 
 Local text to local embeddings on the laptop, then QFF1 to the REDS worker and
@@ -406,3 +487,78 @@ Limits of this result:
   transformer block. The output has no meaning for the text.
 - This is not evidence of confidentiality: the worker receives the embeddings
   and activations, from which text might be inferred.
+
+## Observed laptop–REDS block 0, 2026-12-28
+
+The whole of block 0, split between the laptop and REDS, gives exactly the output
+of the original llama.cpp graph on one 6-row CPU test.
+
+| Side | Setup |
+|---|---|
+| Candidate | SPEARKA commit `40bc030245f78a89d4c9915075689b60aaadbdfc`: hyper-connections on the laptop, attention and MoE in the REDS worker, CPU backend, one persistent SSH session |
+| Reference | `snr-block-reference` with the original llama.cpp, revision `489b7443e8611f256bef3bdd0d3344ec4510060d`, CPU, 4 threads: tensor `l_last-0` |
+
+Both sides used the three real GGUF shards and the same 6 synthetic embedding rows,
+supplied locally and processed in sequence. The input SHA-256 is
+`9bd2ca78b310764e422944e9693767fa7daf08632b2e46a1bcb7a872318a18aa`.
+
+Commands, with the builds described above:
+
+```sh
+# laptop: candidate
+python3 src/client/snr/snr_ssh.py --mode block --host USER@REDS_HOST \
+    --client ./build-snr-block-client/snr-block-client \
+    --worker /absolute/remote/snr-block-server \
+    --shard /absolute/model-00001-of-00003.gguf \
+    --shard /absolute/model-00002-of-00003.gguf \
+    --shard /absolute/model-00003-of-00003.gguf \
+    --hc-package hc.gguf --input-f32 smoke.f32 --output-f32 residual.f32
+
+# where the shards are: reference, on a copy of the same input
+build-snr-reference/snr-block-reference \
+    --model /absolute/model-00001-of-00003.gguf \
+    --input-f32 smoke.f32 --output-f32 block-reference.f32 --threads 4
+
+# laptop: comparison, after copying the reference back
+sha256sum smoke.f32 block-reference.f32 residual.f32
+cmp block-reference.f32 residual.f32
+python3 src/server/snr/reference/compare_block.py \
+    --max-abs 0 --max-normalized 0 \
+    --reason 'Exact FP32 agreement with pinned original graph' \
+    block-reference.f32 residual.f32
+```
+
+Numerical result:
+
+- The reference exited with status 0. Each output has 6 x 4 x 2048 FP32 values,
+  196,608 bytes, and mode 0600.
+- Both outputs have the SHA-256
+  `d32ad564957713aaaa3e988ed141973b958ea0228a5eabfa2f002701705c7907`, and `cmp`
+  exited with status 0.
+- `compare_block.py` gave the verdict `WITHIN_LIMITS`: maximum absolute error 0,
+  RMS 0, normalized error 0, and no differing value among the 49,152.
+
+Timing of the candidate, for one cold run of 6 tokens:
+
+| Step | p50 | p95 |
+|---|---|---|
+| Whole row, end to end | 23.4406 ms | 25.1409 ms |
+| Attention cut | 11.0146 ms | 12.6197 ms |
+| MoE cut | 10.3661 ms | 11.8319 ms |
+
+The 6 rows took 139.731 ms in total. The handshake is separate: 645.381 ms. Each
+token sent 16,432 bytes and received as many, SNBK framing included, which is
+98,592 bytes in each direction for the 6 rows.
+
+Limits of this result:
+
+- **The agreement is exact for this test only**: one input, 6 tokens, these
+  revisions and the CPU backend. It guarantees nothing for other inputs or CPUs.
+- **Nothing is shown for a GPU.** No inference service was stopped for this test.
+- The reference and SNR share the weights and the GGML kernels: the result validates
+  the graph and its state, not the kernels.
+- The cuts include the worker's computation, SSH and the network. They are not a bare
+  RTT, and 6 tokens without warm-up are not a performance benchmark.
+- Only block 0 is covered: there is no full-model generation.
+- This is not cryptographic confidentiality: the worker receives the activations in
+  clear.

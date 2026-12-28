@@ -228,6 +228,12 @@ malformed answers and disconnections, that nothing is published when the worker 
 command lines of the QFF1 mode. It covers neither the real worker, SSH and weights, nor the general
 hyper-connection formulas, which `snr_hc` checks.
 
+With the real worker, SSH and weights, the output for 6 synthetic rows is identical to that of the
+original llama.cpp graph, on CPU. To reproduce it, run the command above, then the
+[reference and the comparison](../../server/snr/docs/QWEN4_FFN.md#block-0-reference-from-the-llamacpp-graph)
+on the same input. Figures and limits are in the
+[recorded result](../../server/snr/docs/QWEN4_FFN.md#observed-laptopreds-block-0-2026-12-28).
+
 ## Reproducing the tests
 
 These are procedures, not results; recorded results are in
@@ -286,10 +292,11 @@ Still missing:
 
 - **The same path on CUDA.** It was not launched: only 443 MiB of GPU memory was free at the
   precheck, and no inference service was stopped to make room.
-- **Complete distributed block.** QFF1 covers only the shared-expert projections of block 0.
-  `snr-block-client` and `snr-block-server` cover the whole block, but no run of the two together,
-  with real weights, is recorded.
-- **Text generation.** The rows skip everything that precedes the FFN in the block. There is no
-  output head, sampling or detokenization either.
+- **Block 0 beyond one CPU test.** The whole of block 0, split between the laptop and REDS with real
+  weights and the CPU backend, matches the original llama.cpp graph exactly on 6 synthetic rows: see
+  the [block-0 result](../../server/snr/docs/QWEN4_FFN.md#observed-laptopreds-block-0-2026-12-28).
+  Other inputs, longer sequences and CUDA have not been compared.
+- **Text generation.** Only block 0 of the 40 blocks is distributed. There is no output head,
+  sampling or detokenization either.
 - **Confidentiality.** Keeping text and token IDs local does not stop a worker from inferring them
   from activations, and this has not been evaluated. Send only synthetic data.
