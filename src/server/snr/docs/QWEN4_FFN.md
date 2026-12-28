@@ -167,6 +167,8 @@ the GGUF headers and the selected tensors are read.
   `down_inject` or the separate `down` and `inject` weights. The
   [client README](../../../client/snr/README.md#hyper-connections-snrhc) lists
   the names, dimensions and types.
+- The matrices are F32, BF16 or Q8_0, and the norms F32. Any other type is
+  refused, F16 included.
 - Tensor names, dimensions, types and bytes are copied unchanged. The metadata
   is limited to the five fields the client reads, plus
   `snr.hc_package.version` = 1: no vocabulary is copied.
@@ -175,8 +177,9 @@ the GGUF headers and the selected tensors are read.
   over 64 MiB.
 - The output has mode 0600 and an existing file is never overwritten.
 
-The target is built on request. Its test exports small synthetic shards, compares
-the bytes and loads the package with the client code. `LLAMA` is a llama.cpp tree
+The target is built on request. Its test exports small synthetic shards, with
+Q8_0 then BF16 `ffn` matrices, compares the bytes and loads the package with the
+client code. `LLAMA` is a llama.cpp tree
 that implements `qwen4exp`, with its shared libraries in `build/bin`:
 
 ```sh

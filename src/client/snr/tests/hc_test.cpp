@@ -103,6 +103,29 @@ static Weights make_weights(size_t seed)
 	return w;
 }
 
+/** @brief Rounds to the 8 significant bits of BF16, ties to even, without GGML. */
+
+static double round_bf16(double value)
+{
+	int exponent;
+	const double mantissa = std::frexp(value, &exponent);
+
+	return std::ldexp(std::nearbyint(std::ldexp(mantissa, 8)), exponent - 8);
+}
+
+/** @brief Gives matrices that use all the BF16 bits and that BF16 stores exactly. */
+
+static Weights make_bf16_weights(size_t seed)
+{
+	Weights w = make_weights(seed);
+
+	for (floats *matrix : {&w.down, &w.up, &w.inject})
+		for (float &value : *matrix)
+			value = static_cast<float>(round_bf16(value / 3.0));
+
+	return w;
+}
+
 static double sigmoid(double x)
 {
 	return 1.0 / (1.0 + std::exp(-x));
@@ -130,14 +153,23 @@ static std::vector<double> scalar_norm(const Weights &w, const floats &x)
 	return out;
 }
 
-/** @brief Computes the pre-mixer: low-rank gate, mean over the streams, scatter weights. */
+/**
+ * @brief Computes the pre-mixer: low-rank gate, mean over the streams, scatter weights.
+ *
+ * @param bf16  Round the input of each matrix product, as GGML does with BF16 weights.
+ */
 
-static void scalar_pre(const Weights &w, const floats &x, std::vector<double> *mixed,
+static void scalar_pre(const Weights &w, const floats &x, bool bf16, std::vector<double> *mixed,
 		       std::vector<double> *inject)
 {
 	const std::vector<double> n = scalar_norm(w, x);
+	std::vector<double> in = n;
 	size_t t, s, r, i;
 	double low[R], sum;
+
+	if (bf16)
+		for (double &value : in)
+			value = round_bf16(value);
 
 	mixed->assign(T * H, 0);
 	inject->assign(T * S, 0);
@@ -145,9 +177,11 @@ static void scalar_pre(const Weights &w, const floats &x, std::vector<double> *m
 		for (r = 0; r < R; r++) {
 			sum = 0;
 			for (i = 0; i < HS; i++)
-				sum += w.down[r * HS + i] * n[t * HS + i];
+				sum += w.down[r * HS + i] * in[t * HS + i];
 			sum /= S;
 			low[r] = sum * sigmoid(sum);
+			if (bf16)
+				low[r] = round_bf16(low[r]);
 		}
 
 		for (i = 0; i < HS; i++) {
@@ -159,7 +193,7 @@ static void scalar_pre(const Weights &w, const floats &x, std::vector<double> *m
 
 		for (s = 0; s < S; s++)
 			for (i = 0; i < HS; i++)
-				(*inject)[t * S + s] += w.inject[s * HS + i] * n[t * HS + i] / S;
+				(*inject)[t * S + s] += w.inject[s * HS + i] * in[t * HS + i] / S;
 	}
 }
 
@@ -178,17 +212,17 @@ static std::vector<double> scalar_post(const floats &residual, const floats &blo
 	return out;
 }
 
-/** @brief Adds an FP32 matrix to a package. */
+/** @brief Adds a matrix to a package, converted to a type. */
 
-static void add_matrix(gguf_context *meta, ggml_context *ctx, const char *name,
+static void add_matrix(gguf_context *meta, ggml_context *ctx, const char *name, ggml_type type,
 		       const floats &values, size_t input)
 {
 	ggml_tensor *tensor;
 
-	tensor = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, static_cast<int64_t>(input),
+	tensor = ggml_new_tensor_2d(ctx, type, static_cast<int64_t>(input),
 				    static_cast<int64_t>(values.size() / input));
 	ggml_set_name(tensor, name);
-	memcpy(tensor->data, values.data(), ggml_nbytes(tensor));
+	ggml_quantize_chunk(type, values.data(), tensor->data, 0, tensor->ne[1], tensor->ne[0], NULL);
 	gguf_add_tensor(meta, tensor);
 }
 
@@ -197,10 +231,11 @@ static void add_matrix(gguf_context *meta, ggml_context *ctx, const char *name,
  *
  * @param up_input  First dimension of the attn up matrix: R, or another one to
  *                  get a package that must be refused.
+ * @param type      Type of the matrices. Gamma is always F32.
  */
 
 static bool write_package(const char *path, const Weights &attn, const Weights &ffn,
-			  size_t up_input)
+			  size_t up_input, ggml_type type)
 {
 	ggml_init_params params = {1024 * 1024, NULL, false};
 	ggml_context *ctx = ggml_init(params);
@@ -219,13 +254,13 @@ static bool write_package(const char *path, const Weights &attn, const Weights &
 
 	/* Gamma is accepted flat, as converted, and already reshaped. */
 
-	add_matrix(meta, ctx, "blk.0.hc_attn_norm.weight", attn.gamma, HS);
-	add_matrix(meta, ctx, "blk.0.hc_attn_down.weight", attn.down, HS);
-	add_matrix(meta, ctx, "blk.0.hc_attn_up.weight", attn.up, up_input);
-	add_matrix(meta, ctx, "blk.0.hc_attn_inject.weight", attn.inject, HS);
-	add_matrix(meta, ctx, "blk.0.hc_ffn_norm.weight", ffn.gamma, H);
-	add_matrix(meta, ctx, "blk.0.hc_ffn_down_inject.weight", merged, HS);
-	add_matrix(meta, ctx, "blk.0.hc_ffn_up.weight", ffn.up, R);
+	add_matrix(meta, ctx, "blk.0.hc_attn_norm.weight", GGML_TYPE_F32, attn.gamma, HS);
+	add_matrix(meta, ctx, "blk.0.hc_attn_down.weight", type, attn.down, HS);
+	add_matrix(meta, ctx, "blk.0.hc_attn_up.weight", type, attn.up, up_input);
+	add_matrix(meta, ctx, "blk.0.hc_attn_inject.weight", type, attn.inject, HS);
+	add_matrix(meta, ctx, "blk.0.hc_ffn_norm.weight", GGML_TYPE_F32, ffn.gamma, H);
+	add_matrix(meta, ctx, "blk.0.hc_ffn_down_inject.weight", type, merged, HS);
+	add_matrix(meta, ctx, "blk.0.hc_ffn_up.weight", type, ffn.up, R);
 
 	ok = gguf_write_to_file(meta, path, false);
 	gguf_free(meta);
@@ -236,7 +271,7 @@ static bool write_package(const char *path, const Weights &attn, const Weights &
 
 /** @brief Compares every stage of one module, then checks the refused inputs. */
 
-static void test_module(const char *path, const char *module, const Weights &w)
+static void test_module(const char *path, const char *module, const Weights &w, bool bf16)
 {
 	HyperConnection hc = {};
 	const floats rows = pattern(T * H, 40);
@@ -246,7 +281,7 @@ static void test_module(const char *path, const char *module, const Weights &w)
 	std::vector<double> want, want_inject;
 	size_t i;
 
-	fprintf(stderr, "module %s\n", module);
+	fprintf(stderr, "module %s, %s\n", module, bf16 ? "BF16" : "F32");
 	if (HyperConnection::create(&hc, path, module) < 0) {
 		check(false, "create");
 		hc.close();
@@ -262,7 +297,7 @@ static void test_module(const char *path, const char *module, const Weights &w)
 	check(!hc.norm(x, &out), "norm status");
 	check_values(out, scalar_norm(w, x), "norm");
 
-	scalar_pre(w, x, &want, &want_inject);
+	scalar_pre(w, x, bf16, &want, &want_inject);
 	check(!hc.pre(x, &mixed, &inject), "pre status");
 	check_values(mixed, want, "pre mixed");
 	check_values(inject, want_inject, "pre inject");
@@ -298,6 +333,8 @@ SP_PROGRAM int main(void)
 	char path[] = "/tmp/snr-hc-test-XXXXXX";
 	const Weights attn = make_weights(1);
 	const Weights ffn = make_weights(11);
+	const Weights attn_bf16 = make_bf16_weights(1);
+	const Weights ffn_bf16 = make_bf16_weights(11);
 	HyperConnection hc = {};
 	int fd;
 
@@ -309,18 +346,34 @@ SP_PROGRAM int main(void)
 	}
 	::close(fd);
 
-	if (write_package(path, attn, ffn, R)) {
-		test_module(path, "attn", attn);
-		test_module(path, "ffn", ffn);
+	if (write_package(path, attn, ffn, R, GGML_TYPE_F32)) {
+		test_module(path, "attn", attn, false);
+		test_module(path, "ffn", ffn, false);
 		check_rejected(HyperConnection::create(&hc, path, "moe"), "create accepts an unknown module");
 		hc.close();
 	} else {
 		check(false, "write fixture");
 	}
 
+	if (write_package(path, attn_bf16, ffn_bf16, R, GGML_TYPE_BF16)) {
+		test_module(path, "attn", attn_bf16, true);
+		test_module(path, "ffn", ffn_bf16, true);
+	} else {
+		check(false, "write BF16 fixture");
+	}
+
+	if (write_package(path, attn, ffn, R, GGML_TYPE_F16)) {
+		check_rejected(HyperConnection::create(&hc, path, "attn"), "create accepts separate F16 weights");
+		hc.close();
+		check_rejected(HyperConnection::create(&hc, path, "ffn"), "create accepts merged F16 weights");
+		hc.close();
+	} else {
+		check(false, "write F16 fixture");
+	}
+
 	/* Same number of values, transposed dimensions. */
 
-	if (write_package(path, attn, ffn, HS)) {
+	if (write_package(path, attn, ffn, HS, GGML_TYPE_F32)) {
 		check_rejected(HyperConnection::create(&hc, path, "attn"), "create accepts a transposed weight");
 		hc.close();
 	} else {

@@ -53,9 +53,9 @@ static void check(bool ok, const std::string &what)
 	sp_err_clear();
 }
 
-/** @brief A valid model: separate F32 attn weights, merged Q8_0 ffn ones, and other tensors. */
+/** @brief A valid model: separate F32 attn weights, merged ffn ones of a type, and other tensors. */
 
-static Entries valid_model(void)
+static Entries valid_model(ggml_type ffn_type = GGML_TYPE_Q8_0)
 {
 	return {
 		{"token_embd.weight", GGML_TYPE_F32, H, 3, 0},
@@ -65,8 +65,8 @@ static Entries valid_model(void)
 		{"blk.0.hc_attn_inject.weight", GGML_TYPE_F32, HS, S, 1},
 		{"blk.1.hc_attn_norm.weight", GGML_TYPE_F32, HS, 1, 1},
 		{"blk.0.hc_ffn_norm.weight", GGML_TYPE_F32, H, S, 1},
-		{"blk.0.hc_ffn_up.weight", GGML_TYPE_Q8_0, R, HS, 1},
-		{"blk.0.hc_ffn_down_inject.weight", GGML_TYPE_Q8_0, HS, R + S, 1},
+		{"blk.0.hc_ffn_up.weight", ffn_type, R, HS, 1},
+		{"blk.0.hc_ffn_down_inject.weight", ffn_type, HS, R + S, 1},
 	};
 }
 
@@ -260,10 +260,10 @@ static void check_client(const std::string &path, const char *module)
 	hc.close();
 }
 
-static void test_round_trip(const std::vector<std::string> &shards)
+static void test_round_trip(const std::vector<std::string> &shards, ggml_type ffn_type)
 {
-	const Entries model = valid_model();
-	const std::string path = root + "/hc.gguf";
+	const Entries model = valid_model(ffn_type);
+	const std::string path = root + "/hc-" + ggml_type_name(ffn_type) + ".gguf";
 	std::string log;
 	struct stat before, after;
 	int status;
@@ -332,6 +332,14 @@ static void test_refusals(const std::vector<std::string> &shards)
 	find_entry(&model, "blk.0.hc_attn_up.weight")->type = GGML_TYPE_F16;
 	write_model(model, R, 0);
 	check_refused("F16 tensor", shards, "shape/type mismatch");
+
+	write_model(valid_model(GGML_TYPE_F16), R, 0);
+	check_refused("merged F16 tensors", shards, "shape/type mismatch");
+
+	model = valid_model(GGML_TYPE_BF16);
+	find_entry(&model, "blk.0.hc_ffn_norm.weight")->type = GGML_TYPE_BF16;
+	write_model(model, R, 0);
+	check_refused("BF16 gamma", shards, "shape/type mismatch");
 }
 
 SP_PROGRAM int main(int argc, char **argv)
@@ -351,7 +359,8 @@ SP_PROGRAM int main(int argc, char **argv)
 	exporter = argv[1];
 	root = directory;
 
-	test_round_trip({shard_path(0), shard_path(1)});
+	test_round_trip({shard_path(0), shard_path(1)}, GGML_TYPE_Q8_0);
+	test_round_trip({shard_path(0), shard_path(1)}, GGML_TYPE_BF16);
 	test_refusals({shard_path(0), shard_path(1)});
 
 	std::filesystem::remove_all(root, error);

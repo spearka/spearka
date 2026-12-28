@@ -108,8 +108,9 @@ cmake --build build-snr-hc --target snr-hc-test
 ctest --test-dir build-snr-hc -R '^snr_hc$' --output-on-failure --no-tests=error
 ```
 
-The test uses small synthetic FP32 weights and compares each stage with scalar formulas written
-without GGML. It covers neither the real weights nor Q8_0.
+The test uses small synthetic F32 and BF16 weights and compares each stage with scalar formulas
+written without GGML. It also checks that F16 is refused. It covers neither the real weights nor
+Q8_0 values.
 
 `HyperConnection::create` reads a GGUF v3 package of at most 64 MiB, written by
 [`snr-hc-export`](../../server/snr/docs/QWEN4_FFN.md#hyper-connection-package) (server build). It needs `snr.hc_package.version` = 1 (uint32) and, copied from the model, `general.architecture`,
@@ -121,8 +122,12 @@ GGML dimensions, fastest first:
 | Tensor | Dimensions | Type |
 |---|---|---|
 | `blk.0.hc_MODULE_norm.weight` | 8192, or 2048 × 4 | F32 |
-| `blk.0.hc_MODULE_up.weight` | 256 × 8192 | F32 or Q8_0 |
-| `blk.0.hc_MODULE_down_inject.weight` | 8192 × 260 | F32 or Q8_0 |
+| `blk.0.hc_MODULE_up.weight` | 256 × 8192 | F32, BF16 or Q8_0 |
+| `blk.0.hc_MODULE_down_inject.weight` | 8192 × 260 | F32, BF16 or Q8_0 |
+
+Other types, F16 included, are refused. The REDS model has Q8_0 matrices for `attn` and BF16 ones for
+`ffn`. BF16 weights stay in BF16 in memory: the GGML CPU product also rounds its input activations to
+BF16, in its work buffer, and accumulates in FP32.
 
 The converter merges `down` and `inject` into the last one. A model without it has
 `blk.0.hc_MODULE_down.weight` (8192 × 256) and `blk.0.hc_MODULE_inject.weight` (8192 × 4) instead.

@@ -228,7 +228,8 @@ static bool hc_export_matches(const HcExport *self, const char *part, const ggml
 		output = self->streams;
 	}
 
-	return (tensor->type == GGML_TYPE_F32 || tensor->type == GGML_TYPE_Q8_0) &&
+	return (tensor->type == GGML_TYPE_F32 || tensor->type == GGML_TYPE_BF16 ||
+		tensor->type == GGML_TYPE_Q8_0) &&
 	       tensor->ne[0] == input && tensor->ne[1] == output &&
 	       ggml_nelements(tensor) == input * output;
 }

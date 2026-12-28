@@ -52,14 +52,19 @@ static int hc_find(ggml_context *weights, const char *module, const char *part,
 	return 0;
 }
 
-/** @brief Checks an F32 or Q8_0 matrix. @exception ValueError if it is missing or different. */
+/**
+ * @brief Checks an F32, BF16 or Q8_0 matrix.
+ * @return 0 on success, -1 with pending error.
+ * @exception ValueError if it is missing or different.
+ */
 
 static int hc_check_matrix(const ggml_tensor *tensor, const char *part, int64_t input,
 			   int64_t output)
 {
 	if (!tensor)
 		return SP_RAISE_INT(&ValueError, "missing HC weight: %s", part);
-	if ((tensor->type != GGML_TYPE_F32 && tensor->type != GGML_TYPE_Q8_0) ||
+	if ((tensor->type != GGML_TYPE_F32 && tensor->type != GGML_TYPE_BF16 &&
+	     tensor->type != GGML_TYPE_Q8_0) ||
 	    tensor->ne[0] != input || tensor->ne[1] != output ||
 	    ggml_nelements(tensor) != input * output)
 		return SP_RAISE_INT(&ValueError, "HC weight shape/type mismatch: %s", part);
