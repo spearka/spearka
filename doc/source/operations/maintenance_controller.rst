@@ -102,8 +102,9 @@ checkout is clean, and does not try again a commit that failed. Each outcome is
 a desktop notification, and ``journalctl --user -u spearka-deploy`` has the log.
 
 Once the operator has turned it on, it also stops and replaces the SPEARKA
-container that is open in a terminal, without asking. It is the one container
-the checks of a manual deployment identify and accept. The attached terminal is
+container that is open in a terminal, without asking. It is one the checks of a
+manual deployment identify and accept; beside a bridge of the host there may be
+several (:ref:`several_containers`). The attached terminal is
 closed, the new container starts in the background, and the sessions of the
 bridge are resumed. ``spearka --attach`` joins the new container. What ran in
 the closed terminal, such as a shell and its jobs, is not guaranteed to be
@@ -436,7 +437,27 @@ The deployment is refused before anything stops when:
 
 The containers of its sessions are known by the label
 ``spearka.bridge-session``. Those started before a version that sets it count as
-other containers: end these sessions first.
+other containers, and are stopped as such.
+
+.. _several_containers:
+
+Several containers
+~~~~~~~~~~~~~~~~~~
+
+Beside a bridge of the host, ``spearka-deploy`` accepts several SPEARKA
+containers, terminals included. Each must bind the checkout and the state
+directory, and have no label of another project. The plan, the journal and the
+authorization hold their full identifiers. Each one that still runs is checked
+again, told, then stopped, the background container last. One background
+container is started in their place, also by a rollback; the other terminals are
+not opened again. If one of them does not stop, those that still run are left as
+they are.
+
+A container that is not in the plan is never stopped: when it uses the
+directories, the deployment is refused. A container that cannot be inspected
+blocks too, unless a second list shows that it has ended. Without a bridge of
+the host, any container could run the bridge: only one is accepted.
+``--container`` still names one, and any other is then refused.
 
 .. _first_host_deployment:
 

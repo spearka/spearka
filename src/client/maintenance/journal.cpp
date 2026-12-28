@@ -124,6 +124,16 @@ static std::string plan_fields(const Plan &p, const std::string &previous)
         lines += "host_mode=" + p.host.mode + "\nhost_thinking=" + p.host.thinking +
             "\nhost_session=" + p.host.session + "\nhost_root=" + p.host.root +
             "\nhost_run=" + p.host.run + "\nhost_watch=" + (p.host.watch ? "1" : "0") + "\n";
+
+    // Left out when there are none, so that a plan of one container is written
+    // as before.
+
+    if (!p.others.empty()) {
+        lines += "others=";
+        for (size_t i = 0; i < p.others.size(); ++i)
+            lines += (i ? " " : "") + p.others[i];
+        lines += "\n";
+    }
     return lines;
 }
 
@@ -157,8 +167,9 @@ static bool parse_fields(const std::string &text, const std::string &header,
  *
  * A journal of version 1 names no operation and no policy. This version names
  * the operation, and carries the five fields of the policy when the operator
- * allowed one, and the six of the bridge of the host when one runs. Any other
- * combination is refused rather than read as something it is not.
+ * allowed one, the six of the bridge of the host when one runs, and the other
+ * containers when there are some. Any other combination is refused rather than
+ * read as something it is not.
  *
  * @param f         The fields.
  * @param version1  Whether this is a journal of version 1.
@@ -181,6 +192,8 @@ static bool journal_fields_known(const std::map<std::string, std::string> &f, bo
             expected.insert(expected.end(), base.begin(), base.end());
         if (f.count("host_mode"))
             expected.insert(expected.end(), host.begin(), host.end());
+        if (f.count("others"))
+            expected.push_back("others");
     }
     expected.insert(expected.end(), state.begin(), state.end());
     for (const std::string &name : expected)
@@ -247,6 +260,14 @@ bool load_journal(const std::string &work, Journal &j)
         j.plan.host = {f["host_mode"], f["host_thinking"], f["host_session"], f["host_root"],
                        f["host_run"], f["host_watch"] == "1"};
         if (!host_bridge_ok(j.plan.host) || (f["host_watch"] != "0" && f["host_watch"] != "1"))
+            return false;
+    }
+    j.plan.others.clear();
+    if (f.count("others")) {
+        std::istringstream ids(f["others"]);
+        for (std::string id; ids >> id;)
+            j.plan.others.push_back(id);
+        if (j.plan.others.empty())
             return false;
     }
     j.plan.work = work;

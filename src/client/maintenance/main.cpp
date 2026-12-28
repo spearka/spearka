@@ -488,6 +488,9 @@ static int deploy(Plan plan, const std::string &state, bool automatic, bool mail
     if (!plan.image.empty())
         std::fprintf(stderr, "The image %s is brought to it too.\n", plan.image.c_str());
     show_host_bridge(plan);
+    if (!plan.others.empty())
+        std::fprintf(stderr, "%zu SPEARKA containers are stopped, and one is started in the background.\n",
+            plan.others.size() + 1);
     if (!automatic) {
         std::string answer;
         if (!isatty(STDIN_FILENO)) {

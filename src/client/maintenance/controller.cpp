@@ -5,6 +5,8 @@
 #include <cstdlib>
 #include <ctime>
 #include <filesystem>
+#include <map>
+#include <set>
 #include <sstream>
 
 namespace sp_maintenance {
@@ -74,6 +76,33 @@ static bool base_policy_ok(const BasePolicy &base)
 }
 
 /**
+ * @brief Checks the other containers a plan stops.
+ *
+ * Without a bridge of the host, any of them could run the bridge: the plan
+ * then has one container only. The count keeps the journal within what is read.
+ *
+ * @param p  The plan.
+ * @return true when there are none, or distinct full identifiers.
+ */
+
+static bool others_ok(const Plan &p)
+{
+	std::set<std::string> seen{p.container};
+
+	if (p.others.empty())
+		return true;
+
+	if (p.container.empty() || !p.host.on() || p.others.size() > 64)
+		return false;
+
+	for (const auto &id : p.others)
+		if (id.size() != 64 || !valid_commit(id) || !seen.insert(id).second)
+			return false;
+
+	return true;
+}
+
+/**
  * @brief Checks the form of a plan, without looking at the machine.
  *
  * @param p  The plan.
@@ -91,7 +120,7 @@ bool validate_plan(const Plan &p)
                                    "0123456789._/-") == std::string::npos &&
         (p.image.empty() || image_ok(p.image)) && valid_commit(p.request.commit) &&
         (p.container.empty() || (p.container.size() == 64 && valid_commit(p.container))) &&
-        base_policy_ok(p.base) && (!p.host.on() || host_bridge_ok(p.host));
+        base_policy_ok(p.base) && (!p.host.on() || host_bridge_ok(p.host)) && others_ok(p);
 }
 
 /**
@@ -265,21 +294,67 @@ static bool running_ids(Runner &r, std::vector<std::string> &ids)
 }
 
 /**
- * @brief Tells whether a container runs.
+ * @brief Tells whether one of some containers runs.
  *
  * @param r        Runs docker.
- * @param id       The full identifier.
+ * @param wanted   Their full identifiers.
  * @param running  Receives the answer.
  * @return true when docker could be asked.
  */
 
-static bool is_running(Runner &r, const std::string &id, bool &running)
+static bool is_running(Runner &r, const std::vector<std::string> &wanted, bool &running)
 {
     std::vector<std::string> ids;
     if (!running_ids(r, ids))
         return false;
-    running = std::find(ids.begin(), ids.end(), id) != ids.end();
+    running = std::find_first_of(ids.begin(), ids.end(), wanted.begin(), wanted.end()) != ids.end();
     return true;
+}
+
+/**
+ * @brief Reads a container that was listed, unless it ended since.
+ *
+ * It has ended only when a second list no longer has it: one that still runs
+ * and cannot be read is a failure.
+ *
+ * @param r     Runs docker.
+ * @param id    The full identifier.
+ * @param c     Receives the container.
+ * @param gone  Receives whether it ended.
+ * @return true when it was read or has ended.
+ */
+
+static bool inspect_listed(Runner &r, const std::string &id, Container &c, bool &gone)
+{
+	bool running = true;
+
+	gone = false;
+	if (inspect(r, id, c))
+		return true;
+
+	gone = is_running(r, {id}, running) && !running;
+
+	return gone;
+}
+
+/**
+ * @brief Gives the containers a plan stops, in that order.
+ *
+ * The one to start again comes last: while any of them runs, that one was not
+ * stopped by the controller.
+ *
+ * @param p  The plan.
+ * @return Their full identifiers.
+ */
+
+static std::vector<std::string> planned_ids(const Plan &p)
+{
+	std::vector<std::string> ids = p.others;
+
+	if (!p.container.empty())
+		ids.push_back(p.container);
+
+	return ids;
 }
 
 /**
@@ -320,22 +395,27 @@ bool find_host_bridge(Plan &p, const Runner &r, std::string &why)
 }
 
 /**
- * @brief Finds the container that runs SPEARKA on the directories of a plan.
+ * @brief Finds the containers that run SPEARKA on the directories of a plan.
  *
- * The containers of the sessions a bridge of the host drives are not it.
+ * The containers of the sessions a bridge of the host drives are not among
+ * them. The one to start again is the launcher's background container when
+ * there is one. What each of them mounts is checked by preflight().
  *
- * @param p           The plan; receives the container, "" when none runs.
+ * @param p           The plan, with its bridge of the host; receives the container
+ *                    to start again, "" when none runs, and the others.
  * @param r           Runs docker.
- * @param background  Set when it is the launcher's background container, cleared
- *                    when closing it closes somebody's terminal.
+ * @param background  Set when all are the launcher's background containers, cleared
+ *                    when closing them closes somebody's terminal.
  * @param why         Receives the reason of a failure.
- * @return true when there is one at most.
+ * @return true when there is one at most, or a bridge of the host beside them.
  */
 
 bool find_container(Plan &p, Runner &r, bool &background, std::string &why)
 {
     std::vector<std::string> ids;
+    bool canonical = false;
     p.container.clear();
+    p.others.clear();
     background = true;
     if (!running_ids(r, ids)) {
         why = "the running containers cannot be listed";
@@ -343,21 +423,31 @@ bool find_container(Plan &p, Runner &r, bool &background, std::string &why)
     }
     for (const auto &id : ids) {
         Container c;
-        if (!inspect(r, id, c)) {
+        bool gone = false;
+        if (!inspect_listed(r, id, c, gone)) {
             why = "container " + id.substr(0, 12) + " cannot be inspected";
             return false;
         }
-        if (!c.session.empty())
+        if (gone || !c.session.empty())
             continue;
         for (const auto &[from, to] : c.mounts) {
             if (to != "/state" || from != data_path(p, "-state"))
                 continue;
-            if (!p.container.empty()) {
+            if (!p.container.empty() && !p.host.on()) {
                 why = "several containers run SPEARKA there: close all but one";
                 return false;
             }
-            p.container = id;
-            background = std::find(c.labels.begin(), c.labels.end(), p.parent) != c.labels.end();
+            const bool labelled =
+                std::find(c.labels.begin(), c.labels.end(), p.parent) != c.labels.end();
+            background = background && labelled;
+            if (p.container.empty() || (labelled && !canonical)) {
+                if (!p.container.empty())
+                    p.others.push_back(p.container);
+                p.container = id;
+                canonical = labelled;
+            } else {
+                p.others.push_back(id);
+            }
         }
     }
     return true;
@@ -366,30 +456,36 @@ bool find_container(Plan &p, Runner &r, bool &background, std::string &why)
 /**
  * @brief Checks who uses the directories of the plan.
  *
- * @param p            The plan.
- * @param r            Runs docker.
- * @param selected_id  The container that is to be stopped; "" when none may run.
- * @param why          Receives the reason of a refusal.
- * @param driven       Whether the sessions of the bridge of the host may still run.
- * @param source_dest  Receives where that container has the checkout; may be null.
- * @return true when only that container uses them, and none reaches the controller.
+ * @param p        The plan.
+ * @param r        Runs docker.
+ * @param why      Receives the reason of a refusal.
+ * @param online   Whether the containers of the plan and the sessions of the
+ *                 bridge of the host may still run.
+ * @param planned  Receives the containers of the plan that run, with where each
+ *                 has the checkout; may be null.
+ * @return true when no other container uses them, and none reaches the controller.
  */
 
-static bool check_containers(const Plan &p, Runner &r, const std::string &selected_id,
-                             std::string &why, bool driven, std::string *source_dest = nullptr)
+static bool check_containers(const Plan &p, Runner &r, std::string &why, bool online,
+                             std::map<std::string, std::string> *planned = nullptr)
 {
+    const std::vector<std::string> accepted =
+        online ? planned_ids(p) : std::vector<std::string>{};
     std::vector<std::string> ids;
     if (!running_ids(r, ids)) {
         why = "the running containers cannot be listed";
         return false;
     }
-    bool selected = false;
     for (const auto &id : ids) {
         Container c;
-        if (!inspect(r, id, c)) {
+        std::string checkout;
+        bool gone = false;
+        if (!inspect_listed(r, id, c, gone)) {
             why = "container " + id.substr(0, 12) + " cannot be inspected";
             return false;
         }
+        if (gone)
+            continue;
         bool affected = false, source = false, state = false, ours = false;
         for (const auto &label : c.labels)
             ours = ours || label == p.parent;
@@ -410,32 +506,28 @@ static bool check_containers(const Plan &p, Runner &r, const std::string &select
             if (from == data_path(p, "") &&
                 (to == "/opt/llm/spear" || to == "/opt/llm/spearka")) {
                 source = true;
-                if (source_dest && id == selected_id)
-                    *source_dest = to;
+                checkout = to;
             }
             if (to == "/state" && (from == fs::path(p.parent) / "spear-state" ||
                                    from == fs::path(p.parent) / "spearka-state"))
                 state = true;
         }
-        if (id == selected_id) {
+        if (std::find(accepted.begin(), accepted.end(), id) != accepted.end()) {
 
             // The launcher labels only the containers an editor shares. A
             // terminal session has no label: its two binds identify it.
 
             if (!source || !state || (!c.labels.empty() && !ours)) {
-                why = "the container named is not a SPEARKA session of " + p.parent;
+                why = "container " + id.substr(0, 12) + " is not a SPEARKA session of " + p.parent;
                 return false;
             }
-            selected = true;
+            if (planned)
+                planned->emplace(id, checkout);
         } else if ((affected || ours) &&
-                   !(driven && p.host.on() && state && !c.session.empty())) {
+                   !(online && p.host.on() && state && !c.session.empty())) {
             why = "another running container uses the directories: " + id.substr(0, 12);
             return false;
         }
-    }
-    if (!selected_id.empty() && !selected) {
-        why = "the container named is not running";
-        return false;
     }
     return true;
 }
@@ -578,7 +670,17 @@ bool preflight(const Plan &p, Runner &r, std::string &previous, std::string &why
         why = "the commit does not descend from the one that is deployed";
         return false;
     }
-    return check_bridge(p, r, previous, why) && check_containers(p, r, p.container, why, true);
+    std::map<std::string, std::string> planned;
+    if (!check_bridge(p, r, previous, why) || !check_containers(p, r, why, true, &planned))
+        return false;
+
+    // Another container that was closed since leaves nothing to stop.
+
+    if (!p.container.empty() && !planned.count(p.container)) {
+        why = "the container named is not running";
+        return false;
+    }
+    return true;
 }
 
 struct Context {
@@ -763,36 +865,38 @@ static bool suspend_sessions(Context &c)
     if (c.p().container.empty())
         return true;
     bool running = false;
-    if (!is_running(c.r, c.p().container, running))
+    if (!is_running(c.r, {c.p().container}, running))
         return false;
     return !running || sessions(c, {"suspend"});
 }
 
 /**
- * @brief Tells the terminal of the container that it is about to be stopped.
+ * @brief Tells the terminal of a container that it is about to be stopped.
  *
  * Best effort: the message goes to the standard output of the container's first
  * process, and a failure to show it is ignored. The command is fixed, and has
  * the user and the rights of the container.
  *
- * @param c  The run.
+ * @param c   The run.
+ * @param id  The full identifier.
  */
 
-static void notify_container(Context &c)
+static void notify_container(Context &c, const std::string &id)
 {
 	// A terminal whose output is suspended would block the write: the time
 	// limit keeps it from holding the deployment.
 
-	c.r.run({docker, "exec", c.p().container, "timeout", "-k", "1", "3", "sh", "-c",
+	c.r.run({docker, "exec", id, "timeout", "-k", "1", "3", "sh", "-c",
 		 "printf '\\r\\nSPEARKA: The Maintenance Controller is updating the Docker image. "
 		 "This container will stop and restart automatically.\\r\\n' > /proc/1/fd/1"});
 }
 
 /**
- * @brief Step: stops the container, with the bridge and the tunnel it may run.
+ * @brief Step: stops the containers, with the bridge and the tunnel one may run.
  *
- * Beside a bridge of the host it runs neither: the next step stops them there.
- * Its terminal is told just before, as far as that is possible.
+ * Beside a bridge of the host they run neither: the next step stops them there.
+ * Each terminal is told just before, as far as that is possible. The checks are
+ * made again before each stop, and only containers of the plan are stopped.
  *
  * @param c  The run.
  * @return true on success.
@@ -800,21 +904,28 @@ static void notify_container(Context &c)
 
 static bool stop_container(Context &c)
 {
-    if (c.p().container.empty())
-        return true;
-    bool running = false;
-    if (!is_running(c.r, c.p().container, running))
-        return false;
-    if (!running)
-        return true;
-    std::string mount;
-    if (!check_containers(c.p(), c.r, c.p().container, c.why, true, &mount))
-        return false;
-    if (!c.p().host.on() &&
-        !c.r.run({docker, "exec", c.p().container, mount + "/docker/spearka-connect", "stop"}))
-        return false;
-    notify_container(c);
-    return c.r.run({docker, "stop", "-t", "30", c.p().container});
+    for (const auto &id : planned_ids(c.p())) {
+        std::map<std::string, std::string> planned;
+        if (!check_containers(c.p(), c.r, c.why, true, &planned))
+            return false;
+        const auto found = planned.find(id);
+        if (found == planned.end())
+            continue;
+        if (!c.p().host.on() &&
+            !c.r.run({docker, "exec", id, found->second + "/docker/spearka-connect", "stop"}))
+            return false;
+        notify_container(c, id);
+
+        // One that ended by itself meanwhile cannot be stopped, and need not be.
+
+        bool running = true;
+        if (!c.r.run({docker, "stop", "-t", "30", id}) &&
+            (!is_running(c.r, {id}, running) || running)) {
+            c.why = "container " + id.substr(0, 12) + " does not stop";
+            return false;
+        }
+    }
+    return true;
 }
 
 /**
@@ -910,7 +1021,7 @@ static bool stop_host_bridge(Context &c)
 static bool verify_offline(Context &c)
 {
     bool held = false;
-    if (!check_containers(c.p(), c.r, "", c.why, false))
+    if (!check_containers(c.p(), c.r, c.why, false))
         return false;
     if (!bridge_held(data_path(c.p(), "-state"), held) || held) {
         c.why = "a bridge still serves " + data_path(c.p(), "-state");
@@ -1490,7 +1601,7 @@ static bool roll_back(Context &c)
             return false;
     }
     bool running = false;
-    if (!c.p().container.empty() && !is_running(c.r, c.p().container, running))
+    if (!c.p().container.empty() && !is_running(c.r, planned_ids(c.p()), running))
         return false;
 
     // Once its stop was begun, a bridge of the host may have lost its tunnel:
@@ -1506,7 +1617,7 @@ static bool roll_back(Context &c)
             step_of(c.j.step) < step_of("stop host bridge");
     }
 
-    // While the former container runs, nothing was changed under it yet.
+    // While a former container runs, nothing was changed under it yet.
 
     if (!running) {
         if (!restore_binaries(c)) {

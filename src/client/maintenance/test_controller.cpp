@@ -20,6 +20,7 @@ namespace fs = std::filesystem;
 static const std::string old_commit(40, 'a');
 static const std::string new_commit(40, 'b');
 static const std::string id(64, 'c');
+static const std::string other_id(64, 'd');
 static const std::string session_id(64, 'e');
 
 /**
@@ -57,7 +58,12 @@ public:
 
     bool noticed = false;
     std::string label, head = old_commit, fail, kill;
-    std::string mounts, other_mounts;
+    std::string mounts, other_mounts, other_label;
+
+    // The other container ends between its listing and its inspection.
+
+    bool vanish = false;
+    int containers_started = 0;
     std::map<std::string, std::string> images{{"spearka:1-project", "old"},
                                               {"spearka:1-project-content", "content"}};
     int suspended = 0, resumed = 0, resumed_rolled_back = 0, bases_built = 0;
@@ -192,7 +198,8 @@ public:
         if (line.find("source/docker/spearka-connect start") != std::string::npos)
             host_attempts++;
         if (line.find("/proc/1/fd/1") != std::string::npos) {
-            require(running && a[1] == "exec" && a[2] == id &&
+            require(a[1] == "exec" && ((running && a[2] == id) ||
+                (!other_mounts.empty() && a[2] == other_id)) &&
                 line.find("SPEARKA: The Maintenance Controller") != std::string::npos,
                 "the notice goes to the container while it runs");
             noticed = true;
@@ -302,20 +309,29 @@ private:
             } else if (a[1] == "ps") {
                 *out = running ? id + "\n" : "";
                 if (!other_mounts.empty())
-                    *out += std::string(64, 'd') + "\n";
+                    *out += other_id + "\n";
                 if (session)
                     *out += session_id + "\n";
             } else if (a[1] == "inspect" && a.back() == session_id) {
                 *out = session_id + "\ntrue\n\n\nabc\n" + checkout() + "|/opt/llm/spearka\n" + state() +
                     "|/state\n";
+            } else if (a[1] == "inspect" && a.back() == other_id && vanish) {
+                other_mounts.clear();
+                return false;
             } else if (a[1] == "inspect") {
-                *out = a.back() + "\ntrue\n" + (a.back() == id ? label : "") + "\n\n\n" +
+                *out = a.back() + "\ntrue\n" + (a.back() == id ? label : other_label) + "\n\n\n" +
                     (a.back() == id ? mounts : other_mounts);
             } else if (a[1] == "stop" && a.back() == session_id) {
                 require(!host_up, "a session is stopped after its bridge");
                 session = false;
+            } else if (a[1] == "stop" && a.back() == other_id) {
+                require(noticed && !p.others.empty(), "another container is planned and told");
+                noticed = false;
+                other_mounts.clear();
             } else if (a[1] == "stop") {
+                require(a.back() == id, "only a known container is stopped");
                 require(noticed, "the terminal is told before the stop");
+                require(p.others.empty() || other_mounts.empty(), "the one to start again stops last");
                 running = false;
             } else if (has("/proc/1/fd/1")) {
                 return true;
@@ -391,8 +407,10 @@ private:
                 restarted = false;
             else if (has("start") && lock >= 0)
                 return false;
-            else if (has("start") || has("--attach true"))
+            else if (has("start") || has("--attach true")) {
+                containers_started += !restarted;
                 restarted = true;
+            }
             return true;
         }
         return false;
@@ -944,6 +962,152 @@ static void test_host_bridge(bool container)
 			"host: " + name + ": the journal has the bridge");
 		require(execute(again, f.m, why) && again.state == COMPLETE, "host: " + name + ": resumed " + why);
 		f.check_host("host: resumed after " + name);
+	}
+	unsetenv("SPEARKA_CONNECT_RUN");
+}
+
+/**
+ * @brief Plans for a background container and a terminal beside a bridge of the host.
+ *
+ * @param f  The fixture.
+ */
+
+static void plan_two_containers(Fixture &f)
+{
+	std::string why;
+	bool background = true;
+
+	f.run_host_bridge(true);
+	f.m.label = f.m.p.parent;
+	f.m.other_mounts = f.m.mounts;
+	f.m.session = true;
+	require(find_container(f.m.p, f.m, background, why) && !background && f.m.p.container == id &&
+		f.m.p.others == std::vector<std::string>{other_id}, "two containers are found: " + why);
+	f.j.plan = f.m.p;
+}
+
+/**
+ * @brief Which sets of containers are accepted beside a bridge of the host.
+ */
+
+static void test_several_containers_checks()
+{
+	Fixture f(IN_PLACE);
+	std::string why;
+	bool background = true;
+	plan_two_containers(f);
+	require(f.allowed(), "two containers of SPEARKA");
+
+	// The launcher's container is the one to start again, whatever the order.
+
+	Plan now = f.m.p;
+	f.m.label = "";
+	f.m.other_label = f.m.p.parent;
+	require(find_container(now, f.m, background, why) && now.container == other_id &&
+		now.others == std::vector<std::string>{id}, "the background container comes first");
+	f.m.label = f.m.p.parent;
+
+	f.m.other_label = "/elsewhere";
+	require(!f.allowed(), "a container of another project");
+	f.m.other_label = "";
+	f.m.other_mounts = f.m.state() + "|/state\n";
+	require(!f.allowed(), "a container without the checkout");
+	f.m.other_mounts = f.m.mounts;
+	f.m.p.others.clear();
+	require(!f.allowed(), "a container the plan does not have");
+	f.m.p.others = {other_id};
+
+	// One that cannot be read blocks for as long as it runs.
+
+	f.m.fail = "{{end}} " + other_id;
+	require(!f.allowed(), "a container that runs and cannot be read");
+	require(!find_container(now, f.m, background, why) && why.find("inspected") != std::string::npos,
+		"nor is it passed over: " + why);
+	f.m.fail = "";
+	f.m.vanish = true;
+	require(f.allowed() && f.m.other_mounts.empty(), "a container that ended meanwhile");
+	f.m.other_mounts = f.m.mounts;
+	require(find_container(now, f.m, background, why) && now.container == id && now.others.empty(),
+		"which is not planned either: " + why);
+	f.m.running = false;
+	require(!f.allowed(), "the container to start again must run");
+
+	// The whole set is in the authorization and in the journal.
+
+	require(save_authorization(f.m.p, old_commit, 100), "authorized");
+	require(!take_authorization(now, old_commit, 10, why), "another set of containers");
+	require(take_authorization(f.m.p, old_commit, 10, why), "this set: " + why);
+	Journal read;
+	require(save_journal(f.j) && load_journal(f.m.p.work, read) && read.plan.others == f.m.p.others,
+		"the journal has the set");
+	const std::string path = f.m.p.work + "/journal", good = text_of(path);
+	for (const std::string &value : {std::string(), id, other_id + " " + other_id, std::string("dddd")}) {
+		std::string bad = good;
+		const std::string field = "others=" + other_id;
+		require(bad.find(field) != std::string::npos, "the journal names the others");
+		std::ofstream(path) << bad.replace(bad.find(field), field.size(), "others=" + value);
+		require(!load_journal(f.m.p.work, read), "a journal with the others \"" + value + "\"");
+	}
+	now = f.m.p;
+	now.host = {};
+	require(!validate_plan(now), "several containers without a bridge of the host");
+	unsetenv("SPEARKA_CONNECT_RUN");
+}
+
+/**
+ * @brief Several containers are stopped, and one is started, also by a rollback.
+ */
+
+static void test_several_containers_runs()
+{
+	std::string why;
+	{
+		Fixture f(IN_PLACE);
+		plan_two_containers(f);
+		require(execute(f.j, f.m, why) && why.empty() && f.j.state == COMPLETE, "two: full run " + why);
+		require(!f.m.running && f.m.other_mounts.empty() && !f.m.session, "two: all are stopped");
+		require(f.m.containers_started == 1 && f.m.resumed == 1, "two: one replacement");
+		f.check_host("two: full run");
+	}
+	{
+		Fixture f(IN_PLACE);
+		plan_two_containers(f);
+		f.m.fail = "source/docker/spearka-connect status";
+		require(!execute(f.j, f.m, why) && f.j.state == ROLLED_BACK, "two: rolled back " + why);
+		require(!f.m.running && f.m.other_mounts.empty() && f.m.restarted &&
+			f.m.containers_started == 2, "two: the new one is replaced by one former");
+		require(f.m.head == old_commit, "two: former source");
+		f.check_host("two: rolled back");
+	}
+
+	// The one to start again may have been closed: what still runs is left as it is.
+
+	for (bool closed : {false, true}) {
+		Fixture f(IN_PLACE);
+		plan_two_containers(f);
+		f.m.fail = "docker stop -t 30 " + other_id;
+		if (closed) {
+			f.j.step = "stop container";
+			f.m.running = false;
+		}
+		require(!execute(f.j, f.m, why) && f.j.state == ROLLED_BACK, "two: a stop that fails " + why);
+		require(f.m.running != closed && !f.m.other_mounts.empty() && f.m.containers_started == 0 &&
+			f.m.host_attempts == 0 && f.m.head == new_commit, "two: nothing changed under them");
+	}
+	{
+		Fixture f(IN_PLACE);
+		bool killed = false;
+		plan_two_containers(f);
+		f.m.kill = "docker stop -t 30 " + other_id;
+		try {
+			execute(f.j, f.m, why);
+		} catch (const Killed &) {
+			killed = true;
+		}
+		Journal again;
+		require(killed && f.m.running && load_journal(f.m.p.work, again), "two: cut short between");
+		require(execute(again, f.m, why) && again.state == COMPLETE && !f.m.running &&
+			f.m.containers_started == 1, "two: resumed " + why);
 	}
 	unsetenv("SPEARKA_CONNECT_RUN");
 }
@@ -1671,6 +1835,8 @@ int main()
     test_find_host_bridge();
     test_host_bridge(false);
     test_host_bridge(true);
+    test_several_containers_checks();
+    test_several_containers_runs();
     test_host_conflict();
     test_host_records();
     test_automatic();

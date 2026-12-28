@@ -96,6 +96,11 @@ struct Plan {
     // The bridge to stop and start again on the host, beside any container.
 
     HostBridge host{};
+
+	// The other SPEARKA containers of the directories, only beside a bridge of
+	// the host: they are stopped with "container", and not started again.
+
+	std::vector<std::string> others{};
 };
 
 class Runner {
@@ -172,14 +177,15 @@ bool image_ok(const std::string &image);
 bool usable_image(const Plan &plan, Runner &runner);
 
 /**
- * @brief Finds the container that runs SPEARKA on the directories of a plan.
+ * @brief Finds the containers that run SPEARKA on the directories of a plan.
  *
- * @param plan        The plan; receives the container, "" when none runs.
+ * @param plan        The plan, with its bridge of the host; receives the container
+ *                    to start again, "" when none runs, and the others.
  * @param runner      Runs docker.
- * @param background  Set when it is the launcher's background container, cleared
- *                    when closing it closes somebody's terminal.
+ * @param background  Set when all are the launcher's background containers, cleared
+ *                    when closing them closes somebody's terminal.
  * @param why         Receives the reason of a failure.
- * @return true when there is one at most.
+ * @return true when there is one at most, or a bridge of the host beside them.
  */
 
 bool find_container(Plan &plan, Runner &runner, bool &background, std::string &why);
