@@ -1,7 +1,8 @@
 /* SPDX-License-Identifier: Apache-2.0 */
 /* Copyright (c) 2026 REDS Institute (HEIG-VD), Author: daniel.rossier@heig-vd.ch */
-/* Linear attention of block 0, following build_layer_attn_linear() of qwen4exp.cpp. */
+/* Linear attention of one block, following build_layer_attn_linear() of qwen4exp.cpp. */
 
+#include <server/snr/block_roster.h>
 #include <server/snr/linear_attn.h>
 
 #include <ggml-alloc.h>
@@ -13,20 +14,20 @@
 
 namespace snr::linear {
 
-/* The order of WeightId. ssm_a has no suffix and ssm_dt is a bias. */
+/* The order of WeightId, without the block prefix. ssm_a has no suffix and ssm_dt is a bias. */
 
-static const char *const weight_names[weight_count] = {
-	"blk.0.attn_qkv_gate.weight",
-	"blk.0.attn_qkv.weight",
-	"blk.0.attn_gate.weight",
-	"blk.0.ssm_beta_alpha.weight",
-	"blk.0.ssm_beta.weight",
-	"blk.0.ssm_alpha.weight",
-	"blk.0.ssm_conv1d.weight",
-	"blk.0.ssm_dt.bias",
-	"blk.0.ssm_a",
-	"blk.0.ssm_norm.weight",
-	"blk.0.ssm_out.weight"
+static const char *const weight_suffixes[weight_count] = {
+	"attn_qkv_gate.weight",
+	"attn_qkv.weight",
+	"attn_gate.weight",
+	"ssm_beta_alpha.weight",
+	"ssm_beta.weight",
+	"ssm_alpha.weight",
+	"ssm_conv1d.weight",
+	"ssm_dt.bias",
+	"ssm_a",
+	"ssm_norm.weight",
+	"ssm_out.weight"
 };
 
 /** @brief One weight read from a shard, empty until it is found. */
@@ -38,9 +39,10 @@ struct HostWeight {
 	std::vector<uint8_t> bytes;
 };
 
-/** @brief Progress of the loading across the shards. */
+/** @brief Progress of the loading across the shards, and the weight names of the block. */
 
 struct Loader {
+	std::string names[weight_count];
 	HostWeight weights[weight_count];
 	int64_t declared;
 	int64_t total;
@@ -65,6 +67,38 @@ static int linear_dimension(const gguf_context *meta, const char *key, int64_t m
 }
 
 /**
+ * @brief Checks that the metadata lists the block as a linear-attention one.
+ *
+ * The reference derives an absent list from an interval. It is refused here: the
+ * converter always writes the list of a model whose layer types it knows.
+ *
+ * @return 0 on success, -1 with pending error.
+ * @exception ValueError if the block is out of range, or not listed as recurrent.
+ */
+
+static int linear_block(const InputStage *self, const gguf_context *meta)
+{
+	const char *const layers = "qwen4exp.attention.recurrent_layers";
+	BlockRoster roster;
+	int64_t id;
+
+	if (BlockRoster::create(&roster, meta, self->layer) < 0)
+		return -1;
+
+	id = gguf_find_key(meta, layers);
+	if (id < 0 || gguf_get_kv_type(meta, id) != GGUF_TYPE_ARRAY ||
+	    gguf_get_arr_type(meta, id) != GGUF_TYPE_BOOL)
+		return SP_RAISE_INT(&ValueError, "missing or mistyped metadata: %s", layers);
+	if (roster.check_array(meta, id) < 0)
+		return -1;
+	if (!static_cast<const int8_t *>(gguf_get_arr_data(meta, id))[self->layer])
+		return SP_RAISE_INT(&ValueError, "block %u is a full-attention block, not a linear one",
+				    self->layer);
+
+	return 0;
+}
+
+/**
  * @brief Checks the model identity and gets the dimensions from the first shard.
  * @return 0 on success, -1 with pending error.
  * @exception ValueError if a field is missing or not supported.
@@ -72,7 +106,6 @@ static int linear_dimension(const gguf_context *meta, const char *key, int64_t m
 
 static int linear_metadata(InputStage *self, const gguf_context *meta)
 {
-	const char *const layers = "qwen4exp.attention.recurrent_layers";
 	const char *const epsilon = "qwen4exp.attention.layer_norm_rms_epsilon";
 	int64_t id, inner;
 
@@ -97,12 +130,8 @@ static int linear_metadata(InputStage *self, const gguf_context *meta)
 	if (self->kernel < 2 || inner != self->value_dim() || self->value_heads % self->key_heads)
 		return SP_RAISE_INT(&ValueError, "inconsistent linear-attention dimensions");
 
-	id = gguf_find_key(meta, layers);
-	if (id < 0 || gguf_get_kv_type(meta, id) != GGUF_TYPE_ARRAY ||
-	    gguf_get_arr_type(meta, id) != GGUF_TYPE_BOOL || !gguf_get_arr_n(meta, id))
-		return SP_RAISE_INT(&ValueError, "missing or mistyped metadata: %s", layers);
-	if (!static_cast<const int8_t *>(gguf_get_arr_data(meta, id))[0])
-		return SP_RAISE_INT(&ValueError, "block 0 is not a linear-attention block");
+	if (linear_block(self, meta) < 0)
+		return -1;
 
 	/* Only the recurrent stage needs the epsilon, and checks that it is there. */
 
@@ -228,7 +257,7 @@ static int linear_read(const InputStage *self, Loader *loader, int id, FILE *fil
 		       uint64_t file_size, const gguf_context *meta, int64_t index,
 		       const ggml_tensor *tensor)
 {
-	const char *name = weight_names[id];
+	const char *name = loader->names[id].c_str();
 	HostWeight *weight = &loader->weights[id];
 	uint64_t data, offset, bytes, got = 0;
 	ssize_t rc;
@@ -289,12 +318,19 @@ static int linear_tensors(InputStage *self, Loader *loader, FILE *file, uint64_t
 	if (!index && linear_metadata(self, meta) < 0)
 		return -1;
 
+	/* Only a full-attention block has this weight: the metadata would be wrong. */
+
+	if (BlockRoster::holds(meta, self->layer, "attn_output.weight"))
+		return SP_RAISE_INT(&ValueError, "block %u holds full-attention weights", self->layer);
+
 	for (id = 0; id < weight_count; id++) {
-		tensor = gguf_find_tensor(meta, weight_names[id]);
+		const char *name = loader->names[id].c_str();
+
+		tensor = gguf_find_tensor(meta, name);
 		if (tensor < 0)
 			continue;
 		if (linear_read(self, loader, id, file, file_size, meta, tensor,
-				ggml_get_tensor(ctx, weight_names[id])) < 0)
+				ggml_get_tensor(ctx, name)) < 0)
 			return -1;
 	}
 	loader->total += gguf_get_n_tensors(meta);
@@ -356,11 +392,11 @@ static int linear_pair(const Loader *loader, int merged, int first, int second)
 
 	if (has_merged && (has_first || has_second))
 		return SP_RAISE_INT(&ValueError, "both merged and separate weights: %s",
-				    weight_names[merged]);
+				    loader->names[merged].c_str());
 	if (!has_merged && (!has_first || !has_second))
 		return SP_RAISE_INT(&ValueError, "missing weight: %s, or %s and %s",
-				    weight_names[merged], weight_names[first],
-				    weight_names[second]);
+				    loader->names[merged].c_str(), loader->names[first].c_str(),
+				    loader->names[second].c_str());
 
 	return 0;
 }
@@ -376,7 +412,7 @@ int64_t InputStage::value_dim(void) const
 }
 
 int InputStage::create(InputStage *self, ggml_backend_t backend,
-		       const std::vector<std::string> &paths)
+		       const std::vector<std::string> &paths, uint32_t layer)
 {
 	Loader loader = {};
 	ggml_init_params params = {weight_count * ggml_tensor_overhead(), NULL, true};
@@ -385,6 +421,10 @@ int InputStage::create(InputStage *self, ggml_backend_t backend,
 
 	if (!backend || paths.empty() || paths.size() > 32)
 		return SP_RAISE_INT(&ValueError, "provide a backend and the ordered GGUF shards");
+
+	self->layer = layer;
+	for (id = 0; id < weight_count; id++)
+		loader.names[id] = BlockRoster::name(layer, weight_suffixes[id]);
 
 	for (i = 0; i < paths.size(); i++)
 		if (linear_shard(self, &loader, paths[i].c_str(), i, paths.size()) < 0)
@@ -397,7 +437,7 @@ int InputStage::create(InputStage *self, ggml_backend_t backend,
 		return -1;
 	for (id = weight_conv; id <= weight_a; id++)
 		if (loader.weights[id].bytes.empty())
-			return SP_RAISE_INT(&ValueError, "missing weight: %s", weight_names[id]);
+			return SP_RAISE_INT(&ValueError, "missing weight: %s", loader.names[id].c_str());
 
 	self->backend = backend;
 	self->ctx = ggml_init(params);
@@ -411,7 +451,7 @@ int InputStage::create(InputStage *self, ggml_backend_t backend,
 			continue;
 		self->weights[id] = ggml_new_tensor_2d(self->ctx, weight.type, weight.input,
 						       weight.output);
-		ggml_set_name(self->weights[id], weight_names[id]);
+		ggml_set_name(self->weights[id], loader.names[id].c_str());
 	}
 
 	self->buffer = ggml_backend_alloc_ctx_tensors(self->ctx, backend);
@@ -440,6 +480,7 @@ void InputStage::reset(SequenceState *state) const
 {
 	state->history.assign(static_cast<size_t>((kernel - 1) * channels()), 0.0f);
 	state->tokens = 0;
+	state->layer = layer;
 }
 
 /**
@@ -614,6 +655,12 @@ int InputStage::check(const std::vector<float> &input, const SequenceState &stat
 				    static_cast<int>(max_tokens));
 	if (state.history.size() != static_cast<size_t>((kernel - 1) * channels()))
 		return SP_RAISE_INT(&ValueError, "sequence state does not match the model");
+
+	/* The states of all the blocks have the same size, so the size cannot tell them apart. */
+
+	if (state.layer != layer)
+		return SP_RAISE_INT(&ValueError, "sequence state belongs to block %u, not %u",
+				    state.layer, layer);
 	if (!linear_finite(input) || !linear_finite(state.history))
 		return SP_RAISE_INT(&ValueError, "non-finite input or sequence state");
 
@@ -645,16 +692,17 @@ const InputStage &RecurrentStage::stage(void) const
 }
 
 int RecurrentStage::create(RecurrentStage *self, ggml_backend_t backend,
-			   const std::vector<std::string> &paths)
+			   const std::vector<std::string> &paths, uint32_t layer)
 {
 	int id;
 
-	if (InputStage::create(&self->input, backend, paths) < 0)
+	if (InputStage::create(&self->input, backend, paths, layer) < 0)
 		return -1;
 
 	for (id = weight_norm; id <= weight_out; id++)
 		if (!self->input.weights[id])
-			return SP_RAISE_INT(&ValueError, "missing weight: %s", weight_names[id]);
+			return SP_RAISE_INT(&ValueError, "missing weight: %s",
+					    BlockRoster::name(layer, weight_suffixes[id]).c_str());
 	if (self->input.eps <= 0.0f)
 		return SP_RAISE_INT(&ValueError, "missing metadata: RMS norm epsilon");
 

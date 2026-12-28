@@ -1,10 +1,11 @@
 /* SPDX-License-Identifier: Apache-2.0 */
 /* Copyright (c) 2026 REDS Institute (HEIG-VD), Author: daniel.rossier@heig-vd.ch */
 /*
- * Mixture of experts of block 0, following build_layer_ffn() of qwen4exp.cpp and
+ * Mixture of experts of one block, following build_layer_ffn() of qwen4exp.cpp and
  * build_moe_ffn() of llama-graph.cpp, llama.cpp revision 489b7443.
  */
 
+#include <server/snr/block_roster.h>
 #include <server/snr/moe.h>
 
 #include <sys/stat.h>
@@ -17,17 +18,17 @@
 
 namespace snr::moe {
 
-/* The order of WeightId. */
+/* The order of WeightId, without the block prefix. */
 
-static const char *const weight_names[weight_count] = {
-	"blk.0.ffn_gate_inp.weight",
-	"blk.0.ffn_gate_exps.weight",
-	"blk.0.ffn_up_exps.weight",
-	"blk.0.ffn_down_exps.weight",
-	"blk.0.ffn_gate_inp_shexp.weight",
-	"blk.0.ffn_gate_shexp.weight",
-	"blk.0.ffn_up_shexp.weight",
-	"blk.0.ffn_down_shexp.weight"
+static const char *const weight_suffixes[weight_count] = {
+	"ffn_gate_inp.weight",
+	"ffn_gate_exps.weight",
+	"ffn_up_exps.weight",
+	"ffn_down_exps.weight",
+	"ffn_gate_inp_shexp.weight",
+	"ffn_gate_shexp.weight",
+	"ffn_up_shexp.weight",
+	"ffn_down_shexp.weight"
 };
 
 /** @brief Position of a weight in the shards. The file is NULL until it is found. */
@@ -43,18 +44,54 @@ struct Source {
 
 struct Loader {
 	std::vector<FILE *> files;
+	std::string names[weight_count];
 	Source sources[weight_count];
 	int64_t declared;
 	int64_t total;
 };
 
 /**
- * @brief Reads a bounded integer, or the one of block 0 if the field has one per block.
+ * @brief Reads the entry of a block in an array that has one integer per block.
+ *
+ * The reference sizes the weights and selects the experts of every block with the
+ * first entry, but sums them with the entry of the block. Two different entries
+ * have no consistent meaning, so they are refused.
+ *
+ * @return 0 on success, -1 with pending ValueError.
+ */
+
+static int moe_entry(const BlockRoster &roster, const gguf_context *meta, int64_t id,
+		     int64_t *value)
+{
+	const void *data;
+	int64_t first;
+
+	if (roster.check_array(meta, id) < 0)
+		return -1;
+
+	data = gguf_get_arr_data(meta, id);
+	if (gguf_get_arr_type(meta, id) == GGUF_TYPE_UINT32) {
+		first = static_cast<const uint32_t *>(data)[0];
+		*value = static_cast<const uint32_t *>(data)[roster.layer];
+	} else {
+		first = static_cast<const int32_t *>(data)[0];
+		*value = static_cast<const int32_t *>(data)[roster.layer];
+	}
+	if (*value != first)
+		return SP_RAISE_INT(&ValueError, "%s differs between block 0 and block %u",
+				    gguf_get_key(meta, id), roster.layer);
+
+	return 0;
+}
+
+/**
+ * @brief Reads a bounded integer, common to the model or given for each block.
  * @param value  Receives 0 if the field is absent.
  * @return 0 on success, -1 with pending ValueError.
  */
 
-static int moe_integer(const gguf_context *meta, const char *key, int64_t maximum, int64_t *value)
+static int moe_integer(const BlockRoster &roster, const gguf_context *meta, const char *key,
+		       int64_t maximum, int64_t *value)
 {
 	const int64_t id = gguf_find_key(meta, key);
 	gguf_type type;
@@ -66,12 +103,10 @@ static int moe_integer(const gguf_context *meta, const char *key, int64_t maximu
 	type = gguf_get_kv_type(meta, id);
 	if (type == GGUF_TYPE_UINT32) {
 		*value = gguf_get_val_u32(meta, id);
-	} else if (type == GGUF_TYPE_ARRAY && gguf_get_arr_n(meta, id) &&
-		   gguf_get_arr_type(meta, id) == GGUF_TYPE_UINT32) {
-		*value = static_cast<const uint32_t *>(gguf_get_arr_data(meta, id))[0];
-	} else if (type == GGUF_TYPE_ARRAY && gguf_get_arr_n(meta, id) &&
-		   gguf_get_arr_type(meta, id) == GGUF_TYPE_INT32) {
-		*value = static_cast<const int32_t *>(gguf_get_arr_data(meta, id))[0];
+	} else if (type == GGUF_TYPE_ARRAY && (gguf_get_arr_type(meta, id) == GGUF_TYPE_UINT32 ||
+					       gguf_get_arr_type(meta, id) == GGUF_TYPE_INT32)) {
+		if (moe_entry(roster, meta, id, value) < 0)
+			return -1;
 	} else {
 		return SP_RAISE_INT(&ValueError, "mistyped metadata: %s", key);
 	}
@@ -86,13 +121,15 @@ static int moe_integer(const gguf_context *meta, const char *key, int64_t maximu
  * @brief Checks the model identity and gets the dimensions from the first shard.
  *
  * The reference fixes the softmax gate and the weight normalization in its code,
- * and does not read a weight scale or a SwiGLU limit for this architecture.
+ * and does not read a weight scale or a SwiGLU limit for this architecture. The
+ * expert count is common to the model: its blocks are all routed or all dense.
  *
  * @return 0 on success, -1 with pending ValueError.
  */
 
 static int moe_metadata(Stage *self, const gguf_context *meta)
 {
+	BlockRoster roster;
 	int64_t id, groups, dense;
 
 	id = gguf_find_key(meta, "general.architecture");
@@ -100,17 +137,22 @@ static int moe_metadata(Stage *self, const gguf_context *meta)
 	    strcmp(gguf_get_val_str(meta, id), "qwen4exp"))
 		return SP_RAISE_INT(&ValueError, "expected qwen4exp");
 
-	if (moe_integer(meta, "qwen4exp.embedding_length", max_hidden, &self->hidden) < 0 ||
-	    moe_integer(meta, "qwen4exp.expert_count", max_experts, &self->experts) < 0 ||
-	    moe_integer(meta, "qwen4exp.expert_used_count", max_used, &self->used) < 0 ||
-	    moe_integer(meta, "qwen4exp.expert_group_count", max_experts, &groups) < 0 ||
-	    moe_integer(meta, "qwen4exp.expert_feed_forward_length", max_width,
+	if (BlockRoster::create(&roster, meta, self->layer) < 0)
+		return -1;
+	if (moe_integer(roster, meta, "qwen4exp.embedding_length", max_hidden, &self->hidden) < 0 ||
+	    moe_integer(roster, meta, "qwen4exp.expert_count", max_experts, &self->experts) < 0 ||
+	    moe_integer(roster, meta, "qwen4exp.expert_used_count", max_used, &self->used) < 0 ||
+	    moe_integer(roster, meta, "qwen4exp.expert_group_count", max_experts, &groups) < 0 ||
+	    moe_integer(roster, meta, "qwen4exp.expert_feed_forward_length", max_width,
 			&self->expert_width) < 0 ||
-	    moe_integer(meta, "qwen4exp.expert_shared_feed_forward_length", max_width,
+	    moe_integer(roster, meta, "qwen4exp.expert_shared_feed_forward_length", max_width,
 			&self->shared_width) < 0)
 		return -1;
 
-	if (!self->hidden || !self->experts || !self->used || self->used > self->experts)
+	if (!self->experts)
+		return SP_RAISE_INT(&ValueError, "block %u is dense: the model has no experts",
+				    self->layer);
+	if (!self->hidden || !self->used || self->used > self->experts)
 		return SP_RAISE_INT(&ValueError, "missing or inconsistent expert dimensions");
 	if (groups > 1)
 		return SP_RAISE_INT(&ValueError, "expert groups are not supported");
@@ -118,7 +160,7 @@ static int moe_metadata(Stage *self, const gguf_context *meta)
 	/* The reference derives an absent width from the dense one. */
 
 	if (!self->expert_width || !self->shared_width) {
-		if (moe_integer(meta, "qwen4exp.feed_forward_length", max_width * max_used,
+		if (moe_integer(roster, meta, "qwen4exp.feed_forward_length", max_width * max_used,
 				&dense) < 0)
 			return -1;
 		if (!self->expert_width)
@@ -240,11 +282,17 @@ static int moe_locate(Stage *self, Loader *loader, FILE *file, uint64_t file_siz
 
 	/* The reference would prefer this merged form to the separate weights. */
 
-	if (gguf_find_tensor(meta, "blk.0.ffn_gate_up_exps.weight") >= 0)
+	if (BlockRoster::holds(meta, self->layer, "ffn_gate_up_exps.weight"))
 		return SP_RAISE_INT(&ValueError, "merged gate and up experts are not supported");
 
+	/* Only a dense block has this weight: the metadata would be wrong. */
+
+	if (BlockRoster::holds(meta, self->layer, "ffn_gate.weight"))
+		return SP_RAISE_INT(&ValueError, "block %u holds dense feed-forward weights",
+				    self->layer);
+
 	for (id = 0; id < weight_count; id++) {
-		const char *name = weight_names[id];
+		const char *name = loader->names[id].c_str();
 		const ggml_tensor *tensor = ggml_get_tensor(ctx, name);
 		Source *source = &loader->sources[id];
 
@@ -362,15 +410,16 @@ static double moe_row_norm(const std::vector<uint8_t> &bytes, size_t width)
 int Stage::read(const Loader &loader, int id)
 {
 	const Source &source = loader.sources[id];
+	const char *name = loader.names[id].c_str();
 	const size_t slice = weights[id]->nb[2];
 	std::vector<uint8_t> bytes(slice);
 	size_t i;
 
 	for (i = 0; i < static_cast<size_t>(source.ne[2]); i++) {
-		if (moe_pread(source.file, source.offset + i * slice, &bytes, weight_names[id]) < 0)
+		if (moe_pread(source.file, source.offset + i * slice, &bytes, name) < 0)
 			return -1;
 		if (!ggml_validate_row_data(source.type, bytes.data(), slice))
-			return SP_RAISE_INT(&ValueError, "invalid values in %s", weight_names[id]);
+			return SP_RAISE_INT(&ValueError, "invalid values in %s", name);
 
 		ggml_backend_tensor_set(weights[id], bytes.data(), i * slice, slice);
 	}
@@ -378,7 +427,7 @@ int Stage::read(const Loader &loader, int id)
 	if (id == weight_router)
 		router_norm = moe_row_norm(bytes, static_cast<size_t>(hidden));
 
-	fprintf(stderr, "loaded %s %s %lldx%lldx%lld bytes=%zu\n", weight_names[id],
+	fprintf(stderr, "loaded %s %s %lldx%lldx%lld bytes=%zu\n", name,
 		ggml_type_name(source.type), static_cast<long long>(source.ne[0]),
 		static_cast<long long>(source.ne[1]), static_cast<long long>(source.ne[2]),
 		ggml_nbytes(weights[id]));
@@ -402,7 +451,8 @@ int Stage::load(Loader *loader, const std::vector<std::string> &paths)
 		return SP_RAISE_INT(&ValueError, "incomplete GGUF split");
 	for (id = 0; id < weight_count; id++)
 		if (!loader->sources[id].file)
-			return SP_RAISE_INT(&ValueError, "missing weight: %s", weight_names[id]);
+			return SP_RAISE_INT(&ValueError, "missing weight: %s",
+					    loader->names[id].c_str());
 
 	ctx = ggml_init(params);
 	if (!ctx)
@@ -412,7 +462,7 @@ int Stage::load(Loader *loader, const std::vector<std::string> &paths)
 
 		weights[id] = ggml_new_tensor_3d(ctx, source.type, source.ne[0], source.ne[1],
 						 source.ne[2]);
-		ggml_set_name(weights[id], weight_names[id]);
+		ggml_set_name(weights[id], loader->names[id].c_str());
 	}
 
 	buffer = ggml_backend_alloc_ctx_tensors(ctx, backend);
@@ -425,15 +475,20 @@ int Stage::load(Loader *loader, const std::vector<std::string> &paths)
 	return 0;
 }
 
-int Stage::create(Stage *self, ggml_backend_t backend, const std::vector<std::string> &paths)
+int Stage::create(Stage *self, ggml_backend_t backend, const std::vector<std::string> &paths,
+		  uint32_t layer)
 {
 	Loader loader = {};
-	int rc;
+	int id, rc;
 
 	if (!backend || paths.empty() || paths.size() > 32)
 		return SP_RAISE_INT(&ValueError, "provide a backend and the ordered GGUF shards");
 
 	self->backend = backend;
+	self->layer = layer;
+	for (id = 0; id < weight_count; id++)
+		loader.names[id] = BlockRoster::name(layer, weight_suffixes[id]);
+
 	rc = self->load(&loader, paths);
 	for (FILE *file : loader.files)
 		fclose(file);

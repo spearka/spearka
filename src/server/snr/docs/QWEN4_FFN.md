@@ -160,9 +160,12 @@ do not send token IDs to the server to implement it.
 
 ## Hyper-connection package
 
-`snr-hc-export OUTPUT SHARD1 [SHARD2 ...]` writes the block-0 hyper-connection
-weights read by the client's `snrhc` library. Give all shards, in order. Only
-the GGUF headers and the selected tensors are read.
+`snr-hc-export [--layer N] OUTPUT SHARD1 [SHARD2 ...]` writes the hyper-connection
+weights of one block, read by the client's `snrhc` library. Give all shards, in
+order. Only the GGUF headers and the selected tensors are read.
+
+- `N` is a [main block](#main-blocks-of-the-model), 0 by default. The option comes
+  first. `qwen4exp.block_count` is always required.
 
 - The `attn` and `ffn` modules must each be complete, with either the merged
   `down_inject` or the separate `down` and `inject` weights. The
@@ -171,16 +174,19 @@ the GGUF headers and the selected tensors are read.
 - The matrices are F32, BF16 or Q8_0, and the norms F32. Any other type is
   refused, F16 included.
 - Tensor names, dimensions, types and bytes are copied unchanged. The metadata
-  is limited to the five fields the client reads, plus
-  `snr.hc_package.version` = 1: no vocabulary is copied.
+  is limited to the five fields the client reads and the package identity: no
+  vocabulary is copied.
+- The identity is `snr.hc_package.version` = 1 for block 0, as before. For another
+  block it is version 2 and `snr.hc_package.layer` = `N`. A package holds one block,
+  and the client refuses it if it asks for another one.
 - Reordered, missing or inconsistent shards, duplicate or unknown
-  `blk.0.hc_*` tensors, and contradictory metadata are refused. So is a package
+  `blk.N.hc_*` tensors, and contradictory metadata are refused. So is a package
   over 64 MiB.
 - The output has mode 0600 and an existing file is never overwritten.
 
 The target is built on request. Its test exports small synthetic shards, with
 Q8_0 then BF16 `ffn` matrices, compares the bytes and loads the package with the
-client code. `LLAMA` is a llama.cpp tree
+client code. It also exports blocks 0, 1, 10 and 11 of one model. `LLAMA` is a llama.cpp tree
 that implements `qwen4exp`, with its shared libraries in `build/bin`:
 
 ```sh
@@ -193,11 +199,47 @@ ctest --test-dir build-snr-hc-export -R '^snr_hc_export$' --output-on-failure --
 To build only the exporter, use `--target snr-hc-export`; `SNR_TOKENIZER_ROOT` is
 then not needed.
 
+## Main blocks of the model
+
+The stages below load one block, given by the last parameter of `create()`: 0 by
+default, which is all the worker uses. The metadata of the first shard decides what
+the block is:
+
+| Metadata, `qwen4exp.*` | Use | REDS model |
+|---|---|---|
+| `block_count` | Number of blocks, MTP included | 40 |
+| `nextn_predict_layers` | Final MTP blocks, not main blocks; absent means 0 | Absent |
+| `attention.recurrent_layers` | One boolean per block: linear or full attention | Three linear blocks, then a full-attention one, 10 times |
+| `expert_count` | Common to the model: all the blocks are routed, or all are dense | 256 |
+| `ple.layers` | Block that starts with the n-gram memory | 1 |
+
+These values were read from the client package, which copies the metadata of the
+model. Blocks 3, 7, ..., 39 therefore have full attention, and the 40 blocks are
+routed.
+
+- `RecurrentStage` and `InputStage` accept the 30 linear blocks. A full-attention
+  block is refused: its attention is not implemented.
+- `moe::Stage` accepts any main block, since the FFN does not depend on the kind of
+  attention. A model without experts is refused: its dense FFN is not implemented.
+- A layer out of range, an MTP block, an array without one entry per block, a missing
+  or incompatible weight, and weights that contradict the metadata are refused. So is
+  an absent `recurrent_layers`, although the reference would derive it from
+  `full_attention_interval`.
+- The reference reads the expert widths and the used count of block 0 for most
+  operations on every block. An array with another value for the requested block is
+  refused.
+- `block_count` is required, except for block 0.
+
+Loading the stages of a block is not running the block. **Block 1 also needs its PLE
+module, which is not implemented.** The names, dimensions and types of the weights of
+blocks 1 to 39 have not been checked on the real shards.
+
 ## Linear attention
 
 `snrlinear` is an experimental static library, used by the
-[block-0 worker](#block-0-worker-and-snbk-protocol) only. It follows `build_layer_attn_linear()` of `qwen4exp.cpp`, revision `489b7443`, for
-block 0 and one sequence per call.
+[block-0 worker](#block-0-worker-and-snbk-protocol) only. It follows
+`build_layer_attn_linear()` of `qwen4exp.cpp`, revision `489b7443`, for one
+[linear-attention block](#main-blocks-of-the-model) and one sequence per call.
 
 `InputStage` computes:
 
@@ -221,9 +263,10 @@ block 0 and one sequence per call.
 - the gated norm `rms_norm(y) * ssm_norm * sigmoid(z)`, then the `ssm_out`
   projection.
 
-Its caller owns a `RecurrentState` per sequence: the state of the input stage and
-the delta state, FP32 `[head_dim, head_dim, value_heads]`, with the key index
-contiguous. This is 2 MiB for the REDS model. The stage also needs `ssm_norm`,
+Its caller owns a `RecurrentState` per sequence and per block: the state of the input
+stage and the delta state, FP32 `[head_dim, head_dim, value_heads]`, with the key
+index contiguous. This is 2 MiB per block for the REDS model. `reset()` records the
+block in the state, and the stage of another block refuses it. The stage also needs `ssm_norm`,
 `ssm_out` and `qwen4exp.attention.layer_norm_rms_epsilon`.
 
 The projections are F32, BF16 or Q8_0, the other weights F32. Non-finite
@@ -234,8 +277,10 @@ neither state.
 The hyper-connections and the FFN around the token mixer are not connected.
 
 The test compares small synthetic F32 models with scalar formulas, as one run
-and in chunks, with another sequence run in between. It covers neither BF16 and
-Q8_0, nor split files, CUDA or the real weights.
+and in chunks, with another sequence run in between. It also loads blocks 0, 1 and
+10 of one model, runs two of them in turn with their own states, and checks the
+refused blocks. It covers neither BF16 and Q8_0, nor split files, CUDA or the real
+weights.
 
 `LLAMA` is a llama.cpp tree at the revision above. The local `llama.cpp-next` has
 no `ggml_gated_delta_net_ext()` and cannot build this library.
@@ -250,8 +295,9 @@ ctest --test-dir build-snr-linear -R '^snr_linear_attn$' --output-on-failure --n
 ## Mixture of experts
 
 `snrmoe` is an experimental static library, used by the
-[block-0 worker](#block-0-worker-and-snbk-protocol) only. It computes the whole FFN of block 0 from its normalized input, without state. It
-follows `build_layer_ffn()` of `src/models/qwen4exp.cpp` and `build_moe_ffn()` of
+[block-0 worker](#block-0-worker-and-snbk-protocol) only. It computes the whole FFN
+of one [main block](#main-blocks-of-the-model) from its normalized input, without
+state. It follows `build_layer_ffn()` of `src/models/qwen4exp.cpp` and `build_moe_ffn()` of
 `src/llama-graph.cpp`, llama.cpp revision `489b7443`:
 
 ```text
@@ -263,7 +309,7 @@ shared = sigmoid(ffn_gate_inp_shexp x) * down(silu(gate(x)) * up(x))
 output = routed + shared
 ```
 
-| Weight, `blk.0.*.weight` | REDS model dimensions | Accepted types |
+| Weight, `blk.N.*.weight` | REDS model dimensions | Accepted types |
 |---|---|---|
 | `ffn_gate_inp` | 2048 x 256 | F32 |
 | `ffn_gate_exps`, `ffn_up_exps` | 2048 x 512 x 256 | F32, BF16, Q8_0 |
@@ -273,14 +319,14 @@ output = routed + shared
 | `ffn_down_shexp` | 512 x 2048 | F32, BF16, Q8_0 |
 
 The metadata of the REDS model gives 256 experts, 8 used per token, and a width
-of 512 for the routed and the shared experts. Its shared-expert matrices are
-Q8_0. The types of its routers and routed experts have not been read from the
+of 512 for the routed and the shared experts. The shared-expert matrices of block 0
+are Q8_0. The types of its routers and routed experts have not been read from the
 shards: at this revision, the Q8_0 conversion keeps both routers in F32 and
-gives Q8_0 experts. In Q8_0, the three routed tensors take 816 MiB.
+gives Q8_0 experts. In Q8_0, the three routed tensors take 816 MiB per block.
 
 Limits:
 
-- Block 0 only, 1 to 512 rows per run, and at most the dimensions above.
+- One block per stage, 1 to 512 rows per run, and at most the dimensions above.
 - Merged `ffn_gate_up_exps`, expert groups and any other type, F16 included, are
   refused. So are non-finite weights, inputs and results, and an input large
   enough to overflow the router.
@@ -289,7 +335,8 @@ Limits:
 
 The test compares small synthetic models with scalar formulas that do not use
 GGML: routes and their weights, routed experts, gated shared expert and output,
-in one batch and row by row. The tolerance is 2e-5 of the peak value in F32. It
+in one batch and row by row. It also loads blocks 0, 1 and 10 of one model together
+and checks the refused blocks. The tolerance is 2e-5 of the peak value in F32. It
 is 5 % in BF16 and Q8_0, because GGML also rounds the activations. The test
 covers neither CUDA nor the real weights.
 

@@ -45,17 +45,17 @@ static const int32_t expected_routes[T * K] = {
 	1, 0, 5
 };
 
-/* In the order of snr::moe::WeightId. */
+/* In the order of snr::moe::WeightId, without the block prefix. */
 
-static const char *const names[snr::moe::weight_count] = {
-	"blk.0.ffn_gate_inp.weight",
-	"blk.0.ffn_gate_exps.weight",
-	"blk.0.ffn_up_exps.weight",
-	"blk.0.ffn_down_exps.weight",
-	"blk.0.ffn_gate_inp_shexp.weight",
-	"blk.0.ffn_gate_shexp.weight",
-	"blk.0.ffn_up_shexp.weight",
-	"blk.0.ffn_down_shexp.weight"
+static const char *const suffixes[snr::moe::weight_count] = {
+	"ffn_gate_inp.weight",
+	"ffn_gate_exps.weight",
+	"ffn_up_exps.weight",
+	"ffn_down_exps.weight",
+	"ffn_gate_inp_shexp.weight",
+	"ffn_gate_shexp.weight",
+	"ffn_up_shexp.weight",
+	"ffn_down_shexp.weight"
 };
 
 static int failures;
@@ -76,7 +76,25 @@ struct Fixture {
 	bool transposed;
 	bool merged;
 	bool dense_only;
-	const char *skip;
+	std::string skip;
+};
+
+/** @brief One block of a model that has several. */
+
+struct Block {
+	uint32_t layer;
+	Weights weights;
+	Fixture fixture;
+};
+
+/** @brief Block fields of a model that has several blocks. */
+
+struct Header {
+	uint32_t blocks;		/* 0 omits the field. */
+	int nextn;			/* MTP blocks included in blocks; -1 omits the field. */
+	uint32_t experts;
+	std::vector<uint32_t> used;	/* One entry per block. */
+	const char *extra;		/* Name of an additional tensor, or NULL. */
 };
 
 /** @brief The expected values, in the layout of snr::moe::Result. */
@@ -152,29 +170,29 @@ static floats pattern(size_t size, uint32_t seed, float scale = 1.0f)
 }
 
 /**
- * @brief Makes the weights.
+ * @brief Makes the weights of a block. Another seed gives other values.
  *
  * The logit of expert e is x[e] plus at most 0.43 in magnitude. With the integer
  * steps of make_input(), the order of the experts never depends on rounding.
  */
 
-static Weights make_weights(void)
+static Weights make_weights(uint32_t seed = 0)
 {
 	Weights w;
 	size_t e, h;
 
-	w.values[snr::moe::weight_router] = pattern(H * E, 1, 1.0f / 256);
+	w.values[snr::moe::weight_router] = pattern(H * E, seed + 1, 1.0f / 256);
 	for (e = 0; e < E; e++)
 		for (h = 0; h < E; h++)
 			w.values[snr::moe::weight_router][e * H + h] = e == h ? 1.0f : 0.0f;
 
-	w.values[snr::moe::weight_gate] = pattern(H * EW * E, 2);
-	w.values[snr::moe::weight_up] = pattern(H * EW * E, 3);
-	w.values[snr::moe::weight_down] = pattern(EW * H * E, 4);
-	w.values[snr::moe::weight_shared_router] = pattern(H, 5, 1.0f / 8);
-	w.values[snr::moe::weight_shared_gate] = pattern(H * SW, 6);
-	w.values[snr::moe::weight_shared_up] = pattern(H * SW, 7);
-	w.values[snr::moe::weight_shared_down] = pattern(SW * H, 8);
+	w.values[snr::moe::weight_gate] = pattern(H * EW * E, seed + 2);
+	w.values[snr::moe::weight_up] = pattern(H * EW * E, seed + 3);
+	w.values[snr::moe::weight_down] = pattern(EW * H * E, seed + 4);
+	w.values[snr::moe::weight_shared_router] = pattern(H, seed + 5, 1.0f / 8);
+	w.values[snr::moe::weight_shared_gate] = pattern(H * SW, seed + 6);
+	w.values[snr::moe::weight_shared_up] = pattern(H * SW, seed + 7);
+	w.values[snr::moe::weight_shared_down] = pattern(SW * H, seed + 8);
 
 	return w;
 }
@@ -301,17 +319,50 @@ static void add_tensor(gguf_context *meta, ggml_context *ctx, const char *name, 
 	gguf_add_tensor(meta, tensor);
 }
 
-/** @brief Writes the shard of the given index. The weights alternate between the shards. */
+/** @brief Gives the full name of a weight of a block. */
+
+static std::string weight_name(uint32_t layer, const char *suffix)
+{
+	return "blk." + std::to_string(layer) + "." + suffix;
+}
+
+/** @brief Adds the weights of one block that belong to a shard. The shards alternate. */
+
+static void add_block(gguf_context *meta, ggml_context *ctx, const Fixture &fixture, uint32_t layer,
+		      const Weights &w, size_t index, size_t count)
+{
+	static const size_t widths[] = {H, H, H, EW, H, H, H, SW};
+	static const size_t rows[] = {E, EW, EW, H, 1, SW, SW, H};
+	size_t id;
+
+	for (id = 0; id < snr::moe::weight_count; id++) {
+		const std::string name = weight_name(layer, suffixes[id]);
+		const bool router = id == snr::moe::weight_router ||
+				    id == snr::moe::weight_shared_router;
+		const bool swap = fixture.transposed && id == snr::moe::weight_router;
+
+		if (id % count != index || fixture.skip == name)
+			continue;
+		add_tensor(meta, ctx, name.c_str(), router ? fixture.router_type : fixture.type,
+			   w.values[id], swap ? rows[id] : widths[id], swap ? widths[id] : rows[id]);
+	}
+	if (fixture.merged)
+		add_tensor(meta, ctx, weight_name(layer, "ffn_gate_up_exps.weight").c_str(),
+			   GGML_TYPE_F32, floats(2 * H * EW * E), H, 2 * EW);
+}
+
+/**
+ * @brief Writes the shard of the given index, for a model with block 0 only.
+ *
+ * The model has no block count.
+ */
 
 static void write_shard(const char *path, const Weights &w, const Fixture &fixture, size_t index,
 			size_t count)
 {
-	static const size_t widths[] = {H, H, H, EW, H, H, H, SW};
-	static const size_t rows[] = {E, EW, EW, H, 1, SW, SW, H};
 	ggml_init_params params = {4 * 1024 * 1024, NULL, false};
 	ggml_context *ctx = ggml_init(params);
 	gguf_context *meta = gguf_init_empty();
-	size_t id;
 
 	if (count > 1) {
 		gguf_set_val_u16(meta, "split.count", static_cast<uint16_t>(count));
@@ -333,21 +384,41 @@ static void write_shard(const char *path, const Weights &w, const Fixture &fixtu
 		}
 	}
 
-	for (id = 0; id < snr::moe::weight_count; id++) {
-		const bool router = id == snr::moe::weight_router ||
-				    id == snr::moe::weight_shared_router;
-		const bool swap = fixture.transposed && id == snr::moe::weight_router;
-
-		if (id % count != index || (fixture.skip && !strcmp(fixture.skip, names[id])))
-			continue;
-		add_tensor(meta, ctx, names[id], router ? fixture.router_type : fixture.type,
-			   w.values[id], swap ? rows[id] : widths[id], swap ? widths[id] : rows[id]);
-	}
-	if (fixture.merged)
-		add_tensor(meta, ctx, "blk.0.ffn_gate_up_exps.weight", GGML_TYPE_F32,
-			   floats(2 * H * EW * E), H, 2 * EW);
+	add_block(meta, ctx, fixture, 0, w, index, count);
 
 	check(gguf_write_to_file(meta, path, false), "write fixture");
+	gguf_free(meta);
+	ggml_free(ctx);
+}
+
+/** @brief Writes a synthetic model with several blocks as one unsplit file. */
+
+static void write_blocks(const std::string &path, const std::vector<Block> &blocks,
+			 const Header &header)
+{
+	ggml_init_params params = {4 * 1024 * 1024, NULL, false};
+	ggml_context *ctx = ggml_init(params);
+	gguf_context *meta = gguf_init_empty();
+
+	gguf_set_val_str(meta, "general.architecture", "qwen4exp");
+	gguf_set_val_u32(meta, "qwen4exp.embedding_length", H);
+	gguf_set_val_u32(meta, "qwen4exp.expert_count", header.experts);
+	gguf_set_arr_data(meta, "qwen4exp.expert_used_count", GGUF_TYPE_UINT32, header.used.data(),
+			  header.used.size());
+	gguf_set_val_u32(meta, "qwen4exp.expert_feed_forward_length", EW);
+	gguf_set_val_u32(meta, "qwen4exp.expert_shared_feed_forward_length", SW);
+	if (header.blocks)
+		gguf_set_val_u32(meta, "qwen4exp.block_count", header.blocks);
+	if (header.nextn >= 0)
+		gguf_set_val_u32(meta, "qwen4exp.nextn_predict_layers",
+				 static_cast<uint32_t>(header.nextn));
+
+	for (const Block &block : blocks)
+		add_block(meta, ctx, block.fixture, block.layer, block.weights, 0, 1);
+	if (header.extra)
+		add_tensor(meta, ctx, header.extra, GGML_TYPE_F32, floats(1), 1, 1);
+
+	check(gguf_write_to_file(meta, path.c_str(), false), "write blocks");
 	gguf_free(meta);
 	ggml_free(ctx);
 }
@@ -526,10 +597,10 @@ static void test_bad_models(ggml_backend_t backend, const std::vector<std::strin
 	Weights bad;
 
 	fprintf(stderr, "refused models\n");
-	for (const char *name : names) {
+	for (const char *suffix : suffixes) {
 		fixture = valid;
-		fixture.skip = name;
-		check_model(backend, paths[0], w, fixture, name);
+		fixture.skip = weight_name(0, suffix);
+		check_model(backend, paths[0], w, fixture, suffix);
 	}
 
 	fixture = valid;
@@ -566,6 +637,145 @@ static void test_bad_models(ggml_backend_t backend, const std::vector<std::strin
 	stage.close();
 }
 
+/*
+ * Blocks 0, 1, 10 and 12 of 13, with different weights. Block 12 is an MTP block: it
+ * has weights, so that only its position can refuse it. "blk.1" also starts "blk.10".
+ */
+
+static std::vector<Block> make_blocks(void)
+{
+	std::vector<Block> blocks;
+
+	for (uint32_t layer : {0, 1, 10, 12})
+		blocks.push_back({layer, make_weights(100 * layer), valid_fixture(GGML_TYPE_F32)});
+
+	return blocks;
+}
+
+/** @brief A valid header for make_blocks(). */
+
+static Header make_header(void)
+{
+	return {13, 1, E, std::vector<uint32_t>(13, K), NULL};
+}
+
+/** @brief Loads several blocks of one model together, and compares each with its own weights. */
+
+static void test_blocks(ggml_backend_t backend, const std::string &path)
+{
+	const std::vector<Block> blocks = make_blocks();
+	const floats x = make_input();
+	Stage stages[3] = {}, implicit = {};
+	Result results[3], out;
+	bool loaded = true;
+	size_t i;
+
+	fprintf(stderr, "several blocks\n");
+	write_blocks(path, blocks, make_header());
+	for (i = 0; i < 3; i++)
+		if (Stage::create(&stages[i], backend, {path}, blocks[i].layer) < 0) {
+			check(false, "create block");
+			loaded = false;
+		}
+
+	if (loaded) {
+		for (i = 0; i < 3; i++) {
+			check(stages[i].layer == blocks[i].layer, "stage layer");
+			check(!stages[i].run(x, &results[i]), "run block");
+			check_result(results[i], scalar_stage(blocks[i].weights, x, K), 2e-5);
+		}
+		check(results[0].output != results[1].output && results[1].output != results[2].output &&
+		      results[0].output != results[2].output, "different blocks give the same output");
+	}
+
+	if (Stage::create(&implicit, backend, {path}) < 0 || implicit.run(x, &out) < 0)
+		check(false, "create and run without a layer");
+	else
+		check(!implicit.layer && out.routes == results[0].routes &&
+		      out.output == results[0].output, "the default block is not block 0");
+
+	implicit.close();
+	for (Stage &stage : stages)
+		stage.close();
+}
+
+/** @brief Checks that a block is refused with a ValueError, for the expected reason. */
+
+static void check_block(ggml_backend_t backend, const std::string &path, uint32_t layer,
+			const char *reason, const char *what)
+{
+	Stage stage = {};
+	const int rc = Stage::create(&stage, backend, {path}, layer);
+
+	check(rc == -1 && sp_err_is(&ValueError) && strstr(sp_err_format(), reason), what);
+	sp_err_clear();
+	stage.close();
+}
+
+/** @brief Checks the refused positions and block fields. */
+
+static void test_bad_headers(ggml_backend_t backend, const std::string &path)
+{
+	const std::vector<Block> blocks = make_blocks();
+	Header header = make_header();
+
+	fprintf(stderr, "refused blocks\n");
+	write_blocks(path, blocks, header);
+	check_block(backend, path, 2, "missing weight: blk.2.",
+		    "create accepts a block without weights");
+	check_block(backend, path, 12, "out of range", "create accepts an MTP block");
+	check_block(backend, path, 13, "out of range", "create accepts a block after the last one");
+	check_block(backend, path, UINT32_MAX, "out of range", "create accepts the largest index");
+
+	header.nextn = 13;
+	write_blocks(path, blocks, header);
+	check_block(backend, path, 1, "invalid block count", "create accepts MTP blocks only");
+	header = make_header();
+	header.blocks = 0;
+	write_blocks(path, blocks, header);
+	check_block(backend, path, 1, "qwen4exp.block_count", "create accepts a missing block count");
+	header = make_header();
+	header.experts = 0;
+	write_blocks(path, blocks, header);
+	check_block(backend, path, 1, "block 1 is dense", "create accepts a dense model");
+	header = make_header();
+	header.used.pop_back();
+	write_blocks(path, blocks, header);
+	check_block(backend, path, 1, "12 entries for 13 blocks", "create accepts a short array");
+	header = make_header();
+	header.used[10] = K - 1;
+	write_blocks(path, blocks, header);
+	check_block(backend, path, 10, "differs between block 0 and block 10",
+		    "create accepts another expert count in block 10");
+	header = make_header();
+	header.extra = "blk.1.ffn_gate.weight";
+	write_blocks(path, blocks, header);
+	check_block(backend, path, 1, "holds dense", "create accepts dense weights in a routed block");
+}
+
+/** @brief Checks the refused weights of block 10. The same weights are valid in the others. */
+
+static void test_bad_blocks(ggml_backend_t backend, const std::string &path)
+{
+	const std::vector<Block> valid = make_blocks();
+	std::vector<Block> blocks = valid;
+
+	blocks[2].fixture.skip = "blk.10.ffn_down_shexp.weight";
+	write_blocks(path, blocks, make_header());
+	check_block(backend, path, 10, "missing weight: blk.10.ffn_down_shexp.weight",
+		    "create accepts a missing weight in block 10");
+	blocks = valid;
+	blocks[2].fixture.transposed = true;
+	write_blocks(path, blocks, make_header());
+	check_block(backend, path, 10, "mismatch: blk.10.ffn_gate_inp.weight",
+		    "create accepts a transposed router in block 10");
+	blocks = valid;
+	blocks[2].fixture.merged = true;
+	write_blocks(path, blocks, make_header());
+	check_block(backend, path, 10, "merged gate and up",
+		    "create accepts merged experts in block 10");
+}
+
 static void test_all(ggml_backend_t backend, const std::vector<std::string> &paths)
 {
 	const std::vector<std::string> single = {paths[0]};
@@ -582,6 +792,9 @@ static void test_all(ggml_backend_t backend, const std::vector<std::string> &pat
 	test_model(backend, paths, w, valid_fixture(GGML_TYPE_Q8_0), "Q8_0, two shards");
 	test_refusals(backend, paths[0], w);
 	test_bad_models(backend, paths, w);
+	test_blocks(backend, paths[0]);
+	test_bad_headers(backend, paths[0]);
+	test_bad_blocks(backend, paths[0]);
 }
 
 SP_PROGRAM int main(void)

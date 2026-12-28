@@ -1,6 +1,6 @@
 /* SPDX-License-Identifier: Apache-2.0 */
 /* Copyright (c) 2026 REDS Institute (HEIG-VD), Author: daniel.rossier@heig-vd.ch */
-/* Qwen4exp block-0 mixture of experts: the routed experts and the gated shared expert. */
+/* Qwen4exp mixture of experts of one block: the routed experts and the gated shared expert. */
 
 #ifndef SNR_MOE_H
 #define SNR_MOE_H
@@ -71,7 +71,7 @@ struct Result {
 
 struct Loader;
 
-/** @brief The feed-forward part of block 0. It keeps no state between the tokens. */
+/** @brief The feed-forward part of one block. It keeps no state between the tokens. */
 
 class Stage
 {
@@ -90,6 +90,7 @@ class Stage
 	int compute(ggml_context *run, const std::vector<float> &input, Result *out) const;
 
 public:
+	uint32_t layer;
 	int64_t hidden;
 	int64_t experts;
 	int64_t used;
@@ -105,13 +106,16 @@ public:
 	 * @param self     Zeroed object; call close() even on failure.
 	 * @param backend  Backend that holds the weights; it must outlive the object.
 	 * @param paths    All the shards, in order.
+	 * @param layer    Main block to load, from 0, whatever its kind of attention.
 	 * @return 0 on success, -1 with pending error.
-	 * @exception ValueError if the metadata, a shape, a type or a value is not supported.
+	 * @exception ValueError if the model has no such routed block, or if the metadata,
+	 *                       a shape, a type or a value is not supported.
 	 * @exception OSError if a shard cannot be read.
 	 * @exception RuntimeError if GGML cannot allocate the weights.
 	 */
 
-	static int create(Stage *self, ggml_backend_t backend, const std::vector<std::string> &paths);
+	static int create(Stage *self, ggml_backend_t backend, const std::vector<std::string> &paths,
+			  uint32_t layer = 0);
 
 	/** @brief Releases the memory owned by GGML, not the backend. */
 

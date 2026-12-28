@@ -102,12 +102,23 @@ option(SNR_BLOCK "Build the experimental block-0 worker" OFF)
 # Only the block-0 worker uses these stages, so the default build and tests leave
 # them out. They need a GGML that provides ggml_gated_delta_net_ext().
 option(SNR_LINEAR_ATTN "Build the experimental linear-attention stages" OFF)
+option(SNR_MOE "Build the experimental mixture-of-experts stage" OFF)
+
+# Both stages find their block in the model metadata in the same way.
+if(SNR_LINEAR_ATTN OR SNR_MOE OR SNR_BLOCK)
+  add_library(snrroster STATIC block_roster.cpp)
+  target_compile_features(snrroster PUBLIC cxx_std_20)
+  target_compile_options(snrroster PRIVATE -Wall -Wextra -Wno-unused-parameter)
+  target_include_directories(snrroster PUBLIC "${CMAKE_CURRENT_LIST_DIR}/../../include")
+  target_link_libraries(snrroster PUBLIC ggml snrffnprotocol)
+endif()
+
 if(SNR_LINEAR_ATTN OR SNR_BLOCK)
   add_library(snrlinear STATIC linear_attn.cpp)
   target_compile_features(snrlinear PUBLIC cxx_std_20)
   target_compile_options(snrlinear PRIVATE -Wall -Wextra -Wno-unused-parameter)
   target_include_directories(snrlinear PUBLIC "${CMAKE_CURRENT_LIST_DIR}/../../include")
-  target_link_libraries(snrlinear PUBLIC ggml snrffnprotocol)
+  target_link_libraries(snrlinear PUBLIC snrroster ggml snrffnprotocol)
 
   if(SNR_BUILD_TESTS AND (CMAKE_SOURCE_DIR STREQUAL CMAKE_CURRENT_SOURCE_DIR OR SPEARKA_BUILD_TESTS))
     add_executable(snr-linear-attn-test tests/linear_attn_test.cpp)
@@ -119,13 +130,12 @@ if(SNR_LINEAR_ATTN OR SNR_BLOCK)
 endif()
 
 # Also used by the block-0 worker only, and independent of the linear attention.
-option(SNR_MOE "Build the experimental mixture-of-experts stage" OFF)
 if(SNR_MOE OR SNR_BLOCK)
   add_library(snrmoe STATIC moe.cpp)
   target_compile_features(snrmoe PUBLIC cxx_std_20)
   target_compile_options(snrmoe PRIVATE -Wall -Wextra -Wno-unused-parameter)
   target_include_directories(snrmoe PUBLIC "${CMAKE_CURRENT_LIST_DIR}/../../include")
-  target_link_libraries(snrmoe PUBLIC ggml snrffnprotocol)
+  target_link_libraries(snrmoe PUBLIC snrroster ggml snrffnprotocol)
 
   if(SNR_BUILD_TESTS AND (CMAKE_SOURCE_DIR STREQUAL CMAKE_CURRENT_SOURCE_DIR OR SPEARKA_BUILD_TESTS))
     add_executable(snr-moe-test tests/moe_test.cpp)

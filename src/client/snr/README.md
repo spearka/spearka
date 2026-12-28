@@ -11,7 +11,7 @@ inference adapter: no program here generates text. Worker, tests and architectur
 | `snr-client` | V0 linear graph, 1024 × 1024, checked against a scalar reference computed in the client | Synthetic | Always |
 | `snr-ffn-client` | [QFF1](../../server/snr/docs/QWEN4_FFN.md): remote gate/up projections, local SwiGLU, remote down projection | Synthetic, or local FP32 rows | Always |
 | `snr-token-client` | Local tokenization and embedding lookup; no network code | Text on stdin | Only with `SNR_TOKENIZER_ROOT` |
-| `snrhc`, `snr-hc-test` | [Hyper-connections](#hyper-connections-snrhc) of block 0: library and its test | Synthetic | On request, with `SNR_TOKENIZER_ROOT`; the test only in a standalone client build |
+| `snrhc`, `snr-hc-test` | [Hyper-connections](#hyper-connections-snrhc) of one block: library and its test | Synthetic | On request, with `SNR_TOKENIZER_ROOT`; the test only in a standalone client build |
 | `snr-hc-verify` | [Checks `snrhc` on real weights](#real-weight-verification-snr-hc-verify) | Private weight package and local FP32 rows | On request, with `SNR_TOKENIZER_ROOT` |
 | `snr-block-client` | [Block 0](#block-0-client-snr-block-client): local hyper-connections, remote attention and MoE | Private weight package and local FP32 rows | On request, with `SNR_TOKENIZER_ROOT` |
 
@@ -98,7 +98,7 @@ rows are not Qwen4 hidden states and have no meaning for the text.
 ## Hyper-connections (snrhc)
 
 `snrhc` is a static library, used by [`snr-block-client`](#block-0-client-snr-block-client). `src/include/client/snr/hc.h` gives the
-operations around each block-0 module, on the local CPU: `init` (copies of the embedding), `norm`
+operations around each module of a block, on the local CPU: `init` (copies of the embedding), `norm`
 (RMSNorm of each stream), `pre` (block input and scatter weights) and `post` (residual combination).
 They follow `build_hc_mix()` and `build_hc_combine()` of `qwen4exp.cpp`. The GGML of
 `SNR_TOKENIZER_ROOT` is required, with its shared `libggml-cpu`: other trees may lack the
@@ -116,24 +116,33 @@ written without GGML. It also checks that F16 is refused. It covers neither the 
 Q8_0 values.
 
 `HyperConnection::create` reads a GGUF v3 package of at most 64 MiB, written by
-[`snr-hc-export`](../../server/snr/docs/QWEN4_FFN.md#hyper-connection-package) (server build). It needs `snr.hc_package.version` = 1 (uint32) and, copied from the model, `general.architecture`,
+[`snr-hc-export`](../../server/snr/docs/QWEN4_FFN.md#hyper-connection-package) (server build).
+A package holds one block, and `create` refuses it if its `layer` parameter (0 by default) is another
+one:
+
+| `snr.hc_package.version` (uint32) | `snr.hc_package.layer` (uint32) | Block |
+|---|---|---|
+| 1 | Must be absent | 0 |
+| 2 | Required | The value of this field |
+
+It also needs, copied from the model, `general.architecture`,
 `qwen4exp.embedding_length` (2048), `qwen4exp.hyper_connection.count` (4),
 `qwen4exp.hyper_connection.low_rank` (256) and `qwen4exp.attention.layer_norm_rms_epsilon`.
-The block-0 tensors, for `MODULE` = `attn` (before the token mixer) and `ffn` (before the MoE), with
+`snr-block-client` and `snr-hc-verify` use block 0 only. The tensors of block `N`, for `MODULE` = `attn` (before the token mixer) and `ffn` (before the MoE), with
 GGML dimensions, fastest first:
 
 | Tensor | Dimensions | Type |
 |---|---|---|
-| `blk.0.hc_MODULE_norm.weight` | 8192, or 2048 × 4 | F32 |
-| `blk.0.hc_MODULE_up.weight` | 256 × 8192 | F32, BF16 or Q8_0 |
-| `blk.0.hc_MODULE_down_inject.weight` | 8192 × 260 | F32, BF16 or Q8_0 |
+| `blk.N.hc_MODULE_norm.weight` | 8192, or 2048 × 4 | F32 |
+| `blk.N.hc_MODULE_up.weight` | 256 × 8192 | F32, BF16 or Q8_0 |
+| `blk.N.hc_MODULE_down_inject.weight` | 8192 × 260 | F32, BF16 or Q8_0 |
 
-Other types, F16 included, are refused. The REDS model has Q8_0 matrices for `attn` and BF16 ones for
-`ffn`. BF16 weights stay in BF16 in memory: the GGML CPU product also rounds its input activations to
+Other types, F16 included, are refused. In block 0, the REDS model has Q8_0 matrices for `attn` and
+BF16 ones for `ffn`. BF16 weights stay in BF16 in memory: the GGML CPU product also rounds its input activations to
 BF16, in its work buffer, and accumulates in FP32.
 
 The converter merges `down` and `inject` into the last one. A model without it has
-`blk.0.hc_MODULE_down.weight` (8192 × 256) and `blk.0.hc_MODULE_inject.weight` (8192 × 4) instead.
+`blk.N.hc_MODULE_down.weight` (8192 × 256) and `blk.N.hc_MODULE_inject.weight` (8192 × 4) instead.
 Copy `norm` unchanged: the converter has already added 1 to it.
 
 ### Real-weight verification (snr-hc-verify)

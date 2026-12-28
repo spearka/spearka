@@ -70,6 +70,23 @@ struct Fixture {
 	const char *skip;
 };
 
+/** @brief One linear-attention block of a model that has several. */
+
+struct Block {
+	uint32_t layer;
+	Weights weights;
+	Fixture fixture;
+};
+
+/** @brief Block fields of a model that has several blocks. */
+
+struct Header {
+	uint32_t blocks;	/* 0 omits the field. */
+	int nextn;		/* MTP blocks included in blocks; -1 omits the field. */
+	std::vector<int8_t> recurrent;
+	const char *extra;	/* Name of an additional tensor, or NULL. */
+};
+
 /** @brief The expected values. The history has the layout of SequenceState. */
 
 struct Reference {
@@ -143,25 +160,27 @@ static floats pattern(size_t size, size_t seed)
 	return values;
 }
 
-static Weights make_weights(void)
+/** @brief Makes the weights of a block. Another seed gives other values. */
+
+static Weights make_weights(size_t seed = 0)
 {
 	Weights w;
 
-	w.qkv = pattern(H * C, 1);
-	w.z = pattern(H * V, 2);
-	w.beta = pattern(H * NV, 3);
-	w.alpha = pattern(H * NV, 4);
-	w.conv = pattern(K * C, 5);
-	w.dt = pattern(NV, 6);
+	w.qkv = pattern(H * C, seed + 1);
+	w.z = pattern(H * V, seed + 2);
+	w.beta = pattern(H * NV, seed + 3);
+	w.alpha = pattern(H * NV, seed + 4);
+	w.conv = pattern(K * C, seed + 5);
+	w.dt = pattern(NV, seed + 6);
 
 	/* As converted: -exp(A_log), always negative. */
 
-	w.a = pattern(NV, 7);
+	w.a = pattern(NV, seed + 7);
 	for (float &value : w.a)
 		value = -2.0f - value;
 
-	w.norm = pattern(D, 10);
-	w.out = pattern(V * H, 9);
+	w.norm = pattern(D, seed + 10);
+	w.out = pattern(V * H, seed + 9);
 
 	return w;
 }
@@ -302,19 +321,20 @@ static RecurrentReference scalar_recurrent(const Weights &w, const floats &x)
 	return out;
 }
 
-/** @brief Adds an FP32 tensor, unless the fixture leaves it out. */
+/** @brief Adds an FP32 tensor of a block, unless the fixture leaves it out. */
 
 static void add_tensor(gguf_context *meta, ggml_context *ctx, const Fixture &fixture,
-		       const char *name, const floats &values, size_t input)
+		       uint32_t layer, const char *suffix, const floats &values, size_t input)
 {
+	const std::string name = "blk." + std::to_string(layer) + "." + suffix;
 	ggml_tensor *tensor;
 
-	if (fixture.skip && !strcmp(fixture.skip, name))
+	if (fixture.skip && name == fixture.skip)
 		return;
 
 	tensor = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, static_cast<int64_t>(input),
 				    static_cast<int64_t>(values.size() / input));
-	ggml_set_name(tensor, name);
+	ggml_set_name(tensor, name.c_str());
 	memcpy(tensor->data, values.data(), ggml_nbytes(tensor));
 	gguf_add_tensor(meta, tensor);
 }
@@ -328,7 +348,43 @@ static floats concat(const floats &first, const floats &second)
 	return out;
 }
 
-/** @brief Writes a synthetic model as one unsplit file. */
+/** @brief Sets the fields that do not depend on the blocks, except the epsilon. */
+
+static void set_dimensions(gguf_context *meta)
+{
+	gguf_set_val_str(meta, "general.architecture", "qwen4exp");
+	gguf_set_val_u32(meta, "qwen4exp.embedding_length", H);
+	gguf_set_val_u32(meta, "qwen4exp.ssm.state_size", D);
+	gguf_set_val_u32(meta, "qwen4exp.ssm.group_count", NK);
+	gguf_set_val_u32(meta, "qwen4exp.ssm.time_step_rank", NV);
+	gguf_set_val_u32(meta, "qwen4exp.ssm.conv_kernel", K);
+	gguf_set_val_u32(meta, "qwen4exp.ssm.inner_size", V);
+}
+
+/** @brief Adds the weights of one block. */
+
+static void add_block(gguf_context *meta, ggml_context *ctx, const Fixture &fixture, uint32_t layer,
+		      const Weights &w)
+{
+	if (fixture.merged || fixture.both) {
+		add_tensor(meta, ctx, fixture, layer, "attn_qkv_gate.weight", concat(w.qkv, w.z), H);
+		add_tensor(meta, ctx, fixture, layer, "ssm_beta_alpha.weight", concat(w.beta, w.alpha),
+			   H);
+	}
+	if (!fixture.merged) {
+		add_tensor(meta, ctx, fixture, layer, "attn_qkv.weight", w.qkv, H);
+		add_tensor(meta, ctx, fixture, layer, "attn_gate.weight", w.z, H);
+		add_tensor(meta, ctx, fixture, layer, "ssm_beta.weight", w.beta, H);
+		add_tensor(meta, ctx, fixture, layer, "ssm_alpha.weight", w.alpha, H);
+	}
+	add_tensor(meta, ctx, fixture, layer, "ssm_conv1d.weight", w.conv, fixture.transposed ? C : K);
+	add_tensor(meta, ctx, fixture, layer, "ssm_dt.bias", w.dt, NV);
+	add_tensor(meta, ctx, fixture, layer, "ssm_a", w.a, NV);
+	add_tensor(meta, ctx, fixture, layer, "ssm_norm.weight", w.norm, D);
+	add_tensor(meta, ctx, fixture, layer, "ssm_out.weight", w.out, V);
+}
+
+/** @brief Writes a synthetic model with block 0 only, and no block count, as one unsplit file. */
 
 static void write_model(const char *path, const Weights &w, const Fixture &fixture)
 {
@@ -337,34 +393,46 @@ static void write_model(const char *path, const Weights &w, const Fixture &fixtu
 	gguf_context *meta = gguf_init_empty();
 	const int8_t recurrent[2] = {static_cast<int8_t>(!fixture.full_attention), 1};
 
-	gguf_set_val_str(meta, "general.architecture", "qwen4exp");
-	gguf_set_val_u32(meta, "qwen4exp.embedding_length", H);
-	gguf_set_val_u32(meta, "qwen4exp.ssm.state_size", D);
-	gguf_set_val_u32(meta, "qwen4exp.ssm.group_count", NK);
-	gguf_set_val_u32(meta, "qwen4exp.ssm.time_step_rank", NV);
-	gguf_set_val_u32(meta, "qwen4exp.ssm.conv_kernel", K);
-	gguf_set_val_u32(meta, "qwen4exp.ssm.inner_size", V);
+	set_dimensions(meta);
 	gguf_set_arr_data(meta, "qwen4exp.attention.recurrent_layers", GGUF_TYPE_BOOL, recurrent, 2);
 	if (!fixture.no_eps)
 		gguf_set_val_f32(meta, "qwen4exp.attention.layer_norm_rms_epsilon", EPS);
-
-	if (fixture.merged || fixture.both) {
-		add_tensor(meta, ctx, fixture, "blk.0.attn_qkv_gate.weight", concat(w.qkv, w.z), H);
-		add_tensor(meta, ctx, fixture, "blk.0.ssm_beta_alpha.weight", concat(w.beta, w.alpha), H);
-	}
-	if (!fixture.merged) {
-		add_tensor(meta, ctx, fixture, "blk.0.attn_qkv.weight", w.qkv, H);
-		add_tensor(meta, ctx, fixture, "blk.0.attn_gate.weight", w.z, H);
-		add_tensor(meta, ctx, fixture, "blk.0.ssm_beta.weight", w.beta, H);
-		add_tensor(meta, ctx, fixture, "blk.0.ssm_alpha.weight", w.alpha, H);
-	}
-	add_tensor(meta, ctx, fixture, "blk.0.ssm_conv1d.weight", w.conv, fixture.transposed ? C : K);
-	add_tensor(meta, ctx, fixture, "blk.0.ssm_dt.bias", w.dt, NV);
-	add_tensor(meta, ctx, fixture, "blk.0.ssm_a", w.a, NV);
-	add_tensor(meta, ctx, fixture, "blk.0.ssm_norm.weight", w.norm, D);
-	add_tensor(meta, ctx, fixture, "blk.0.ssm_out.weight", w.out, V);
+	add_block(meta, ctx, fixture, 0, w);
 
 	check(gguf_write_to_file(meta, path, false), "write fixture");
+	gguf_free(meta);
+	ggml_free(ctx);
+}
+
+/** @brief Writes a synthetic model with several blocks as one unsplit file. */
+
+static void write_blocks(const char *path, const std::vector<Block> &blocks, const Header &header)
+{
+	ggml_init_params params = {1024 * 1024, NULL, false};
+	ggml_context *ctx = ggml_init(params);
+	gguf_context *meta = gguf_init_empty();
+	ggml_tensor *extra;
+
+	set_dimensions(meta);
+	gguf_set_val_f32(meta, "qwen4exp.attention.layer_norm_rms_epsilon", EPS);
+	gguf_set_arr_data(meta, "qwen4exp.attention.recurrent_layers", GGUF_TYPE_BOOL,
+			  header.recurrent.data(), header.recurrent.size());
+	if (header.blocks)
+		gguf_set_val_u32(meta, "qwen4exp.block_count", header.blocks);
+	if (header.nextn >= 0)
+		gguf_set_val_u32(meta, "qwen4exp.nextn_predict_layers",
+				 static_cast<uint32_t>(header.nextn));
+
+	for (const Block &block : blocks)
+		add_block(meta, ctx, block.fixture, block.layer, block.weights);
+	if (header.extra) {
+		extra = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, 1);
+		ggml_set_name(extra, header.extra);
+		memset(extra->data, 0, ggml_nbytes(extra));
+		gguf_add_tensor(meta, extra);
+	}
+
+	check(gguf_write_to_file(meta, path, false), "write blocks");
 	gguf_free(meta);
 	ggml_free(ctx);
 }
@@ -520,7 +588,7 @@ static void test_recurrent_chunks(const RecurrentStage &stage, const Weights &w,
 static bool same_state(const RecurrentState &a, const RecurrentState &b)
 {
 	return a.input.history == b.input.history && a.input.tokens == b.input.tokens &&
-	       a.delta == b.delta;
+	       a.input.layer == b.input.layer && a.delta == b.delta;
 }
 
 /** @brief Checks the refused inputs and states, and that they do not advance the sequence. */
@@ -696,6 +764,193 @@ static void test_bad_models(ggml_backend_t backend, const char *path, const Weig
 	check_model(backend, path, bad, fixture, "create accepts a NaN weight");
 }
 
+/*
+ * Blocks 0, 1, 3, 10 and 12 of 13, with different weights. As in the REDS model,
+ * every fourth block has full attention. Block 12 is an MTP block. Blocks 3 and 12
+ * hold linear weights, so that only the metadata can refuse them. "blk.1" also
+ * starts "blk.10".
+ */
+
+static std::vector<Block> make_blocks(void)
+{
+	std::vector<Block> blocks;
+
+	for (uint32_t layer : {0, 1, 3, 10, 12}) {
+		Fixture fixture = {};
+
+		fixture.merged = layer % 2;
+		blocks.push_back({layer, make_weights(layer), fixture});
+	}
+
+	return blocks;
+}
+
+/** @brief A valid header for make_blocks(). The MTP block is listed as recurrent on purpose. */
+
+static Header make_header(void)
+{
+	return {13, 1, {1, 1, 1, 0, 1, 1, 1, 0, 1, 1, 1, 0, 1}, NULL};
+}
+
+/** @brief Loads one block, compares its results, and gives those of the whole sequence. */
+
+static void test_block(ggml_backend_t backend, const char *path, const Block &block, floats *out)
+{
+	RecurrentStage stage = {};
+	RecurrentState state = {};
+
+	fprintf(stderr, "block %u\n", block.layer);
+	if (RecurrentStage::create(&stage, backend, {path}, block.layer) < 0) {
+		check(false, "create block");
+	} else {
+		check(stage.stage().layer == block.layer, "stage layer");
+		test_chunks(stage.stage(), block.weights, {2, 4, 1}, "input stage of the block");
+		test_recurrent_chunks(stage, block.weights, {2, 4, 1}, "uneven chunks", &state, out);
+		check(state.input.layer == block.layer, "state layer");
+	}
+	stage.close();
+}
+
+/** @brief Checks that create() without a layer loads block 0 of a model with several blocks. */
+
+static void test_default_block(ggml_backend_t backend, const char *path, const Block &block,
+			       const floats &want)
+{
+	RecurrentStage stage = {};
+	RecurrentState state = {};
+	floats out;
+
+	if (RecurrentStage::create(&stage, backend, {path}) < 0) {
+		check(false, "create without a layer");
+	} else {
+		test_recurrent_chunks(stage, block.weights, {2, 4, 1}, "default block", &state, &out);
+		check(!stage.stage().layer && out == want, "the default block is not block 0");
+	}
+	stage.close();
+}
+
+/** @brief Runs two loaded blocks in turn, each with its state, then exchanges the states. */
+
+static void test_block_states(const RecurrentStage &first, const Block &a,
+			      const RecurrentStage &second, const Block &b)
+{
+	const floats x = pattern(T * H, 8), y = pattern(T * H, 12);
+	const RecurrentReference want_a = scalar_recurrent(a.weights, x);
+	const RecurrentReference want_b = scalar_recurrent(b.weights, y);
+	RecurrentState state_a = {}, state_b = {}, before_a, before_b;
+	floats part, all_a, all_b;
+	size_t t;
+
+	first.reset(&state_a);
+	second.reset(&state_b);
+	for (t = 0; t < T; t++) {
+		const floats row_a(x.data() + t * H, x.data() + (t + 1) * H);
+		const floats row_b(y.data() + t * H, y.data() + (t + 1) * H);
+
+		check(!first.run(row_a, &state_a, &part), "run the first block");
+		all_a = concat(all_a, part);
+		check(!second.run(row_b, &state_b, &part), "run the second block");
+		all_b = concat(all_b, part);
+	}
+	check_values(all_a, want_a.output, "first block output", RECURRENT_TOLERANCE);
+	check_values(all_b, want_b.output, "second block output", RECURRENT_TOLERANCE);
+	check_values(state_a.delta, want_a.delta, "first block delta", RECURRENT_TOLERANCE);
+	check_values(state_b.delta, want_b.delta, "second block delta", RECURRENT_TOLERANCE);
+
+	before_a = state_a;
+	before_b = state_b;
+	check_rejected(first.run(x, &state_b, &part), "run accepts the state of another block");
+	check_rejected(second.run(x, &state_a, &part), "run accepts the state of another block");
+	check(same_state(state_a, before_a) && same_state(state_b, before_b),
+	      "a refused state of another block changes");
+}
+
+/** @brief Loads several blocks of one model, alone then together. */
+
+static void test_blocks(ggml_backend_t backend, const char *path)
+{
+	const std::vector<Block> blocks = make_blocks();
+	const Block &zero = blocks[0], &one = blocks[1], &ten = blocks[3];
+	RecurrentStage first = {}, second = {};
+	floats out_zero, out_one, out_ten;
+
+	write_blocks(path, blocks, make_header());
+	test_block(backend, path, zero, &out_zero);
+	test_block(backend, path, one, &out_one);
+	test_block(backend, path, ten, &out_ten);
+	check(out_zero != out_one && out_one != out_ten && out_zero != out_ten,
+	      "different blocks give the same output");
+	test_default_block(backend, path, zero, out_zero);
+
+	if (RecurrentStage::create(&first, backend, {path}, one.layer) < 0 ||
+	    RecurrentStage::create(&second, backend, {path}, ten.layer) < 0)
+		check(false, "create two blocks");
+	else
+		test_block_states(first, one, second, ten);
+	first.close();
+	second.close();
+}
+
+/** @brief Checks that a block is refused with a ValueError, for the expected reason. */
+
+static void check_block(ggml_backend_t backend, const char *path, uint32_t layer, const char *reason,
+			const char *what)
+{
+	RecurrentStage stage = {};
+	const int rc = RecurrentStage::create(&stage, backend, {path}, layer);
+
+	check(rc == -1 && sp_err_is(&ValueError) && strstr(sp_err_format(), reason), what);
+	sp_err_clear();
+	stage.close();
+}
+
+static void test_bad_blocks(ggml_backend_t backend, const char *path)
+{
+	const std::vector<Block> valid = make_blocks();
+	std::vector<Block> blocks = valid;
+	Header header = make_header();
+
+	fprintf(stderr, "refused blocks\n");
+	write_blocks(path, valid, header);
+	check_block(backend, path, 3, "full-attention block", "create accepts a full-attention block");
+	check_block(backend, path, 2, "missing weight: blk.2.",
+		    "create accepts a block without weights");
+	check_block(backend, path, 12, "out of range", "create accepts an MTP block");
+	check_block(backend, path, 13, "out of range", "create accepts a block after the last one");
+	check_block(backend, path, UINT32_MAX, "out of range", "create accepts the largest index");
+
+	header.nextn = 13;
+	write_blocks(path, valid, header);
+	check_block(backend, path, 1, "invalid block count", "create accepts MTP blocks only");
+	header = make_header();
+	header.blocks = 0;
+	write_blocks(path, valid, header);
+	check_block(backend, path, 1, "qwen4exp.block_count", "create accepts a missing block count");
+	header = make_header();
+	header.recurrent.pop_back();
+	write_blocks(path, valid, header);
+	check_block(backend, path, 1, "12 entries for 13 blocks", "create accepts a short layer list");
+	header = make_header();
+	header.extra = "blk.1.attn_output.weight";
+	write_blocks(path, valid, header);
+	check_block(backend, path, 1, "holds full-attention weights",
+		    "create accepts full-attention weights in a linear block");
+
+	/* The same weights are valid in the other blocks. */
+
+	for (const char *skip : {"blk.10.ssm_conv1d.weight", "blk.10.ssm_norm.weight"}) {
+		blocks = valid;
+		blocks[3].fixture.skip = skip;
+		write_blocks(path, blocks, make_header());
+		check_block(backend, path, 10, skip, "create accepts a missing weight in block 10");
+	}
+	blocks = valid;
+	blocks[3].fixture.transposed = true;
+	write_blocks(path, blocks, make_header());
+	check_block(backend, path, 10, "mismatch: blk.10.ssm_conv1d.weight",
+		    "create accepts a transposed kernel in block 10");
+}
+
 SP_PROGRAM int main(void)
 {
 	char path[] = "/tmp/snr-linear-attn-XXXXXX";
@@ -727,6 +982,8 @@ SP_PROGRAM int main(void)
 	test_recurrent(backend, path, w, true);
 	test_recurrent_overflow(backend, path, w);
 	test_recurrent_models(backend, path, w);
+	test_blocks(backend, path);
+	test_bad_blocks(backend, path);
 
 	unlink(path);
 	ggml_backend_free(backend);

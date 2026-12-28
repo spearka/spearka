@@ -1,6 +1,6 @@
 /* SPDX-License-Identifier: Apache-2.0 */
 /* Copyright (c) 2026 REDS Institute (HEIG-VD), Author: daniel.rossier@heig-vd.ch */
-/* Qwen4exp block-0 linear attention: the input stage, then the recurrent delta net. */
+/* Qwen4exp linear attention of one block: the input stage, then the recurrent delta net. */
 
 #ifndef SNR_LINEAR_ATTN_H
 #define SNR_LINEAR_ATTN_H
@@ -46,15 +46,17 @@ enum WeightId {
 };
 
 /**
- * @brief Convolution state of one sequence, owned by the caller.
+ * @brief Convolution state of one sequence in one block, owned by the caller.
  *
  * The history holds the last kernel - 1 projected QKV rows, before the
- * convolution, as [kernel - 1, channels] with the oldest token first.
+ * convolution, as [kernel - 1, channels] with the oldest token first. The layer
+ * is that of the stage that reset the state: the other stages refuse it.
  */
 
 struct SequenceState {
 	std::vector<float> history;
 	int64_t tokens;
+	uint32_t layer;
 };
 
 /** @brief The graph tensors of the stage. */
@@ -97,6 +99,7 @@ class InputStage
 		    InputResult *out) const;
 
 public:
+	uint32_t layer;
 	int64_t hidden;
 	int64_t head_dim;
 	int64_t key_heads;
@@ -121,14 +124,16 @@ public:
 	 * @param self     Zeroed object; call close() even on failure.
 	 * @param backend  Backend that holds the weights; it must outlive the object.
 	 * @param paths    All the shards, in order.
+	 * @param layer    Main block to load, from 0. It must be a linear-attention block.
 	 * @return 0 on success, -1 with pending error.
-	 * @exception ValueError if the metadata, a shape or a type is not supported.
+	 * @exception ValueError if the model has no such linear-attention block, or if the
+	 *                       metadata, a shape or a type is not supported.
 	 * @exception OSError if a shard cannot be read.
 	 * @exception RuntimeError if GGML cannot allocate the weights.
 	 */
 
 	static int create(InputStage *self, ggml_backend_t backend,
-			  const std::vector<std::string> &paths);
+			  const std::vector<std::string> &paths, uint32_t layer = 0);
 
 	/** @brief Releases the memory owned by GGML, not the backend. */
 
@@ -163,7 +168,7 @@ public:
 };
 
 /**
- * @brief Whole state of one sequence, owned by the caller.
+ * @brief Whole state of one sequence in one block, owned by the caller.
  *
  * The delta state is [head_dim, head_dim, value_heads], in the layout of
  * ggml_gated_delta_net_ext(): the key index is contiguous, then the value index.
@@ -182,7 +187,7 @@ struct RecurrentTensors {
 	ggml_tensor *delta;
 };
 
-/** @brief The block-0 token mixer: input stage, gated delta net, gated norm and projection. */
+/** @brief The token mixer of a block: input stage, gated delta net, gated norm and projection. */
 
 class RecurrentStage
 {
@@ -204,7 +209,7 @@ public:
 	 */
 
 	static int create(RecurrentStage *self, ggml_backend_t backend,
-			  const std::vector<std::string> &paths);
+			  const std::vector<std::string> &paths, uint32_t layer = 0);
 
 	/** @brief Releases the memory owned by GGML, not the backend. */
 
