@@ -623,8 +623,10 @@ the same operations. Each row then sends 2048 values to the device and reads `V`
 
 **Status: run on the real weights on a laptop RTX 4060, within the chosen limits on one 16-token test.** The
 logits are close to those of the CPU, not identical. See the
-[recorded result](../../server/snr/docs/QWEN4_FFN.md#observed-local-cuda-projection-2026-12-29). No text has
-been generated with it. The CPU remains the default.
+[recorded result](../../server/snr/docs/QWEN4_FFN.md#observed-local-cuda-projection-2026-12-29). Two synthetic
+prompts were then generated with it, and gave the tokens and the text of the CPU runs: see the
+[generations](../../server/snr/docs/QWEN4_FFN.md#observed-generation-with-the-local-cuda-projection-2026-12-29).
+The CPU remains the default.
 
 The CUDA library comes from a second build of the same llama.cpp tree. The CPU build in `build` is neither
 modified nor replaced, and still provides every CPU operation:
@@ -934,8 +936,16 @@ Still missing:
   [chat](../../server/snr/docs/QWEN4_FFN.md#observed-native-spearka-chat-2026-12-29).
 - **The output projection on a local GPU beyond one test.** On a laptop RTX 4060, it gives the largest logit of
   the CPU on the 16 fixture rows, with small errors: see the
-  [CUDA projection result](../../server/snr/docs/QWEN4_FFN.md#observed-local-cuda-projection-2026-12-29). No
-  generation has used it.
+  [CUDA projection result](../../server/snr/docs/QWEN4_FFN.md#observed-local-cuda-projection-2026-12-29). Two
+  [generations](../../server/snr/docs/QWEN4_FFN.md#observed-generation-with-the-local-cuda-projection-2026-12-29)
+  used it, with the largest logit of the CPU runs on all 33 rows. Those runs are not an independent reference,
+  and no end-to-end speedup was measured.
+- **The blocks on the REDS GPU.** The CUDA worker was built there, but never computed anything: 1,209 MiB were
+  free, and one block needs 1,642 MiB and a margin of 1,024 MiB. See the
+  [refused plans](../../server/snr/docs/QWEN4_FFN.md#observed-reds-cuda-build-and-refused-plans-2026-12-29).
+- **The QSA selection on the real model.** No sequence was longer than 2,051 tokens. A
+  [test and a program](../../server/snr/docs/QWEN4_FFN.md#selection-beyond-the-budget) check it against scalar
+  formulas, without a recorded run yet. They are not a comparison with the original model.
 - **The SPEARKA agent.** There is no tool call, retrieval, streaming or sampling other than greedy: the chat of
   this provider is separate from the agentic session.
 - **Confidentiality.** Keeping text and token IDs local does not stop a worker from inferring them

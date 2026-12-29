@@ -523,12 +523,13 @@ void Stage::pool(ggml_context *run, ggml_cgraph *graph, const Sequence &sequence
  *
  * The score of a pool is the sum over the index heads of max(q k, 0) / sqrt(index_dim).
  *
+ * @param scores  Receives the tensor of the scores, [slots, tokens].
  * @return The attention mask, [cells, tokens]: 0 for the cells of the best pools and
  *         of the incomplete one, -inf for the others.
  */
 
 ggml_tensor *Stage::select(ggml_context *run, ggml_cgraph *graph, const Sequence &sequence,
-			   const Span &span, const Inputs &in) const
+			   const Span &span, const Inputs &in, ggml_tensor **scores) const
 {
 	const int64_t best = std::min(span.slots, budget / ratio);
 	ggml_tensor *key, *query, *scale, *score, *top, *keep;
@@ -551,6 +552,7 @@ ggml_tensor *Stage::select(ggml_context *run, ggml_cgraph *graph, const Sequence
 	score = ggml_lightning_indexer(run, query, key, scale, in.mask);
 	top = ggml_top_k(run, score, static_cast<int>(best));
 	keep = ggml_fill(run, ggml_new_tensor_1d(run, GGML_TYPE_F16, span.cells), 0.0f);
+	*scores = score;
 
 	return ggml_top_k_mask(run, keep, top, score, in.blocks, in.tail);
 }
@@ -699,23 +701,46 @@ static bool attention_finite(const std::vector<float> &values)
 	return true;
 }
 
+/** @brief Copies the scores and the mask of a computed graph. */
+
+static void attention_selection(const ggml_tensor *score, const ggml_tensor *mask, int64_t first,
+				Selection *selection)
+{
+	std::vector<ggml_fp16_t> cells(static_cast<size_t>(ggml_nelements(mask)));
+
+	selection->first = first;
+	selection->tokens = mask->ne[1];
+	selection->cells = mask->ne[0];
+	selection->slots = score->ne[0];
+	selection->scores.resize(static_cast<size_t>(ggml_nelements(score)));
+	selection->kept.clear();
+
+	ggml_backend_tensor_get(score, selection->scores.data(), 0, ggml_nbytes(score));
+	ggml_backend_tensor_get(mask, cells.data(), 0, ggml_nbytes(mask));
+	for (ggml_fp16_t cell : cells)
+		selection->kept.push_back(ggml_fp16_to_fp32(cell) > -INFINITY);
+}
+
 /**
  * @brief Allocates and executes the graph of one run, then checks what it wrote.
+ *
+ * Each tensor has its own memory, so the selection can be read after the run.
+ *
  * @return 0 on success, -1 with pending error; the new rows are then not valid.
  * @exception ValueError if a result is not finite.
  * @exception RuntimeError if the backend lacks an operation or fails.
  */
 
 int Stage::compute(ggml_context *run, const std::vector<float> &rows, const Sequence &sequence,
-		   const Span &span, std::vector<float> *out) const
+		   const Span &span, std::vector<float> *out, Selection *selection) const
 {
 	const Inputs in = inputs(run, span);
 	ggml_cgraph *graph = ggml_new_graph(run);
-	ggml_tensor *mask, *output;
+	ggml_tensor *mask, *output, *score = NULL;
 	ggml_backend_buffer_t memory;
 	int rc;
 
-	mask = ratio ? select(run, graph, sequence, span, in) : in.mask;
+	mask = ratio ? select(run, graph, sequence, span, in, &score) : in.mask;
 	output = attend(run, graph, sequence, span, in, mask);
 	ggml_build_forward_expand(graph, output);
 
@@ -733,6 +758,8 @@ int Stage::compute(ggml_context *run, const std::vector<float> &rows, const Sequ
 		else
 			rc = check_cache(sequence, span);
 	}
+	if (!rc && selection)
+		attention_selection(score, mask, span.first, selection);
 	ggml_backend_buffer_free(memory);
 
 	return rc;
@@ -762,7 +789,8 @@ int Stage::check(const std::vector<float> &rows, const Sequence &sequence) const
 	return 0;
 }
 
-int Stage::run(const std::vector<float> &rows, Sequence *sequence, std::vector<float> *out) const
+int Stage::run(const std::vector<float> &rows, Sequence *sequence, std::vector<float> *out,
+	       Selection *selection) const
 {
 	ggml_init_params params = {graph_tensors * ggml_tensor_overhead() + ggml_graph_overhead(),
 				   NULL, true};
@@ -772,13 +800,15 @@ int Stage::run(const std::vector<float> &rows, Sequence *sequence, std::vector<f
 
 	if (check(rows, *sequence) < 0)
 		return -1;
+	if (selection && !ratio)
+		return SP_RAISE_INT(&ValueError, "a dense block has no QSA selection");
 
 	run_ctx = ggml_init(params);
 	if (!run_ctx)
 		return SP_RAISE_INT(&RuntimeError, "cannot allocate the graph context");
 
 	added = span(*sequence, static_cast<int64_t>(rows.size()) / hidden);
-	rc = compute(run_ctx, rows, *sequence, added, out);
+	rc = compute(run_ctx, rows, *sequence, added, out, selection);
 	ggml_free(run_ctx);
 
 	/* The new rows join the sequence only after a complete run. */

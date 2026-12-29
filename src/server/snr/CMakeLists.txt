@@ -167,6 +167,26 @@ if(SNR_FULL_ATTN OR SNR_BLOCK)
     target_link_libraries(snr-full-attn-test PRIVATE snrfullattn)
     add_test(NAME snr_full_attn COMMAND snr-full-attn-test)
   endif()
+
+  # Scalar check of the QSA selection: validation only, no worker links it.
+  add_library(snrselection STATIC EXCLUDE_FROM_ALL selection_oracle.cpp)
+  target_compile_options(snrselection PRIVATE -Wall -Wextra -Wno-unused-parameter)
+  target_link_libraries(snrselection PUBLIC snrfullattn)
+
+  add_executable(snr-qsa-check EXCLUDE_FROM_ALL qsa_check.cpp)
+  target_compile_options(snr-qsa-check PRIVATE -Wall -Wextra -Wno-unused-parameter)
+  target_link_libraries(snr-qsa-check PRIVATE snrselection)
+  if(DEFINED SPEARKA_BIN_DIR)
+    set_target_properties(snr-qsa-check PROPERTIES RUNTIME_OUTPUT_DIRECTORY "${SPEARKA_BIN_DIR}")
+  endif()
+
+  if(SNR_BUILD_TESTS AND (CMAKE_SOURCE_DIR STREQUAL CMAKE_CURRENT_SOURCE_DIR OR SPEARKA_BUILD_TESTS))
+    add_executable(snr-qsa-boundary-test tests/qsa_boundary_test.cpp)
+    target_compile_options(snr-qsa-boundary-test PRIVATE -Wall -Wextra -Wno-unused-parameter)
+    target_link_libraries(snr-qsa-boundary-test PRIVATE snrselection)
+    add_dependencies(snr-qsa-boundary-test snr-qsa-check)
+    add_test(NAME snr_qsa_boundary COMMAND snr-qsa-boundary-test "$<TARGET_FILE:snr-qsa-check>")
+  endif()
 endif()
 
 # Also used by the block worker only, and independent of the linear attention.

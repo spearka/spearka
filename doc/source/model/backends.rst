@@ -563,10 +563,11 @@ the CPU by default.
 
 .. warning::
 
-   No text has been generated with CUDA, on either side, and the CUDA worker has
-   never run. Only the local output projection was checked with the real weights:
-   one test of 16 tokens on a laptop RTX 4060, within the chosen limits of the CPU
-   logits but not identical to them. See ``src/server/snr/docs/QWEN4_FFN.md``. Keep
+   The CUDA worker has never computed a block. Only the local output projection was
+   checked with the real weights, on a laptop RTX 4060: one test of 16 tokens, then
+   two short generations with the client run by hand. The logits are within the
+   chosen limits of the CPU ones but not identical to them, and the generated tokens
+   were the same. See ``src/server/snr/docs/QWEN4_FFN.md``. Keep
    ``cpu`` for a result that must be compared with the recorded ones.
 
 A complete run

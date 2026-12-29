@@ -92,6 +92,32 @@ public:
 	void close(void);
 };
 
+/**
+ * @brief What the QSA indexer computed in one run, for the validation tools only.
+ *
+ * It says which earlier tokens matter to each token: do not log it for private data.
+ */
+
+struct Selection {
+	/** @brief Position of the first token of the run, and number of tokens. */
+
+	int64_t first = 0;
+	int64_t tokens = 0;
+
+	/** @brief Cells and pools in a row, padding included. */
+
+	int64_t cells = 0;
+	int64_t slots = 0;
+
+	/** @brief One row of slots scores per token. A pool that the token cannot see has -inf. */
+
+	std::vector<float> scores;
+
+	/** @brief One row of cells per token: 1 if the token attends to the cell, or 0. */
+
+	std::vector<uint8_t> kept;
+};
+
 /** @brief The token mixer of a full-attention block. */
 
 class Stage
@@ -136,7 +162,7 @@ class Stage
 	void pool(ggml_context *run, ggml_cgraph *graph, const Sequence &sequence, const Span &span,
 		  const Inputs &in) const;
 	ggml_tensor *select(ggml_context *run, ggml_cgraph *graph, const Sequence &sequence,
-			    const Span &span, const Inputs &in) const;
+			    const Span &span, const Inputs &in, ggml_tensor **score) const;
 	ggml_tensor *attend(ggml_context *run, ggml_cgraph *graph, const Sequence &sequence,
 			    const Span &span, const Inputs &in, ggml_tensor *mask) const;
 	int execute(ggml_cgraph *graph) const;
@@ -144,7 +170,7 @@ class Stage
 	int check_cache(const Sequence &sequence, const Span &span) const;
 	void wipe(const Sequence &sequence, const Span &span) const;
 	int compute(ggml_context *run, const std::vector<float> &rows, const Sequence &sequence,
-		    const Span &span, std::vector<float> *out) const;
+		    const Span &span, std::vector<float> *out, Selection *selection) const;
 
 public:
 	uint32_t layer;
@@ -213,15 +239,19 @@ public:
 	/**
 	 * @brief Runs the token mixer on the next text tokens and advances the sequence.
 	 *
-	 * @param rows      Mixed block input, native FP32 rows of hidden values.
-	 * @param sequence  Sequence opened by this stage; unchanged on failure.
-	 * @param out       Receives one row of hidden values per token; do not use it on failure.
+	 * @param rows       Mixed block input, native FP32 rows of hidden values.
+	 * @param sequence   Sequence opened by this stage; unchanged on failure.
+	 * @param out        Receives one row of hidden values per token; do not use it on failure.
+	 * @param selection  Receives the QSA selection, or NULL. The graph is the same in both cases;
+	 *                   do not use it on failure.
 	 * @return 0 on success, -1 with pending error.
-	 * @exception ValueError if a size or a value is invalid, or the sequence is full.
+	 * @exception ValueError if a size or a value is invalid, the sequence is full, or a
+	 *                       selection is requested from a dense block.
 	 * @exception RuntimeError if the backend lacks an operation or fails.
 	 */
 
-	int run(const std::vector<float> &rows, Sequence *sequence, std::vector<float> *out) const;
+	int run(const std::vector<float> &rows, Sequence *sequence, std::vector<float> *out,
+		Selection *selection = NULL) const;
 };
 
 }

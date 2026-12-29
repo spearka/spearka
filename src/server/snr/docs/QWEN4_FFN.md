@@ -348,7 +348,8 @@ call. The first one of the REDS model is block 3.
 **Status: exact on the real weights of block 3, on one
 [16-token CPU test](#observed-laptopreds-blocks-0-to-3-2026-12-29).** The selection on the
 real model, beyond 2,051 tokens, has not been tested. The CTest `snr_full_attn` covers it on
-the synthetic F32 fixtures described below.
+the synthetic F32 fixtures described below. A [test and a program](#selection-beyond-the-budget)
+exist for the real ratio and budget; they have no recorded run yet.
 
 ```text
 both        = attn_q x                     query then gate, interleaved for each head
@@ -439,6 +440,64 @@ cmake -S src/server/snr -B build-snr-full-attn -DCMAKE_BUILD_TYPE=Release \
 cmake --build build-snr-full-attn --target snr-full-attn-test -j4
 ctest --test-dir build-snr-full-attn -R '^snr_full_attn$' --output-on-failure --no-tests=error
 ```
+
+### Selection beyond the budget
+
+**Status: written, not built or run yet.** There is no result to report, on the fixture or on the real
+weights.
+
+With a ratio of 4 and a budget of 2,048 tokens, a token selects at most 512 pools. Position 2,050 is
+the last one that sees all the earlier tokens. Position 2,051 completes pool 513, and is the first one to
+reject a pool.
+
+`Stage::run()` can copy the scores and the mask of a run in a `Selection`. The graph is the same with or
+without it, and the worker never asks for it. `SelectionOracle` then checks each token against its own
+scalar code, in double precision:
+
+- the scores of the complete pools, within a bound derived from the two FP16 roundings of the cached keys;
+- `-inf` for the pools that are not complete yet;
+- a mask of whole pools, exactly `min(complete pools, 512)`, then the incomplete pool and nothing later;
+- no rejected pool with a better score than a selected one. Equal scores leave the choice open: a token is
+  counted as `decided` only if the scalar scores allow one set of pools.
+
+| | CTest `snr_qsa_boundary` | Program `snr-qsa-check` |
+|---|---|---|
+| Weights | Synthetic: F32, index projections in BF16 | The ten attention weights of one real block |
+| Dimensions | Ratio, budget, index (4 x 128), head size and RoPE of the model; hidden size 64, 4 heads | Those of the model |
+| Input | 2,063 synthetic rows | 2,063 synthetic rows by default, `--tokens` up to 4,096 |
+| Expected pools | Known by construction, and scalar scores | Scalar scores |
+| Chunks | 512 tokens, and uneven ones with single tokens at the boundary | The same two kinds |
+| Before position 2,051 | Identical to dense attention with the same chunks | Identical to dense attention |
+| From position 2,051 | Output compared with scalar pruned attention, within 1 % | Difference from dense attention printed, not judged |
+
+The fixture makes three pools weak, in the middle, at the beginning and near the end, so that neither a
+sliding window nor the oldest pools give the right answer. It gives them a large weight in the attention: if
+they were kept, the output would be outside the tolerance. The test also gives wrong selections to the
+oracle, which must refuse them, and runs the program on the fixture.
+
+```sh
+cmake -S src/server/snr -B build-snr-qsa -DCMAKE_BUILD_TYPE=Release \
+    -DGGML_SOURCE_DIR="$LLAMA/ggml" -DSNR_FULL_ATTN=ON
+cmake --build build-snr-qsa -j4 --target snr-full-attn-test snr-qsa-boundary-test snr-qsa-check
+ctest --test-dir build-snr-qsa -R '^snr_(full_attn|qsa_boundary)$' --output-on-failure --no-tests=error
+
+# where the shards are: the real block 3, on the CPU
+build-snr-qsa/snr-qsa-check --layer 3 --tokens 2063 --threads 2 \
+    --shard /absolute/model-00001-of-00003.gguf \
+    --shard /absolute/model-00002-of-00003.gguf \
+    --shard /absolute/model-00003-of-00003.gguf
+```
+
+- The program reads no text, token ID or activation file, opens no connection and writes no file. It loads
+  the attention weights of the block twice, about 32 MB each time, and no expert.
+- It prints counts, errors and positions, then `QSA verdict=PASS scope=selection oracle=scalar`. The status
+  is 1 after any failed check. A short sequence that rejects nothing is refused.
+- **What a pass proves**: on these rows, the GGML kernels and the graph of the stage select the pools that the
+  scalar formulas give, and the caches do not depend on the chunks beyond the FP16 bound.
+- **What it does not prove**: the formulas, the metadata and the GGUF reader are those of SNR, so a wrong
+  reading of the original graph would pass. The rows are not activations of the model. The output of the real
+  block is not compared with a reference after the boundary. Only a run of the original llama.cpp on more than
+  2,051 tokens would be a full oracle; it has not been done.
 
 ## Mixture of experts
 
@@ -649,7 +708,9 @@ snr-block-server --blocks 40 --context 16 --memory-limit 1 \
 
 ### CUDA backend of the block worker
 
-**Status: never run. What follows comes from reading the sources, not from a GPU.** A worker built with
+**Status: built on REDS, but no inference has run.** The worker refused the only plans tried, as intended: see
+the [recorded build](#observed-reds-cuda-build-and-refused-plans-2026-12-29). The table below comes from reading
+the sources, not from a GPU. A worker built with
 `-DSNR_CUDA=ON` accepts `--backend cuda --device N`. It has no fallback, and announces its backend in the hello
 response, which the client [checks](../../../client/snr/README.md#greedy-generation-snr-generate-client).
 
@@ -708,8 +769,9 @@ the real worker stops at steps 1 to 3. Neither uses a device, even in a CUDA bui
 
 #### Isolated CUDA build
 
-The toolkit and the host are not known in advance: check them first. The expected case is CUDA 13.1 and a
-Blackwell GPU of compute capability 12.0.
+Check the toolkit and the host first. The
+[recorded build](#observed-reds-cuda-build-and-refused-plans-2026-12-29) used CUDA 13.1.115 and GCC 15.2.0, for
+a Blackwell GPU of compute capability 12.0.
 
 ```sh
 # read-only: the device, the toolkits, the host compiler and CMake
@@ -748,18 +810,18 @@ ldd build-snr-block-cuda/snr-block-server | grep -E 'ggml|cuda|cublas'
 
 #### Progressive runs, 1 to 4 blocks
 
-The memory left on the shared REDS GPU cannot hold the 40 blocks: they need about 35 GiB, and 7,683 MiB were
-free at the last measurement. **Measure again before each run, and stop no service to make room.**
+The memory left on the shared REDS GPU cannot hold the 40 blocks: they need about 35 GiB. At the last
+measurement, 1,209 MiB were free, **less than one block needs**. Measure again before each run, and stop no
+service to make room.
 
-These figures use the average block of the [40-block plan](#observed-laptopreds-all-40-main-blocks-2026-12-29).
-They are estimates: the worker prints the exact ones.
+The worker gave these needs for the real shards, rounded up to one MiB:
 
 | `--blocks` | Need | Free memory required, with the margin |
 |---|---|---|
-| 1 | about 1,641 MiB | about 2,665 MiB |
-| 2 | about 2,513 MiB | about 3,537 MiB |
-| 3 | about 3,386 MiB | about 4,410 MiB |
-| 4, with the first full-attention block | about 4,258 MiB | about 5,282 MiB |
+| 1 | 1,642 MiB | 2,666 MiB |
+| 2 | 2,516 MiB | 3,540 MiB |
+| 3 | 3,390 MiB | 4,414 MiB |
+| 4, with the first full-attention block | 4,258 MiB | 5,282 MiB |
 
 ```sh
 # exact need of N blocks, without using the device: the error gives it in MiB
@@ -1081,6 +1143,10 @@ in another way. A limit of 0 is therefore not expected to hold.
    with `GGML_CUDA_DISABLE_GRAPHS=1`, which turns off the recorded CUDA graphs.
 
 A pass covers the projection on these rows only. It validates neither the CUDA worker nor a generated text.
+
+Two generations then used this projection, with the same limits: see the
+[recorded runs](#observed-generation-with-the-local-cuda-projection-2026-12-29). One of their rows has a margin of
+0.0030, so there the limit of 0.0265 alone does not protect the index: it was checked separately, on every row.
 
 ## Greedy generation reference
 
@@ -1527,7 +1593,8 @@ Limits of this result:
 
 - **One 16-token sequence, one device and one toolkit.** It guarantees nothing for other inputs, for a row
   with a smaller margin, or for another architecture.
-- **No text was generated with CUDA.** `snr-generate-client` was built with it, but not run on the device.
+- No text was generated in this run. The
+  [generations](#observed-generation-with-the-local-cuda-projection-2026-12-29) came later.
 - **Nothing is shown for CUDA on REDS.** The input rows come from the CPU worker. The
   [CUDA worker](#cuda-backend-of-the-block-worker) has still not run. No service was stopped.
 - The reference is the original model on the CPU: it validates this product on these rows, not the other CUDA
@@ -1667,3 +1734,79 @@ Limits of this result:
 - Two short synthetic turns, on CPU. The second answer is incomplete, so it cannot be judged.
 - CUDA, a full context and the QSA selection were not exercised.
 - The worker receives the activations in clear.
+
+## Observed REDS CUDA build and refused plans, 2026-12-29
+
+The CUDA worker was built on REDS, and refused to start for lack of memory, as intended. **No CUDA inference has
+run on REDS**: nothing is known yet about its results, its speed or its real memory.
+
+| Item | Value |
+|---|---|
+| Code | SPEARKA commit `3121360c`; SHA-256 of its archive: `7dc38887d0822bc857d9013d34b86faf7d38de3533351a44f813ef40344d7429` |
+| Directory | `/home/redsroot/spearka/snr-cuda-3121360c` on REDS, private |
+| Unit | Invocation `18a4a27b6b4446ba95d7e2cde0c18534`: result success, exit status 0 |
+| Compilers | CUDA 13.1.115, GCC 15.2.0 |
+| GGML | llama.cpp pinned at revision `489b7443`, clean sources, architecture `120a` |
+| Worker | `snr-block-server`, SHA-256 `1670f9a4034db240b4d0b39b4647bae7c643f46b45e0f6ed379c67389188b2ac` |
+| Libraries, from `ldd` | The three GGML ones come from this build directory, not from the inference service |
+| Test | CTest `snr_device_preflight`: 1/1 passed. **It simulates the device**: it does not test a GPU |
+
+With `--memory-limit 1`, the worker read the headers of the real shards and stopped with status 1 for each of 1,
+2, 3 and 4 blocks. It gave the needs of the [table above](#progressive-runs-1-to-4-blocks): 1,642, 2,516, 3,390
+and 4,258 MiB, without the margin of 1,024 MiB. This check comes before any use of the device.
+
+The GPU had 1,209 MiB free, less than one block needs. The active service (PID 8943 at that time) stayed healthy,
+and the unrelated services were not touched. The normal PolicyKit check for stopping and starting a service was
+refused, for lack of privilege. No stop was attempted, and this refusal must not be worked
+around: a CUDA run needs memory freed by the operator of the host.
+
+## Observed generation with the local CUDA projection, 2026-12-29
+
+`snr-generate-client` generated text from two synthetic prompts, with its output projection on the laptop GPU and the
+40 main blocks on the REDS CPU worker. **The tokens and the text are those of the earlier
+[CPU runs](#observed-laptopreds-greedy-generation-2026-12-29), byte for byte. These are SNR runs too, not an
+independent oracle.**
+
+| Item | Value |
+|---|---|
+| Unit | Invocation `a63ee5d5381d45e3bd28f59b2c3bf741`: result success, exit status 0 for both prompts |
+| Device | NVIDIA GeForce RTX 4060 Laptop GPU, buffer of 541,345,792 bytes |
+| Setup | SNBK version 3, 40 blocks, context 64, greedy, 12 new tokens at most |
+| Artifacts | `build/snr-phase4-489b7443/reds-cuda-3121360c/gen-head-cuda-fixed`, on the laptop only; generated files of mode 0600 |
+
+`compare_logits.py` against the logits of the CPU runs gave `WITHIN_LIMITS` twice, with the limits chosen earlier for
+the [16 fixture rows](#observed-local-cuda-projection-2026-12-29):
+
+| | Prompt A | Prompt B | Limit |
+|---|---|---|---|
+| Rows | 16 | 17 | |
+| Same largest logit | 16 | 17 | All |
+| Largest absolute error | 6.67572021e-06 | 5.7220459e-06 | 0.0265 |
+| Largest normalized (L2) error of a row | 2.34705844e-07 | 2.0780185e-07 | 0.005 |
+| RMS error | 4.88619042e-07 | 4.69909663e-07 | None |
+| Smallest margin of the reference | 0.0327882767 | 0.00302219391 | None |
+
+The absolute limit does not protect an index whose margin is below 0.053, which is the case for both prompts. The
+observed errors are far smaller than half of each margin, and the index was compared on all the 33 rows.
+
+| | Prompt A | Prompt B |
+|---|---|---|
+| Prompt and generated tokens | 5 and 12 | 6 and 12 |
+| Prefill | 6440.53 ms | 7779.2 ms |
+| Decode | 13493.9 ms | 13576.1 ms |
+| Rows, total | 19829.8 ms | 21250.2 ms |
+| Bytes sent | 10,526,752 | 11,184,672 |
+| Bytes received | 10,526,776 | 11,184,696 |
+
+Limits of this result:
+
+- **No end-to-end speedup is claimed.** Each time is a single run, and the blocks and the network dominate it.
+- **The original model did not generate these texts.** Its autoregressive run needs the prompts on REDS, which was
+  refused earlier; this was not worked around.
+- Only the output projection used a GPU. The worker ran on the CPU.
+- The QSA selection did not drop any token: the sequences have at most 17 decoded positions.
+- The worker receives the activations in clear.
+
+A first attempt stopped with exit status 2 in the argument parser of `snr_ssh.py`, before any SSH connection:
+systemd had expanded the shell array of the command itself. The run above is another unit, started with
+`--expand-environment=no`.
