@@ -217,8 +217,9 @@ ctest --test-dir build-snr-ple -R '^snr_ple$' --output-on-failure --no-tests=err
   the image token, or as EOS if the package has none. Each position counts as one token: the
   repeated positions of M-RoPE are not supported.
 
-`PleStage::create` maps a GGUF v3 package. **No program writes this package yet.** It holds the
-following tensors and no other one, with GGML dimensions, fastest first:
+`PleStage::create` maps a GGUF v3 package, written by
+[`snr-ple-export`](../../server/snr/docs/QWEN4_FFN.md#n-gram-embedding-package) (server build). It
+holds the following tensors and no other one, with GGML dimensions, fastest first:
 
 | Tensor | Dimensions | Type |
 |---|---|---|
@@ -240,7 +241,7 @@ The metadata are:
 
 The table takes 11.5 GB, so it is never read completely. `create` checks its type, dimensions and
 span; each run checks and reads only its 16 rows per token. Invalid values in other rows are
-therefore not detected. Do not truncate or modify the package while it is open: reading a missing
+therefore not detected here; the exporter checks all of them. Do not truncate or modify the package while it is open: reading a missing
 page of a mapped file kills the process.
 
 The test compares the row indices exactly, and the streams with scalar formulas written without GGML,

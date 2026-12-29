@@ -199,6 +199,42 @@ ctest --test-dir build-snr-hc-export -R '^snr_hc_export$' --output-on-failure --
 To build only the exporter, use `--target snr-hc-export`; `SNR_TOKENIZER_ROOT` is
 then not needed.
 
+## N-gram embedding package
+
+`snr-ple-export OUTPUT SHARD1 [SHARD2 ...]` writes the n-gram hash embedding (PLE) of
+the model, read by the client's `snr_ple` library. Give all shards, in order. The
+[client README](../../../client/snr/README.md#n-gram-hash-embedding-snr_ple) lists the
+tensors, their types and the metadata.
+
+- The block is the one in `qwen4exp.ple.layers`. The reference supports only one.
+- For the REDS model, the table alone takes 11,520,258,048 bytes: IQ4_NL,
+  128 x 160003584. The file system of `OUTPUT` needs that space, plus about 23 MB for
+  the other weights.
+- The weights are copied through a 1 MiB buffer. Names, dimensions, types and bytes do
+  not change.
+- All the values are checked during the copy, table included. The client cannot do this,
+  because it reads only the rows it needs.
+- Reordered, missing or inconsistent shards are refused. So are missing, duplicate,
+  unknown, incompatible or truncated PLE tensors, and metadata that the client would
+  refuse.
+- The output has mode 0600, appears only when complete, and never replaces an existing
+  file. An error leaves nothing. A killed export can leave `OUTPUT.tmp.*`: delete it.
+
+**Status: not yet run on the real shards.** The test uses synthetic shards of at most
+about 1 MB. It compares the bytes and the metadata, loads and runs the package with the
+client code, and checks the refusals. `LLAMA` is a llama.cpp tree that implements
+`qwen4exp`, with its shared libraries in `build/bin`:
+
+```sh
+cmake -S src/server/snr -B build-snr-ple-export -DCMAKE_BUILD_TYPE=Release \
+    -DGGML_SOURCE_DIR="$LLAMA/ggml" -DSNR_TOKENIZER_ROOT="$LLAMA"
+cmake --build build-snr-ple-export --target snr-ple-export-test -j4
+ctest --test-dir build-snr-ple-export -R '^snr_ple_export$' --output-on-failure --no-tests=error
+```
+
+To build only the exporter, use `--target snr-ple-export`; `SNR_TOKENIZER_ROOT` is then
+not needed.
+
 ## Main blocks of the model
 
 The stages below load one block, given by the last parameter of `create()`: 0 by

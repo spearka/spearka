@@ -96,6 +96,28 @@ if(TARGET snrhc AND SNR_BUILD_TESTS AND (CMAKE_SOURCE_DIR STREQUAL CMAKE_CURRENT
   set_tests_properties(snr_hc_export PROPERTIES TIMEOUT 30)
 endif()
 
+# Built on request only, like the hyper-connection exporter.
+add_executable(snr-ple-export EXCLUDE_FROM_ALL ple_export.cpp)
+target_compile_features(snr-ple-export PRIVATE cxx_std_20)
+target_compile_options(snr-ple-export PRIVATE -Wall -Wextra -Wno-unused-parameter)
+target_include_directories(snr-ple-export PRIVATE "${CMAKE_CURRENT_LIST_DIR}/../../include")
+target_link_libraries(snr-ple-export PRIVATE ggml-base snrffnprotocol)
+if(DEFINED SPEARKA_BIN_DIR)
+  set_target_properties(snr-ple-export PROPERTIES RUNTIME_OUTPUT_DIRECTORY "${SPEARKA_BIN_DIR}")
+endif()
+
+if(TARGET snr_ple AND SNR_BUILD_TESTS AND (CMAKE_SOURCE_DIR STREQUAL CMAKE_CURRENT_SOURCE_DIR OR SPEARKA_BUILD_TESTS))
+  add_executable(snr-ple-export-test EXCLUDE_FROM_ALL tests/ple_export_test.cpp)
+  target_compile_options(snr-ple-export-test PRIVATE -Wall -Wextra -Wno-unused-parameter)
+  target_link_options(snr-ple-export-test PRIVATE -Wl,--disable-new-dtags)
+  set_target_properties(snr-ple-export-test PROPERTIES
+    BUILD_RPATH "${SNR_TOKENIZER_ROOT}/build/bin")
+  target_link_libraries(snr-ple-export-test PRIVATE snr_ple)
+  add_dependencies(snr-ple-export-test snr-ple-export)
+  add_test(NAME snr_ple_export COMMAND snr-ple-export-test "$<TARGET_FILE:snr-ple-export>")
+  set_tests_properties(snr_ple_export PROPERTIES TIMEOUT 60)
+endif()
+
 # The block-0 worker needs both stages below, so it also enables them.
 option(SNR_BLOCK "Build the experimental block-0 worker" OFF)
 
