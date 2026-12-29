@@ -126,8 +126,11 @@ option(SNR_BLOCK "Build the experimental worker of the first blocks" OFF)
 option(SNR_LINEAR_ATTN "Build the experimental linear-attention stages" OFF)
 option(SNR_MOE "Build the experimental mixture-of-experts stage" OFF)
 
-# Both stages find their block in the model metadata in the same way.
-if(SNR_LINEAR_ATTN OR SNR_MOE OR SNR_BLOCK)
+# No program uses this stage yet. It needs a GGML that provides ggml_top_k_mask().
+option(SNR_FULL_ATTN "Build the experimental full-attention (QSA) stage" OFF)
+
+# The stages find their block in the model metadata in the same way.
+if(SNR_LINEAR_ATTN OR SNR_MOE OR SNR_BLOCK OR SNR_FULL_ATTN)
   add_library(snrroster STATIC block_roster.cpp)
   target_compile_features(snrroster PUBLIC cxx_std_20)
   target_compile_options(snrroster PRIVATE -Wall -Wextra -Wno-unused-parameter)
@@ -148,6 +151,21 @@ if(SNR_LINEAR_ATTN OR SNR_BLOCK)
     target_link_libraries(snr-linear-attn-test PRIVATE snrlinear)
     add_test(NAME snr_linear_attn COMMAND snr-linear-attn-test)
     set_tests_properties(snr_linear_attn PROPERTIES TIMEOUT 30)
+  endif()
+endif()
+
+if(SNR_FULL_ATTN)
+  add_library(snrfullattn STATIC full_attn.cpp weight_shards.cpp)
+  target_compile_features(snrfullattn PUBLIC cxx_std_20)
+  target_compile_options(snrfullattn PRIVATE -Wall -Wextra -Wno-unused-parameter)
+  target_include_directories(snrfullattn PUBLIC "${CMAKE_CURRENT_LIST_DIR}/../../include")
+  target_link_libraries(snrfullattn PUBLIC snrroster ggml snrffnprotocol)
+
+  if(SNR_BUILD_TESTS AND (CMAKE_SOURCE_DIR STREQUAL CMAKE_CURRENT_SOURCE_DIR OR SPEARKA_BUILD_TESTS))
+    add_executable(snr-full-attn-test tests/full_attn_test.cpp)
+    target_compile_options(snr-full-attn-test PRIVATE -Wall -Wextra -Wno-unused-parameter)
+    target_link_libraries(snr-full-attn-test PRIVATE snrfullattn)
+    add_test(NAME snr_full_attn COMMAND snr-full-attn-test)
   endif()
 endif()
 

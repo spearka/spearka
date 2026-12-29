@@ -256,8 +256,9 @@ These values were read from the client package, which copies the metadata of the
 model. Blocks 3, 7, ..., 39 therefore have full attention, and the 40 blocks are
 routed.
 
-- `RecurrentStage` and `InputStage` accept the 30 linear blocks. A full-attention
-  block is refused: its attention is not implemented.
+- `RecurrentStage` and `InputStage` accept the 30 linear blocks and refuse the others.
+- `attention::Stage` accepts the 10 [full-attention blocks](#full-attention-and-qsa) and
+  refuses the others. The worker does not use it yet.
 - `moe::Stage` accepts any main block, since the FFN does not depend on the kind of
   attention. A model without experts is refused: its dense FFN is not implemented.
 - A layer out of range, an MTP block, an array without one entry per block, a missing
@@ -332,6 +333,104 @@ cmake -S src/server/snr -B build-snr-linear -DCMAKE_BUILD_TYPE=Release \
     -DGGML_SOURCE_DIR="$LLAMA/ggml" -DSNR_LINEAR_ATTN=ON
 cmake --build build-snr-linear --target snr-linear-attn-test -j4
 ctest --test-dir build-snr-linear -R '^snr_linear_attn$' --output-on-failure --no-tests=error
+```
+
+## Full attention and QSA
+
+`snrfullattn` is an experimental static library that no program uses yet. It follows
+`build_layer_attn()`, `build_qsa_sel()` and `build_attn_qsa()` of `qwen4exp.cpp`, revision
+`489b7443`, for one [full-attention block](#main-blocks-of-the-model) and one sequence per
+call. The first one of the REDS model is block 3.
+
+**Status: neither compiled nor run when this section was written.** The test below and a
+comparison on the real weights are still to be done.
+
+```text
+both        = attn_q x                     query then gate, interleaved for each head
+q           = rope(rms_norm(query) * attn_q_norm)
+k           = rope(rms_norm(attn_k x) * attn_k_norm)
+y           = softmax(q k / sqrt(head_dim)) attn_v x     over the selected tokens
+output      = attn_output (y * sigmoid(gate))
+```
+
+QSA selects the tokens. The sequence is cut in pools of `compress_ratios` consecutive
+tokens. A token attends to:
+
+- the `top_k / ratio` best pools among those complete up to this token. The score of a
+  pool is the sum over the index heads of `max(q k, 0) / sqrt(index_dim)`, where `k` is the
+  mean of the raw `indexer.k_proj` rows of the pool, then normed and rotated to the
+  position of its first token;
+- the tokens after the last complete pool, itself included.
+
+A token that completes a pool attends to itself only if this pool is selected, as in the
+reference. A ratio of 0 for the block means dense causal attention.
+
+| Metadata, `qwen4exp.*` | REDS model |
+|---|---|
+| `attention.head_count`, `head_count_kv` | 16, 2 |
+| `attention.key_length`, `value_length` | 256 |
+| `rope.dimension_count` | 64: a quarter of each head is rotated |
+| `rope.dimension_sections` | 11, 11, 10, 0, interleaved (IMRoPE) |
+| `rope.freq_base` | 1e7 |
+| `attention.indexer.head_count`, `key_length`, `top_k` | 4, 128, 2048 |
+| `attention.compress_ratios` | 4 for block 3 |
+
+These values were read from the client package, which copies the metadata of the model.
+The first 2,051 tokens are therefore all selected: **a comparison on a shorter sequence does
+not test the selection.**
+
+| Weight, `blk.N.*.weight` | Expected dimensions, REDS model | Accepted types |
+|---|---|---|
+| `attn_q` | 2048 x 8192 | F32, BF16, Q8_0 |
+| `attn_k`, `attn_v` | 2048 x 512 | F32, BF16, Q8_0 |
+| `attn_output` | 4096 x 2048 | F32, BF16, Q8_0 |
+| `attn_q_norm`, `attn_k_norm` | 256 | F32 |
+| `indexer.q_proj` | 2048 x 512 | F32, BF16, Q8_0 |
+| `indexer.k_proj` | 2048 x 128 | F32, BF16, Q8_0 |
+| `indexer.q_norm`, `indexer.k_norm` | 128 | F32 |
+
+The dimensions follow from the metadata. They have not been checked on the real shards,
+nor have the types: the loader refuses any difference.
+
+`Stage::open()` allocates the cache of a `Sequence` for a fixed capacity, at most 32,768
+tokens and the context length of the model. The caller owns it, one per sequence and per
+block, and only the stage that opened it accepts it.
+
+- The keys, values, raw index keys and pooled keys are FP16, the default of the reference.
+  For the REDS model, this is about 2.3 KiB per token.
+- The rows are written in place, without a copy of the cache. The token count advances only
+  after a complete run, and a failed run clears its rows.
+- Positions are those of text: 0, 1, 2..., equal in time, height and width.
+
+Limits:
+
+- Text only, 1 to 512 tokens per run. No image positions, rollback, shift, or several
+  sequences in one graph.
+- Refused: RoPE scaling, another section order, sections that do not cover the rotated
+  dimensions, biases, a merged `attn_qkv`, F16 weights, MTP blocks, non-finite weights,
+  inputs, results and cache rows.
+- GGML rounds differently for one token and for a batch. To compare with the reference bit
+  for bit, use the same tokens per run and threads. The reference must also have FP16
+  caches and flash attention, its defaults on the CPU.
+
+The test compares small synthetic F32 models with scalar formulas that do not use GGML:
+QSA, dense attention, and QSA with a budget for all the tokens over 300 tokens. Each runs at
+once, token by token and in uneven chunks, with another sequence run in between. It also
+covers a model in two shards, the refused models, splits and inputs, and a sequence
+that goes on after a refused run. The tolerance is 1 % of the largest value, because of the
+FP16 caches. It covers neither BF16 and Q8_0, nor CUDA or the real weights.
+
+The shards are read by `WeightShards`, with the checks of the other stages. These still have
+their own loaders, which the validated runs used.
+
+`LLAMA` is a llama.cpp tree at the revision above. Use a Release build: the test provokes
+an overflow, on which the assertions of a debug GGML may abort.
+
+```sh
+cmake -S src/server/snr -B build-snr-full-attn -DCMAKE_BUILD_TYPE=Release \
+    -DGGML_SOURCE_DIR="$LLAMA/ggml" -DSNR_FULL_ATTN=ON
+cmake --build build-snr-full-attn --target snr-full-attn-test -j4
+ctest --test-dir build-snr-full-attn -R '^snr_full_attn$' --output-on-failure --no-tests=error
 ```
 
 ## Mixture of experts
