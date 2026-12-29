@@ -5,6 +5,7 @@
 #include <common/sp_app.h>
 #include <common/sp_core.h>
 #include <client/snr/hc.h>
+#include <client/snr/head.h>
 
 #include <stdlib.h>
 #include <sys/stat.h>
@@ -17,6 +18,7 @@
 #include <vector>
 
 using snr::hc::HyperConnection;
+using snr::head::OutputHead;
 
 /* Q8_0 needs rows of a multiple of 32 values. */
 
@@ -47,6 +49,7 @@ struct Header {
 	uint32_t blocks = 12;
 	uint32_t later_blocks = 0;	/* Repeated in the second shard. */
 	int nextn = -1;			/* MTP blocks included in blocks; -1 omits the field. */
+	const char *later_key = NULL;	/* A uint32 field added to the second shard. */
 };
 
 static int failures;
@@ -162,6 +165,8 @@ static bool write_shard(const Entries &model, int shard, const Header &header)
 			gguf_set_val_u32(meta, "qwen4exp.hyper_connection.count", header.later_streams);
 		if (header.later_blocks)
 			gguf_set_val_u32(meta, "qwen4exp.block_count", header.later_blocks);
+		if (header.later_key)
+			gguf_set_val_u32(meta, header.later_key, 1);
 	}
 
 	for (t = 0; t < model.size(); t++) {
@@ -479,6 +484,173 @@ static void test_refusals(const std::vector<std::string> &shards)
 	check_refused("BF16 gamma", shards, "shape/type mismatch");
 }
 
+/** @brief The valid model with an output head: BF16 mixer, Q8_0 projection, in both shards. */
+
+static Entries head_model(bool tied)
+{
+	Entries model = valid_model();
+
+	find_entry(&model, "token_embd.weight")->type = GGML_TYPE_Q8_0;
+	model.push_back({"output_hc_norm.weight", GGML_TYPE_F32, HS, 1, 1});
+	model.push_back({"output_hc_down.weight", GGML_TYPE_BF16, HS, R, 0});
+	model.push_back({"output_hc_up.weight", GGML_TYPE_BF16, R, HS, 1});
+	if (!tied)
+		model.push_back({"output.weight", GGML_TYPE_Q8_0, H, 3, 1});
+
+	return model;
+}
+
+/** @brief Writes the embedding of the first shard as snr-client-model-export does. */
+
+static void write_client_package(const std::string &path)
+{
+	ggml_context *ctx = NULL;
+	gguf_context *shard = open_gguf(shard_path(0), &ctx);
+	gguf_context *package = gguf_init_empty();
+
+	if (shard && ctx) {
+		gguf_set_val_str(package, "general.architecture", "qwen4exp");
+		gguf_set_val_u32(package, "snr.client_package.version", 1);
+		gguf_add_tensor(package, ggml_get_tensor(ctx, "token_embd.weight"));
+		check(gguf_write_to_file(package, path.c_str(), false), "write client package");
+	} else {
+		check(false, "open the first shard");
+	}
+
+	gguf_free(package);
+	if (shard)
+		gguf_free(shard);
+	if (ctx)
+		ggml_free(ctx);
+}
+
+/** @brief Compares the bytes of the head tensors with those of the shards. */
+
+static void check_head_tensors(const std::string &path, const Entries &model, bool tied)
+{
+	gguf_context *meta[3] = {};
+	ggml_context *ctx[3] = {};
+	const ggml_tensor *got, *want;
+	int64_t expected = 0;
+	size_t i;
+
+	meta[0] = open_gguf(shard_path(0), &ctx[0]);
+	meta[1] = open_gguf(shard_path(1), &ctx[1]);
+	meta[2] = open_gguf(path, &ctx[2]);
+	if (meta[0] && meta[1] && meta[2]) {
+		for (const Entry &entry : model) {
+			if (!entry.name.starts_with("output"))
+				continue;
+
+			expected++;
+			want = ggml_get_tensor(ctx[entry.shard], entry.name.c_str());
+			got = ggml_get_tensor(ctx[2], entry.name.c_str());
+			check(want && got && got->type == want->type &&
+			      !memcmp(got->ne, want->ne, sizeof(got->ne)) &&
+			      !memcmp(got->data, want->data, ggml_nbytes(want)), entry.name);
+		}
+		check(gguf_get_n_tensors(meta[2]) == expected, "only the head tensors");
+
+		/* The five model fields, the version, the vocabulary, tied, and the digest. */
+
+		check(gguf_get_n_kv(meta[2]) == (tied ? 9 : 8), "only the head metadata");
+	} else {
+		check(false, "open shards and head package");
+	}
+
+	for (i = 0; i < 3; i++) {
+		if (meta[i])
+			gguf_free(meta[i]);
+		if (ctx[i])
+			ggml_free(ctx[i]);
+	}
+}
+
+/** @brief Exports a head, compares it with the shards and runs it with the client code. */
+
+static void test_head(const std::vector<std::string> &shards, bool tied)
+{
+	const std::string what = tied ? "tied head" : "untied head";
+	const std::string path = root + (tied ? "/head-tied.gguf" : "/head.gguf");
+	const std::string client = root + "/client.gguf";
+	const Entries model = head_model(tied);
+	const std::vector<float> x(HS, 0.5f);
+	std::vector<float> logits;
+	OutputHead head = {};
+	std::string log;
+	struct stat st;
+	int status;
+
+	write_model(model);
+	write_client_package(client);
+	status = run_export(path, shards, &log, "--head");
+	check(!status, what + " export: " + log);
+	check(log.find(tied ? "tied=1 projection=token_embd.weight type=q8_0 rows=3" :
+			      "tied=0 projection=output.weight type=q8_0 rows=3") != std::string::npos,
+	      what + " report: " + log);
+	check(!stat(path.c_str(), &st) && (st.st_mode & 0777) == 0600, what + " is not private");
+	check_head_tensors(path, model, tied);
+
+	if (OutputHead::create(&head, path.c_str(), tied ? client.c_str() : NULL) < 0)
+		check(false, what + " client create");
+	else
+		check(head.tied == tied && head.vocabulary == 3 &&
+		      !head.run(x, 1, NULL, &logits) && logits.size() == 3, what + " client run");
+	head.close();
+
+	status = run_export(path, shards, &log, "--head");
+	check(status == 1 && log.find("destination must not exist") != std::string::npos,
+	      what + " overwrite: " + log);
+}
+
+/** @brief Checks the models whose head the client cannot compute. */
+
+static void test_head_refusals(const std::vector<std::string> &shards)
+{
+	Entries model;
+
+	for (const char *name : {"output.scale", "token_embd.input_scale", "output_norm.weight"}) {
+		model = head_model(true);
+		model.push_back({name, GGML_TYPE_F32, 1, 1, 1});
+		write_model(model);
+		check_refused(name, shards, "unknown HC tensor", "--head");
+	}
+
+	for (const char *key : {"prism.hadamard.version", "general.tensor_extra.name"}) {
+		write_model(head_model(false), {.later_key = key});
+		check_refused(key, shards, "unsupported metadata for the head", "--head");
+	}
+
+	write_model(valid_model());
+	check_refused("model without a head", shards, "missing HC weight", "--head");
+
+	model = head_model(true);
+	model.erase(model.begin());
+	write_model(model);
+	check_refused("model without an embedding", shards, "missing HC weight: token_embd", "--head");
+
+	model = head_model(false);
+	find_entry(&model, "output.weight")->ne1 = 4;
+	write_model(model);
+	check_refused("two vocabularies", shards, "different vocabularies", "--head");
+
+	model = head_model(false);
+	find_entry(&model, "output_hc_up.weight")->type = GGML_TYPE_F16;
+	write_model(model);
+	check_refused("F16 head", shards, "shape/type mismatch", "--head");
+
+	model = head_model(false);
+	find_entry(&model, "output_hc_down.weight")->ne0 = R;
+	find_entry(&model, "output_hc_down.weight")->ne1 = HS;
+	write_model(model);
+	check_refused("transposed head", shards, "shape/type mismatch", "--head");
+
+	model = head_model(false);
+	model.push_back({"output.weight", GGML_TYPE_Q8_0, H, 3, 0});
+	write_model(model);
+	check_refused("duplicate output", shards, "duplicate HC tensor", "--head");
+}
+
 SP_PROGRAM int main(int argc, char **argv)
 {
 	char directory[] = "/tmp/snr-hc-export-XXXXXX";
@@ -501,6 +673,9 @@ SP_PROGRAM int main(int argc, char **argv)
 	test_layers({shard_path(0), shard_path(1)});
 	test_refusals({shard_path(0), shard_path(1)});
 	test_layer_refusals({shard_path(0), shard_path(1)});
+	test_head({shard_path(0), shard_path(1)}, false);
+	test_head({shard_path(0), shard_path(1)}, true);
+	test_head_refusals({shard_path(0), shard_path(1)});
 
 	std::filesystem::remove_all(root, error);
 	fprintf(stderr, "SNR HC export: %d failure(s)\n", failures);

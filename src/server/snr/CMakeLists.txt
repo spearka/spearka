@@ -90,7 +90,7 @@ if(TARGET snrhc AND SNR_BUILD_TESTS AND (CMAKE_SOURCE_DIR STREQUAL CMAKE_CURRENT
   target_link_options(snr-hc-export-test PRIVATE -Wl,--disable-new-dtags)
   set_target_properties(snr-hc-export-test PROPERTIES
     BUILD_RPATH "${SNR_TOKENIZER_ROOT}/build/bin")
-  target_link_libraries(snr-hc-export-test PRIVATE snrhc)
+  target_link_libraries(snr-hc-export-test PRIVATE snrhc snrhead)
   add_dependencies(snr-hc-export-test snr-hc-export)
   add_test(NAME snr_hc_export COMMAND snr-hc-export-test "$<TARGET_FILE:snr-hc-export>")
   set_tests_properties(snr_hc_export PROPERTIES TIMEOUT 30)

@@ -16,6 +16,8 @@ inference adapter: no program here generates text. Worker, tests and architectur
 | `snr_ple`, `snr-ple-test` | [N-gram hash embedding](#n-gram-hash-embedding-snr_ple) of block 1: library and its test | Synthetic | On request, with `SNR_TOKENIZER_ROOT`; the test only in a standalone client build |
 | `snr-ple-verify` | [Runs `snr_ple` on real weights](#real-weight-validation-snr-ple-verify), for a comparison with the llama.cpp graph | Private packages and the output of `snr-block-client` | On request, with `SNR_TOKENIZER_ROOT` |
 | `snr-block-client` | [Block 0](#block-0-client-snr-block-client), [blocks 0 and 1 with the PLE](#blocks-0-and-1-with-the-ple), the [first four blocks](#first-four-blocks), or up to [all 40 main blocks](#all-main-blocks): local hyper-connections and PLE, remote attention and MoE | Private weight packages and local FP32 rows | On request, with `SNR_TOKENIZER_ROOT` |
+| `snrhead`, `snr-head-test` | [Output head](#output-head-snrhead): library and its test | Synthetic | On request, with `SNR_TOKENIZER_ROOT`; the test only in a standalone client build |
+| `snr-head-verify` | [Computes logits](#real-weight-validation-snr-head-verify) from the streams after the last block; no network code | Private packages and the output of `snr-block-client` | On request, with `SNR_TOKENIZER_ROOT` |
 
 `snr_ssh.py` connects a client to its remote worker over one SSH session: `snr-ffn-client` and
 `snr-ffn-server` by default, `snr-block-client` and `snr-block-server` with `--mode block`. Shared
@@ -473,8 +475,9 @@ the wrong answers and the refused options.
 
 ### All main blocks
 
-**Status: not compiled or run when this section was written.** No result exists on the real
-weights beyond block 3.
+**Status: run on the real weights at commit `62df9684`, with exact agreement after block 39 on one
+16-token CPU test.** See the
+[recorded result](../../server/snr/docs/QWEN4_FFN.md#observed-laptopreds-all-40-main-blocks-2026-12-29).
 
 The same command runs up to the 40 main blocks. Instead of the `--blockN-hc-package` options, repeat
 `--hc-package`, once for each block, from block 0:
@@ -485,8 +488,9 @@ The same command runs up to the 40 main blocks. Instead of the `--blockN-hc-pack
 - The two forms do not mix. Any other option given twice is refused.
 - Each package is about 13 MB, so 40 of them take about 520 MB of memory. The PLE package is mapped
   and used once per token, before block 1.
-- The result holds the streams after block 39. **They are not logits**: the output head and the
-  generation do not exist yet. MTP blocks are not supported.
+- The result holds the streams after block 39. **They are not logits**: the
+  [output head](#output-head-snrhead) is a separate local step, and the generation does not exist
+  yet. MTP blocks are not supported.
 - `--memory-limit MIB` of `snr_ssh.py` goes to the worker, which then refuses to load blocks that
   need more. See the [memory of the worker](../../server/snr/docs/QWEN4_FFN.md#memory-of-the-worker)
   **before a run on a shared host**.
@@ -525,6 +529,83 @@ packages, and compare with the reference of its last block, here `block7-referen
 the first wrong block by bisection.
 
 `snr_block_client` also runs 40 blocks, with small synthetic packages and a mock worker.
+
+## Output head (snrhead)
+
+`snrhead` is a static library. `src/include/client/snr/head.h` gives the last step of the model, on the
+local CPU: from the 4 residual streams after block 39 to one logit per vocabulary entry. It follows the
+end of the `qwen4exp.cpp` graph, with the GGML of `SNR_TOKENIZER_ROOT`. The
+[operations](../../server/snr/docs/QWEN4_FFN.md#output-head) are in the server documentation.
+
+**Status: not compiled or run when this section was written.**
+
+`OutputHead::create` maps a GGUF v3 package written by
+[`snr-hc-export --head`](../../server/snr/docs/QWEN4_FFN.md#output-head-package) (server build). It holds
+the following tensors and no other one, with GGML dimensions, fastest first. `V` is the vocabulary:
+
+| Tensor | Dimensions | Type |
+|---|---|---|
+| `output_hc_norm.weight` | 8192, or 2048 × 4 | F32 |
+| `output_hc_down.weight` | 8192 × 256 | F32, BF16 or Q8_0 |
+| `output_hc_up.weight` | 256 × 8192 | F32, BF16 or Q8_0 |
+| `output.weight`, only if the output is not tied | 2048 × `V` | F32, BF16 or Q8_0 |
+
+- **Tied output.** If the model has no `output.weight`, the reference projects on `token_embd.weight`. The
+  package then has `snr.head_package.tied` true and the SHA-256 of that tensor. `create` takes it from the
+  client package of `snr-client-model-export`, already on the laptop, and refuses another embedding. If the
+  output is not tied, a client package is refused.
+- `create` reads all the weights once to check them, and the digest of a tied embedding needs a second
+  pass. The weights stay in the mapped files: do not truncate or modify them while they are open.
+- `run` takes one row, as the reference decodes one token at a time. Its working memory is that of one row.
+
+```bash
+cmake -S src/client/snr -B build-snr-head -DCMAKE_BUILD_TYPE=Release \
+  -DSNR_TOKENIZER_ROOT=/path/to/compatible/llama.cpp
+cmake --build build-snr-head --target snr-head-test
+ctest --test-dir build-snr-head -R '^snr_head$' --output-on-failure --no-tests=error
+```
+
+The test compares the mean stream and the logits with scalar formulas in double precision, written without
+GGML, within 2e-5. It uses small synthetic F32, BF16 and Q8_0 weights, tied and not tied, with its own
+decoding and rounding of each type. It also checks the refusals, and runs `snr-head-verify` on files. It
+uses no real weights.
+
+### Real-weight validation (snr-head-verify)
+
+**Status: not run on the real weights when this section was written.** The type of each head tensor, and
+whether the output is tied, are not recorded here yet: the exporter prints them.
+
+```bash
+# 1. where the shards are: the head package, then copy it to the laptop and compare the digests
+snr-hc-export --head head.gguf SHARD1 SHARD2 SHARD3
+sha256sum head.gguf
+
+# 2. laptop: logits of the 16 rows written by the chain of 40 blocks.
+#    Add --client-package client.gguf if and only if step 1 printed tied=1.
+build-snr-head/snr-head-verify --head-package head.gguf \
+    --input-f32 block39.f32 --output-f32 logits.f32 --threads 2
+
+# 3. where the shards are: the reference, then copy its two last files to the laptop
+build-snr-reference/snr-block-reference --model /absolute/model-00001-of-00003.gguf \
+    --ple-before-f32 ple-before.f32 --ple-after-f32 ple-after.f32 \
+    --block39-f32 block39-reference.f32 --logits-f32 logits-reference.f32 --threads 2
+
+# 4. laptop: the input of the head, then its output
+cmp block39-reference.f32 block39.f32
+python3 src/server/snr/reference/compare_logits.py --max-abs 0 \
+    --reason 'same input bits, GGML revision, kernels, threads and row shape' \
+    logits-reference.f32 logits.f32
+```
+
+- The program opens no connection. It prints the number of rows, the vocabulary, the type of the
+  projection and the time, but no logit or token ID.
+- The input is 1 to 4096 rows of 4 streams. The output has `V` FP32 values per row, in the same order and
+  in the machine's byte order: 993,280 bytes per row for the 248,320 entries of the embedding. It is a new
+  file of mode 0600, which appears only when complete, and never replaces an existing one.
+- **Logits are as sensitive as the text**: the next token can be read from them. Keep the files local. The
+  reference file comes from REDS only because its tokens are synthetic.
+- If step 4 is not exact, see the [limits](../../server/snr/docs/QWEN4_FFN.md#comparison-of-the-logits)
+  before giving another one.
 
 ## Reproducing the tests
 
@@ -596,8 +677,13 @@ Still missing:
   after block 3, on the 16 synthetic fixture tokens: see the
   [blocks 0 to 3 result](../../server/snr/docs/QWEN4_FFN.md#observed-laptopreds-blocks-0-to-3-2026-12-29).
   The QSA selection needs more than 2,051 tokens, so it dropped none.
-- **Blocks 4 to 39 on the real weights.** The [chain of 40 blocks](#all-main-blocks) exists in the code,
-  but has no recorded run.
-- **Text generation.** There is no output head, sampling or detokenization after the last block.
+- **The 40 main blocks beyond one CPU test.** The chain matches the llama.cpp graph exactly after
+  block 39, on the 16 synthetic fixture tokens: see the
+  [40 blocks result](../../server/snr/docs/QWEN4_FFN.md#observed-laptopreds-all-40-main-blocks-2026-12-29).
+  Other inputs, longer sequences, the QSA selection and CUDA have not been compared.
+- **Logits on the real weights.** The [output head](#output-head-snrhead) exists in the code, but has no
+  recorded run.
+- **Text generation.** There is no sampling, feedback of a token or detokenization after the output
+  head.
 - **Confidentiality.** Keeping text and token IDs local does not stop a worker from inferring them
   from activations, and this has not been evaluated. Send only synthetic data.

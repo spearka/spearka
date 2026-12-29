@@ -274,10 +274,10 @@ routed.
 Loading the stages of a block is not running the block. Block 1 also needs its PLE module,
 which runs on the client: it was validated on the real weights on 2026-12-29, with exact
 agreement on [16 tokens](#observed-ple-result). The reference refuses a PLE block that is
-not a linear one, which agrees with the metadata of block 1. The names, dimensions and
-types of the attention and MoE weights of blocks 4 to 39 have not been checked on the real
-shards: the loaders check them, and refuse any difference. Those of blocks 0 to 3 were
-[loaded](#observed-laptopreds-blocks-0-to-3-2026-12-29).
+not a linear one, which agrees with the metadata of block 1. The loaders check the names,
+dimensions and types of the attention and MoE weights, and refuse any difference: those of the
+40 blocks were [loaded](#observed-laptopreds-all-40-main-blocks-2026-12-29) from the real
+shards.
 
 ## Linear attention
 
@@ -576,10 +576,10 @@ The client side and the whole procedure are in the
 `--blocks N --context C` runs the first `N` main blocks, 1 to 40, with linear or full
 attention. Versions 1 and 2 are unchanged, and a process still accepts one version only.
 
-**Status: run on the real weights with four blocks, with exact agreement on one 16-token CPU
-test.** See the [recorded result](#observed-laptopreds-blocks-0-to-3-2026-12-29). The limit was
-then 4 blocks. **The extension to 40 blocks was not compiled or run when this section was
-written.**
+**Status: run on the real weights with 4, then with all 40 main blocks, with exact agreement on
+one 16-token CPU test each.** See the recorded results for
+[4 blocks](#observed-laptopreds-blocks-0-to-3-2026-12-29), when that was the limit, and for
+[40 blocks](#observed-laptopreds-all-40-main-blocks-2026-12-29).
 
 - The version field is 3. The 32-byte header, the operations and the order are those of
   version 2. A block from 40 on, or a position from 4,096 on, is refused in the frame.
@@ -627,8 +627,8 @@ SNBK plan blocks=N linear=N full=N weights_bytes=N states_bytes=N total_bytes=N
   adds 256 MiB for the graphs and the copies made while loading.
 - The worker stops with status 1, without loading a weight, if the total exceeds
   `--memory-limit MIB` or, on the CPU backend, `MemAvailable` of `/proc/meminfo`.
-- **For 40 blocks of the REDS model, expect about 33 GiB.** This is an estimate from the
-  dimensions, not a measurement. To read the exact total without loading, run the worker with
+- **For 40 blocks of the REDS model and a context of 16, the total is 36,182,544,896 bytes**,
+  34,507 MiB rounded up. To read the total without loading, run the worker with
   `--memory-limit 1`: it prints the line, then stops.
 - The weights are private copies in memory, not a mapping shared with another process that uses
   the same files. Each block is loaded one matrix at a time for the experts, and one block at a
@@ -787,7 +787,9 @@ build-snr-reference/snr-block-reference \
 - `--blockN-f32 FILE` writes `l_last-N` in the same way, for any `N` from 1 to 39. Several of
   these options can be given, for the same decodes. The graph is not modified: the callback only
   copies tensors that the graph already names. A block that the model does not have stops the
-  program after the first decode. **Only `N` = 1 and 3 have a recorded run.**
+  program after the first decode. **Only `N` = 1, 3 and 39 have a recorded run.**
+- `--logits-f32 FILE` writes the logits of the same decodes, given by `llama_get_logits_ith()`:
+  see the [output head](#output-head). The other captures do not change.
 - Each output is 16 x 4 x 2048 FP32 values, 524,288 bytes, in the block-0 layout. The
   files are new, of mode 0600, and appear only after every decode succeeded.
 - As in the block-0 mode, everything runs on the CPU and the whole model is read.
@@ -839,6 +841,87 @@ Limits of this result:
 - Both sides share the weights and the GGML kernels, which are therefore not validated.
 - This is no guarantee of confidentiality: the token IDs are not sent, but the worker
   receives activations, from which text might be inferred.
+
+## Output head
+
+The head turns the residual streams after block 39 into logits. It runs on the client only: SNBK
+does not change, and no logit, token ID or text is sent.
+
+**Status: not compiled or run when this section was written.**
+
+It follows the end of the graph in `qwen4exp.cpp`, revision `489b7443`. For the 4 streams `x` of one
+token:
+
+```text
+n      = rms_norm(x) * output_hc_norm          for each stream; there is no output_norm
+low    = silu(output_hc_down n / 4)            256 values, from the 4 streams together
+g      = sigmoid(output_hc_up low)             one gate for each value of each stream
+mixed  = (n0 g0 + n1 g1 + n2 g2 + n3 g3) / 4   2048 values
+logits = P mixed                               P is output.weight, or token_embd.weight
+```
+
+- This is the mixer of a block without its injection weights: nothing is added back to the streams.
+- The reference calls it without a layer number. It therefore never uses the fused operation
+  `ggml_dsv4_hc_pre_gated()` of the blocks, but a separate product and sum. The client does the same.
+- The loader looks for `output.weight` first. **If it is absent, the output is tied**: the token
+  embedding is loaded a second time as `P`. The metadata has no field for this.
+- The MTP blocks have their own mixer, `blk.N.nextn.hc_head_*`, which is not used here.
+
+The client side is in the
+[client README](../../../client/snr/README.md#output-head-snrhead), with the whole procedure.
+
+### Output head package
+
+`snr-hc-export --head OUTPUT SHARD1 [SHARD2 ...]` is the exporter of the
+[hyper-connection packages](#hyper-connection-package), with the same checks of the shards and the
+same private output. Give all the shards, in order: only then is a missing `output.weight` a proof
+that the output is tied. It prints what it found:
+
+```text
+output head: tied=0|1 projection=NAME type=TYPE rows=V
+```
+
+- The package holds the three `output_hc_*` weights, and `output.weight` if the model has it. Names,
+  dimensions, types and bytes do not change.
+- If the output is tied, the embedding is not copied. The package holds its SHA-256, and the client
+  uses its existing [client package](#client-model-package).
+- The metadata are the five model fields of an HC package, `snr.head_package.version` (uint32, 1),
+  `snr.head_package.vocabulary` (uint32), `snr.head_package.tied` (bool) and, only if tied,
+  `snr.head_package.embedding_sha256`.
+- The matrices are F32, BF16 or Q8_0. Another type is refused, and the message gives the type and the
+  dimensions found.
+- Any other `output*` or `token_embd.*` tensor is refused. So are the metadata `prism.hadamard.*` and
+  `general.tensor_extra.*`: with them, or with a `.scale` or `.input_scale` tensor, the reference
+  would not compute a plain product.
+
+The test of the hyper-connection exporter covers this mode too, on synthetic shards.
+
+### Logits from libllama
+
+`snr-block-reference --logits-f32 FILE` writes the logits of the 16 fixture tokens, in the PLE mode
+only. They are those of `llama_get_logits_ith()` after each decode, in the order of the tokens, one
+row of the vocabulary size per token. The graph is not modified, and the other files are the same as
+without the option. The model and the memory needs are those of the
+[PLE reference](#ple-reference-from-the-llamacpp-graph).
+
+### Comparison of the logits
+
+`compare_logits.py REFERENCE CANDIDATE` needs only the Python standard library. It expects 16 rows of
+248,320 values, unless `--rows` and `--vocabulary` say otherwise. For each row, it prints the errors,
+whether the largest logit has the same index, and the margin between the two largest reference
+logits. It never prints an index. As for `compare_block.py`, a limit needs a `--reason`, and status 3
+means that no limit was given. With a limit, every row must also have the same index.
+
+- **Start with `--max-abs 0`.** Both sides start from the same 524,288 bytes, whose agreement was
+  [recorded](#observed-laptopreds-all-40-main-blocks-2026-12-29), and run the same GGML revision, on
+  one row at a time, with 2 threads. No other difference is expected than that of the two CPUs and
+  of their C library, whose exponential GGML uses in the sigmoid.
+- If the result is not 0, first check that `block39-reference.f32` and `block39.f32` are identical.
+  Then run `snr-head-verify` where the reference ran, on the same input. If that output is exact, the
+  graph is right, and the difference between the outputs of the two machines is the limit to give.
+  If it is not, the graph or the setup differs: do not raise the limit.
+- **An error below half the margin cannot change the index** of that row. This is what greedy
+  decoding needs, but it is not a proof that the graph is right.
 
 ## Observed laptop–REDS dataflow, 2026-12-28
 
@@ -1058,6 +1141,64 @@ Limits of this result:
 - **The QSA selection did not drop any token.** The first 2,051 tokens are all selected, so
   the pruning remains untested on the real model.
 - Only blocks 0 to 3 are covered: neither the other blocks nor the logits were validated.
+- Both sides share the weights and the GGML kernels, which are therefore not validated.
+- This is not cryptographic confidentiality: the worker receives the activations in
+  clear.
+
+## Observed laptop–REDS all 40 main blocks, 2026-12-29
+
+The 40 main blocks, with the PLE of block 1, split between the laptop and REDS, give exactly
+the streams of the original llama.cpp graph after block 39, for the 16 synthetic fixture
+tokens. The commands are in the
+[client README](../../../client/snr/README.md#all-main-blocks).
+
+| Side | Setup |
+|---|---|
+| Candidate | SPEARKA commit `62df9684`: hyper-connections and PLE on the laptop, attention and MoE of the 40 blocks in the REDS worker, CPU backend, SNBK version 3 with 40 blocks and a context of 16; unit invocation `c7240896f46043d7b71486598b5034a8`, exit status 0 |
+| Worker | `snr-block-server`, SHA-256 `b118339713b481f035af13760649e80c3df055e942d696a237036711319fbc47`, `--memory-limit 40000` |
+| Reference | `snr-block-reference --block39-f32`, SHA-256 `bd75de607b324a07a89ce6914688654c6992f72cb57382100459395a21ba8e89`, original llama.cpp pinned at revision `489b7443`, CPU, 2 threads: tensor `l_last-39`; unit invocation `214fc9b603fe4e3b84f001cdeb146520`, exit status 0 |
+
+The hyper-connection packages of blocks 4 to 39 were exported and copied to the laptop. The 36
+digests were verified there; the SHA-256 of their manifest is
+`b93ec8390f80aaeb326316a5c9ad4bfa9c48b07afcfdadd65f69c357c166dee1`.
+
+Memory plan printed by the worker for the real shards:
+
+| Field | Value |
+|---|---|
+| Blocks | 40: 30 linear, 10 with full attention |
+| `weights_bytes` | 35,840,709,120 |
+| `states_bytes` | 73,400,320 |
+| `total_bytes` | 36,182,544,896, or 34,507 MiB rounded up |
+
+With `--memory-limit 1`, the worker stopped with status 1 before loading any weight.
+
+Numerical result:
+
+- Each output has 16 x 4 x 2048 FP32 values, 524,288 bytes, and mode 0600. Both have the
+  SHA-256 `a7293c04e3a7eb93b525062ad9b6546bf22768c740dea429eef28d88a45586cd`.
+- `compare_block.py` and `cmp` exited with status 0: maximum absolute error 0, RMS 0,
+  normalized error 0, `differing=0`.
+- The targeted builds of the block server, the protocol, linear, full-attention, MoE and HC
+  export tests, the block client, the HC test and the reference succeeded. CTest: 6/6 passed on
+  the server side, 2.06 s, and 2/2 on the client side, 16.98 s.
+
+Timing of the candidate, for one cold run of 16 tokens:
+
+| Step | p50 | p95 | Total |
+|---|---|---|---|
+| Row, 40 blocks and the PLE | 889.996 ms | 942.727 ms | 14306.6 ms |
+
+The SNBK hello took 9941.91 ms. Excluding it, 10,526,720 bytes went in each direction.
+
+Limits of this result:
+
+- **One cold run of one 16-token sequence, on CPU.** It is not a benchmark, and guarantees
+  nothing for other inputs or CPUs. CUDA was not tested.
+- **The QSA selection did not drop any token**, as for four blocks: pruning needs more than
+  2,051 tokens, and remains untested on the real model.
+- The streams after block 39 are not logits: this run covers neither the
+  [output head](#output-head) nor the generation of text.
 - Both sides share the weights and the GGML kernels, which are therefore not validated.
 - This is not cryptographic confidentiality: the worker receives the activations in
   clear.

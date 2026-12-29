@@ -90,6 +90,22 @@ if(SNR_TOKENIZER_ROOT)
     BUILD_RPATH "${SNR_TOKENIZER_ROOT}/build/bin")
   target_link_libraries(snr-ple-verify PRIVATE snr_ple)
 
+  # The output head, on the same GGML.
+  add_library(snrhead STATIC EXCLUDE_FROM_ALL head.cpp)
+  target_compile_features(snrhead PUBLIC cxx_std_20)
+  target_compile_options(snrhead PRIVATE -Wall -Wextra)
+  target_include_directories(snrhead PUBLIC
+    "${CMAKE_CURRENT_LIST_DIR}/../../include" "${SNR_TOKENIZER_ROOT}/ggml/include")
+  target_link_libraries(snrhead PUBLIC snrffnprotocol ${SNR_TOKENIZER_GGML_CPU_LIBRARY}
+    ${SNR_TOKENIZER_GGML_LIBRARY})
+
+  add_executable(snr-head-verify EXCLUDE_FROM_ALL head_verify.cpp)
+  target_compile_options(snr-head-verify PRIVATE -Wall -Wextra)
+  target_link_options(snr-head-verify PRIVATE -Wl,--disable-new-dtags)
+  set_target_properties(snr-head-verify PROPERTIES
+    BUILD_RPATH "${SNR_TOKENIZER_ROOT}/build/bin")
+  target_link_libraries(snr-head-verify PRIVATE snrhead)
+
   # Built on request only, like the block worker it talks to.
   add_executable(snr-block-client EXCLUDE_FROM_ALL block_client.cpp)
   target_compile_options(snr-block-client PRIVATE -Wall -Wextra)
@@ -126,5 +142,14 @@ if(SNR_TOKENIZER_ROOT)
     target_link_libraries(snr-ple-test PRIVATE snr_ple)
     add_test(NAME snr_ple COMMAND snr-ple-test)
     set_tests_properties(snr_ple PROPERTIES TIMEOUT 60)
+    add_executable(snr-head-test EXCLUDE_FROM_ALL tests/head_test.cpp)
+    target_compile_options(snr-head-test PRIVATE -Wall -Wextra)
+    target_link_options(snr-head-test PRIVATE -Wl,--disable-new-dtags)
+    set_target_properties(snr-head-test PROPERTIES
+      BUILD_RPATH "${SNR_TOKENIZER_ROOT}/build/bin")
+    target_link_libraries(snr-head-test PRIVATE snrhead)
+    add_dependencies(snr-head-test snr-head-verify)
+    add_test(NAME snr_head COMMAND snr-head-test "$<TARGET_FILE:snr-head-verify>")
+    set_tests_properties(snr_head PROPERTIES TIMEOUT 60)
   endif()
 endif()

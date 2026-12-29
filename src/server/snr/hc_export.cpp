@@ -1,10 +1,15 @@
 /* SPDX-License-Identifier: Apache-2.0 */
 /* Copyright (c) 2026 REDS Institute (HEIG-VD), Author: daniel.rossier@heig-vd.ch */
-/* Export the hyper-connection weights of one block as the package read by client/snr/hc.cpp. */
+/*
+ * Export the hyper-connection weights of one block as the package read by client/snr/hc.cpp, or
+ * those of the output head as the package read by client/snr/head.cpp.
+ */
 
 #include <common/sp_core.h>
 #include <common/sp_app.h>
+#include <common/sp_hash.h>
 #include <client/snr/hc.h>
+#include <client/snr/head.h>
 
 #include <ggml.h>
 #include <gguf.h>
@@ -20,7 +25,7 @@
 
 constexpr uint64_t max_package = 64 * 1024 * 1024;
 
-/* Two modules of at most five weights. */
+/* Two modules of at most five weights. The head has three, its projection and the embedding. */
 
 constexpr size_t max_weights = 10;
 
@@ -35,6 +40,17 @@ constexpr const char *key_eps = "qwen4exp.attention.layer_norm_rms_epsilon";
 static const char *const hc_modules[] = {"attn", "ffn"};
 static const char *const hc_parts[] = {"norm", "up", "down_inject", "down", "inject"};
 
+/* The output head has one module, without injection. */
+
+static const char *const head_parts[] = {"norm", "up", "down"};
+
+constexpr const char *output_name = "output.weight";
+constexpr const char *embedding_name = "token_embd.weight";
+
+/* Metadata with which the reference changes the input of some matrix products. */
+
+static const char *const transform_keys[] = {"prism.hadamard.", "general.tensor_extra."};
+
 /** @brief Read-only file mapping of one selected tensor. */
 
 struct WeightMapping {
@@ -42,10 +58,22 @@ struct WeightMapping {
 	size_t size;
 };
 
+/** @brief The token embedding, which is also the output projection if the model has no other. */
+
+struct Embedding {
+	const uint8_t *data;
+	ggml_type type;
+	int64_t rows;
+	uint64_t bytes;
+};
+
 /** @brief The package being built. Its tensor data stays in the mappings. */
 
 struct HcExport {
 	gguf_context *package;
+	bool head;
+	int64_t output_rows;
+	Embedding embedding;
 	uint32_t layer;
 	char prefix[GGML_MAX_NAME];
 	uint32_t blocks;
@@ -157,6 +185,11 @@ static int hc_export_metadata(HcExport *self, const gguf_context *meta)
 		return SP_RAISE_INT(&ValueError, "invalid RMSNorm epsilon");
 	gguf_set_val_f32(self->package, key_eps, eps);
 
+	if (self->head) {
+		gguf_set_val_u32(self->package, "snr.head_package.version", 1);
+		return 0;
+	}
+
 	/* Block 0 keeps version 1, which existing clients read. */
 
 	gguf_set_val_u32(self->package, "snr.hc_package.version", self->layer ? 2 : 1);
@@ -247,11 +280,33 @@ static int hc_export_split(HcExport *self, const gguf_context *meta, int index, 
 	return 0;
 }
 
-/** @brief Gives the part of an HC weight of the block, or NULL if the client does not know it. */
+/** @brief Tells whether a tensor belongs to what is exported, known or not. */
+
+static bool hc_export_selects(const HcExport *self, const char *name)
+{
+	/* The names of the head include its scales, which the client does not support. */
+
+	if (self->head && !strncmp(name, "token_embd.", strlen("token_embd.")))
+		return true;
+
+	return !strncmp(name, self->prefix, strlen(self->prefix));
+}
+
+/** @brief Gives the part of an HC or head weight, or NULL if the client does not know it. */
 
 static const char *hc_export_part(const HcExport *self, const char *name)
 {
 	char known[GGML_MAX_NAME];
+
+	if (self->head) {
+		for (const char *part : head_parts) {
+			snprintf(known, sizeof(known), "output_hc_%s.weight", part);
+			if (!strcmp(name, known))
+				return part;
+		}
+
+		return strcmp(name, output_name) && strcmp(name, embedding_name) ? NULL : "projection";
+	}
 
 	for (const char *module : hc_modules) {
 		for (const char *part : hc_parts) {
@@ -286,6 +341,11 @@ static bool hc_export_matches(const HcExport *self, const char *part, const ggml
 		output = self->rank + self->streams;
 	} else if (!strcmp(part, "down")) {
 		output = self->rank;
+	} else if (!strcmp(part, "projection")) {
+		input = self->hidden;
+		output = tensor->ne[1];
+		if (output > snr::head::max_vocabulary)
+			return false;
 	} else {
 		output = self->streams;
 	}
@@ -311,14 +371,19 @@ static int hc_export_weight(HcExport *self, FILE *file, uint64_t file_size,
 	const uint8_t *values;
 	WeightMapping *mapping;
 	uint64_t data, offset, bytes, start, delta, page;
+	bool embedding;
 
 	part = hc_export_part(self, name);
 	if (!part)
 		return SP_RAISE_INT(&ValueError, "unknown HC tensor: %s", name);
-	if (gguf_find_tensor(self->package, name) >= 0)
+	embedding = !strcmp(name, embedding_name);
+	if (gguf_find_tensor(self->package, name) >= 0 || (embedding && self->embedding.data))
 		return SP_RAISE_INT(&ValueError, "duplicate HC tensor: %s", name);
 	if (!tensor || !hc_export_matches(self, part, tensor))
-		return SP_RAISE_INT(&ValueError, "HC weight shape/type mismatch: %s", name);
+		return SP_RAISE_INT(&ValueError, "HC weight shape/type mismatch: %s (%s, %lld x %lld)", name,
+				    tensor ? ggml_type_name(tensor->type) : "no descriptor",
+				    static_cast<long long>(tensor ? tensor->ne[0] : 0),
+				    static_cast<long long>(tensor ? tensor->ne[1] : 0));
 
 	data = gguf_get_data_offset(meta);
 	offset = gguf_get_tensor_offset(meta, id);
@@ -346,9 +411,19 @@ static int hc_export_weight(HcExport *self, FILE *file, uint64_t file_size,
 	self->count++;
 
 	values = static_cast<const uint8_t *>(mapping->base) + delta;
+
+	/* Only the last shard tells whether the output is tied: until then, read no embedding. */
+
+	if (embedding) {
+		self->embedding = {values, tensor->type, tensor->ne[1], bytes};
+		return 0;
+	}
+
 	if (!ggml_validate_row_data(tensor->type, values, bytes))
 		return SP_RAISE_INT(&ValueError, "invalid values in %s", name);
 
+	if (!strcmp(name, output_name))
+		self->output_rows = tensor->ne[1];
 	gguf_add_tensor(self->package, tensor);
 	gguf_set_tensor_data(self->package, name, values);
 	self->bytes += GGML_PAD(bytes, gguf_get_alignment(self->package));
@@ -357,7 +432,28 @@ static int hc_export_weight(HcExport *self, FILE *file, uint64_t file_size,
 }
 
 /**
- * @brief Checks one opened shard and adds its HC weights of the block to the package.
+ * @brief Refuses a head whose matrix products are not plain ones in the reference.
+ * @return 0 on success, -1 with pending error.
+ * @exception ValueError if the model has such metadata.
+ */
+
+static int hc_export_plain_products(const gguf_context *meta)
+{
+	const char *key;
+	int64_t id;
+
+	for (id = 0; id < gguf_get_n_kv(meta); id++) {
+		key = gguf_get_key(meta, id);
+		for (const char *transform : transform_keys)
+			if (!strncmp(key, transform, strlen(transform)))
+				return SP_RAISE_INT(&ValueError, "unsupported metadata for the head: %s", key);
+	}
+
+	return 0;
+}
+
+/**
+ * @brief Checks one opened shard and adds its selected weights to the package.
  * @return 0 on success, -1 with pending error.
  * @exception ValueError if the shard does not belong to a compatible model.
  * @exception OSError if a weight cannot be mapped.
@@ -375,10 +471,12 @@ static int hc_export_tensors(HcExport *self, FILE *file, uint64_t file_size,
 		return -1;
 	if ((index ? hc_export_same_metadata(self, meta) : hc_export_metadata(self, meta)) < 0)
 		return -1;
+	if (self->head && hc_export_plain_products(meta) < 0)
+		return -1;
 
 	for (id = 0; id < gguf_get_n_tensors(meta); id++) {
 		name = gguf_get_tensor_name(meta, id);
-		if (strncmp(name, self->prefix, strlen(self->prefix)))
+		if (!hc_export_selects(self, name))
 			continue;
 		if (hc_export_weight(self, file, file_size, meta, id,
 				     ggml_get_tensor(ctx, name)) < 0)
@@ -477,6 +575,55 @@ static int hc_export_complete(const HcExport *self)
 }
 
 /**
+ * @brief Checks that the head is complete, and records where its projection is.
+ *
+ * As in the reference loader, a model without output.weight uses its token embedding. The client
+ * already has it in its own package: only its digest is written.
+ *
+ * @return 0 on success, -1 with pending error.
+ * @exception ValueError if a shard tensor or a weight is missing or invalid.
+ */
+
+static int hc_export_complete_head(HcExport *self)
+{
+	const Embedding &embedding = self->embedding;
+	const int64_t output = gguf_find_tensor(self->package, output_name);
+	char name[GGML_MAX_NAME];
+	int64_t rows;
+
+	if (self->total != self->declared)
+		return SP_RAISE_INT(&ValueError, "incomplete GGUF split");
+
+	for (const char *part : head_parts) {
+		snprintf(name, sizeof(name), "output_hc_%s.weight", part);
+		if (gguf_find_tensor(self->package, name) < 0)
+			return SP_RAISE_INT(&ValueError, "missing HC weight: %s", name);
+	}
+	if (!embedding.data)
+		return SP_RAISE_INT(&ValueError, "missing HC weight: %s", embedding_name);
+
+	rows = output < 0 ? embedding.rows : self->output_rows;
+	if (rows != embedding.rows)
+		return SP_RAISE_INT(&ValueError, "the output and the embedding have different vocabularies");
+
+	gguf_set_val_u32(self->package, "snr.head_package.vocabulary", static_cast<uint32_t>(rows));
+	gguf_set_val_bool(self->package, "snr.head_package.tied", output < 0);
+	if (output < 0) {
+		if (!ggml_validate_row_data(embedding.type, embedding.data, embedding.bytes))
+			return SP_RAISE_INT(&ValueError, "invalid values in %s", embedding_name);
+		gguf_set_val_str(self->package, "snr.head_package.embedding_sha256",
+				 sp_sha256_hex_bytes(embedding.data, embedding.bytes));
+	}
+
+	fprintf(stderr, "output head: tied=%d projection=%s type=%s rows=%lld\n", output < 0,
+		output < 0 ? embedding_name : output_name,
+		ggml_type_name(output < 0 ? embedding.type : gguf_get_tensor_type(self->package, output)),
+		static_cast<long long>(rows));
+
+	return 0;
+}
+
+/**
  * @brief Writes a private file atomically without overwriting an existing package.
  * @return 0 on success, -1 with pending OSError on failure.
  */
@@ -513,20 +660,25 @@ static int hc_export_write(const gguf_context *package, const char *path)
 }
 
 /**
- * @brief Exports the HC weights of one block of the ordered shards.
+ * @brief Exports the HC weights of one block, or the output head, of the ordered shards.
+ * @param head   Export the head; the layer is then 0 and not used.
  * @return 0 on success, -1 with pending error.
  * @exception ValueError for an incompatible or incomplete model, or a layer it does not have.
  * @exception OSError for unreadable shards or an unwritable destination.
  */
 
-static int hc_export(uint32_t layer, const char *output, char **shards, int count)
+static int hc_export(bool head, uint32_t layer, const char *output, char **shards, int count)
 {
 	HcExport self = {};
 	size_t w;
 	int i, rc = 0;
 
+	self.head = head;
 	self.layer = layer;
-	snprintf(self.prefix, sizeof(self.prefix), "blk.%u.hc_", layer);
+	if (head)
+		snprintf(self.prefix, sizeof(self.prefix), "output");
+	else
+		snprintf(self.prefix, sizeof(self.prefix), "blk.%u.hc_", layer);
 
 	self.package = gguf_init_empty();
 	if (!self.package)
@@ -535,10 +687,13 @@ static int hc_export(uint32_t layer, const char *output, char **shards, int coun
 	for (i = 0; !rc && i < count; i++)
 		rc = hc_export_shard(&self, shards[i], i, count);
 	if (!rc)
-		rc = hc_export_complete(&self);
+		rc = head ? hc_export_complete_head(&self) : hc_export_complete(&self);
 	if (!rc)
 		rc = hc_export_write(self.package, output);
-	if (!rc)
+	if (!rc && head)
+		fprintf(stderr, "exported %lld head tensors\n",
+			static_cast<long long>(gguf_get_n_tensors(self.package)));
+	else if (!rc)
 		fprintf(stderr, "exported %zu block-%u HC tensors\n", self.count, layer);
 
 	for (w = 0; w < self.count; w++)
@@ -558,24 +713,28 @@ static bool hc_export_number(const char *text, uint32_t *value)
 	return result.ec == std::errc() && result.ptr == end;
 }
 
-/** @brief Exports an HC weight package from the exact ordered shards. */
+/** @brief Exports an HC or head weight package from the exact ordered shards. */
 
 SP_PROGRAM int main(int argc, char **argv)
 {
 	uint32_t layer = 0;
-	bool valid = true;
+	bool valid = true, head = false;
 
 	sp_init();
 	if (argc > 2 && !strcmp(argv[1], "--layer")) {
 		valid = hc_export_number(argv[2], &layer);
 		argc -= 2;
 		argv += 2;
+	} else if (argc > 1 && !strcmp(argv[1], "--head")) {
+		head = true;
+		argc--;
+		argv++;
 	}
 	if (!valid || argc < 3 || argc > 34) {
-		fprintf(stderr, "usage: snr-hc-export [--layer N] OUTPUT SHARD1 [SHARD2 ...]\n");
+		fprintf(stderr, "usage: snr-hc-export [--layer N | --head] OUTPUT SHARD1 [SHARD2 ...]\n");
 		return 1;
 	}
-	if (hc_export(layer, argv[1], argv + 2, argc - 2) < 0) {
+	if (hc_export(head, layer, argv[1], argv + 2, argc - 2) < 0) {
 		fprintf(stderr, "SNR: %s\n", sp_err_format());
 		return 1;
 	}

@@ -1,6 +1,9 @@
 /* SPDX-License-Identifier: Apache-2.0 */
 /* Copyright (c) 2026 REDS Institute (HEIG-VD), Author: daniel.rossier@heig-vd.ch */
-/* Reference for the main blocks and for the PLE of block 1, captured in the llama.cpp graph. */
+/*
+ * Reference for the main blocks and for the PLE of block 1, captured in the llama.cpp graph, and
+ * for the logits, given by libllama.
+ */
 
 #include <common/sp_core.h>
 #include <common/sp_app.h>
@@ -50,6 +53,7 @@ struct Options {
 	const char *ple_before = NULL;
 	const char *ple_after = NULL;
 	const char *blocks[captured_blocks] = {};
+	const char *logits = NULL;
 	int threads = 4;
 };
 
@@ -130,6 +134,23 @@ public:
 	 */
 
 	int run_token(int32_t token, size_t position, floats *after, floats *residual);
+
+	/** @brief Gives the number of logits of one token. */
+
+	size_t vocabulary(void) const;
+
+	/**
+	 * @brief Appends the logits of the token that run_token() has just decoded.
+	 *
+	 * They come from the public API, not from the evaluation callback.
+	 *
+	 * @param position  Position of this token, for the error messages.
+	 * @param logits    Receives vocabulary() more values.
+	 * @return 0, or -1 with pending error.
+	 * @exception RuntimeError if libllama has no logits, or one is not finite.
+	 */
+
+	int take_logits(size_t position, floats *logits);
 };
 
 /** @brief Gives the name of the residual streams after a block. */
@@ -442,6 +463,30 @@ int ReferenceModel::run_token(int32_t token, size_t position, floats *after, flo
 	return 0;
 }
 
+size_t ReferenceModel::vocabulary(void) const
+{
+	return static_cast<size_t>(llama_vocab_n_tokens(llama_model_get_vocab(model)));
+}
+
+int ReferenceModel::take_logits(size_t position, floats *logits)
+{
+	/* The batch has a single entry, and decode() asked for its output. */
+
+	const float *values = llama_get_logits_ith(context, 0);
+	const size_t count = vocabulary();
+	size_t i;
+
+	if (!values || !count)
+		return SP_RAISE_INT(&RuntimeError, "libllama has no logits for input %zu", position);
+	for (i = 0; i < count; i++)
+		if (!std::isfinite(values[i]))
+			return SP_RAISE_INT(&RuntimeError, "non-finite logits for input %zu", position);
+
+	logits->insert(logits->end(), values, values + count);
+
+	return 0;
+}
+
 /**
  * @brief Reads all the native FP32 embeddings.
  * @return 0, or -1 with pending error.
@@ -554,6 +599,9 @@ static int parse_options(int argc, char **argv, Options *opts)
 		} else if (block_option(argv[i])) {
 			opts->blocks[block_option(argv[i])] = value;
 			later = true;
+		} else if (!strcmp(argv[i], "--logits-f32")) {
+			opts->logits = value;
+			later = true;
 		} else if (!strcmp(argv[i], "--threads")) {
 			if (strlen(value) != 1 || value[0] < '1' || value[0] > '0' + max_threads)
 				return SP_RAISE_INT(&ValueError, "--threads must be 1 to %d", max_threads);
@@ -649,18 +697,18 @@ static int save_all(const std::vector<Output> &outputs)
 /**
  * @brief Runs the fixture tokens in order, then publishes the streams around the PLE module.
  *
- * It also publishes the streams after the blocks that the options ask for, from the same
- * decodes.
+ * It also publishes the streams after the blocks that the options ask for, and the logits, from
+ * the same decodes.
  *
  * @return 0, or -1 with pending error and no output.
  */
 
 static int run_ple_reference(const Options &opts, ReferenceModel *reference)
 {
-	floats after, residual[captured_blocks];
+	floats after, residual[captured_blocks], logits;
 	std::vector<Output> outputs = {{opts.ple_before, &residual[0]}, {opts.ple_after, &after}};
 	std::string names = "ple-1";
-	size_t i;
+	size_t i, captures;
 
 	for (i = 1; i < captured_blocks; i++) {
 		if (!opts.blocks[i])
@@ -668,6 +716,9 @@ static int run_ple_reference(const Options &opts, ReferenceModel *reference)
 		outputs.push_back({opts.blocks[i], &residual[i]});
 		names += "," + residual_name(i);
 	}
+	captures = outputs.size();
+	if (opts.logits)
+		outputs.push_back({opts.logits, &logits});
 
 	for (const Output &output : outputs)
 		if (check_output(output.path) < 0)
@@ -675,16 +726,22 @@ static int run_ple_reference(const Options &opts, ReferenceModel *reference)
 	if (reference->create(opts) < 0)
 		return -1;
 
-	for (i = 0; i < snr::ple_fixture::count; i++)
+	for (i = 0; i < snr::ple_fixture::count; i++) {
 		if (reference->run_token(snr::ple_fixture::tokens[i], i, &after, residual) < 0)
 			return -1;
+		if (opts.logits && reference->take_logits(i, &logits) < 0)
+			return -1;
+	}
 
 	if (save_all(outputs) < 0)
 		return -1;
 
 	fprintf(stderr, "SNR reference tensor=%s tokens=%zu shape=%zux%zu threads=%d backend=cpu "
 		"llama=%s bytes=%zux%zu\n", names.c_str(), snr::ple_fixture::count, hidden, streams,
-		opts.threads, llama_version(), outputs.size(), after.size() * sizeof(float));
+		opts.threads, llama_version(), captures, after.size() * sizeof(float));
+	if (opts.logits)
+		fprintf(stderr, "SNR reference logits tokens=%zu vocabulary=%zu bytes=%zu\n",
+			snr::ple_fixture::count, reference->vocabulary(), logits.size() * sizeof(float));
 
 	return 0;
 }
@@ -702,7 +759,8 @@ SP_PROGRAM int main(int argc, char **argv)
 		printf("snr-block-reference --model FIRST_SHARD --input-f32 FILE --output-f32 FILE "
 		       "[--threads 1..%d]\n"
 		       "snr-block-reference --model FIRST_SHARD --ple-before-f32 FILE "
-		       "--ple-after-f32 FILE [--blockN-f32 FILE ...] [--threads 1..%d]\n"
+		       "--ple-after-f32 FILE [--blockN-f32 FILE ...] [--logits-f32 FILE] "
+		       "[--threads 1..%d]\n"
 		       "N is a main block, 1 to %zu.\n",
 		       max_threads, max_threads, captured_blocks - 1);
 		return 0;
