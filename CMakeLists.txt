@@ -70,6 +70,12 @@ if(SPEARKA_BUILD_TESTS)
   if(PYTHON3_PROGRAM)
     add_test(NAME checkout_migration
       COMMAND ${PYTHON3_PROGRAM} ${CMAKE_CURRENT_SOURCE_DIR}/src/client/tests/test_checkout_migration.py)
+
+    # The operator's terminal across a deployment, on a pseudo-terminal, with a
+    # docker of fixture.
+    add_test(NAME launcher_terminal
+      COMMAND ${PYTHON3_PROGRAM} ${CMAKE_CURRENT_SOURCE_DIR}/src/client/tests/test_launcher_terminal.py
+              ${CMAKE_CURRENT_SOURCE_DIR})
   endif()
 
   # The standalone maintenance validator: its PASS, FAIL, SKIP and timeout

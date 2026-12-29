@@ -84,7 +84,30 @@ echo
 
 RC="$(mktemp)"
 
-cat > "$RC" <<'RC'
+# The launcher names its terminal. The spearka-chat open in it is noted under
+# that name in the state directory, and opened again when the launcher comes
+# back after a deployment. Nothing else that ran in the shell is.
+
+RECORD=""
+RESUME=()
+if [[ ${SPEARKA_TERMINAL:-} =~ ^[A-Za-z0-9]+$ ]]; then
+    RECORD="${SPEARKA_STATE_DIR:-/state}/terminals/$SPEARKA_TERMINAL"
+fi
+
+if [ "${SPEARKA_TERMINAL_RESUME:-}" = 1 ]; then
+    if [ -n "$RECORD" ] && [ -r "$RECORD" ]; then
+        mapfile -d '' -t RESUME < "$RECORD"
+        rm -f "$RECORD"
+    else
+        echo "This is a new shell: what ran in the former one is not restored."
+        echo
+    fi
+fi
+unset SPEARKA_TERMINAL_RESUME
+
+printf '__spearka_record=%q\n' "$RECORD" > "$RC"
+
+cat >> "$RC" <<'RC'
 __spearka_branch() {
     local branch
 
@@ -107,6 +130,36 @@ if [ $$ = 1 ]; then
     trap '__spearka_connect_stop; exit 143' TERM
     trap __spearka_connect_stop EXIT
 fi
+
+# Only an interactive session is noted, not a command such as "corpus" nor a
+# recording. At the prompt none is open any more, however it ended.
+
+if [ -n "$__spearka_record" ]; then
+    PROMPT_COMMAND='rm -f "$__spearka_record"'
+
+    spearka-chat() {
+        local noted=1
+
+        [ -t 0 ] && [ -t 1 ] || noted=0
+        case "${1:--}" in -*) ;; *) noted=0 ;; esac
+        case " $* " in *" --record "*|*" --replay "*|*" --help "*|*" -h "*) noted=0 ;; esac
+
+        if [ "$noted" = 1 ]; then
+            mkdir -p "${__spearka_record%/*}" && printf '%s\0' "$PWD" "$@" > "$__spearka_record"
+        fi
+
+        command spearka-chat "$@"
+    }
+fi
 RC
+
+if [ ${#RESUME[@]} -gt 0 ]; then
+    {
+        echo 'echo "Resuming spearka-chat."'
+        printf 'cd -- %q && spearka-chat' "${RESUME[0]}"
+        [ ${#RESUME[@]} = 1 ] || printf ' %q' "${RESUME[@]:1}"
+        echo
+    } >> "$RC"
+fi
 
 exec bash --rcfile "$RC" -i

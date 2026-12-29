@@ -582,6 +582,9 @@ alone.
        workspace, on every turn but a normative one.
    * - ``history-adhoc-<tag>.json`` · ``history-archive.jsonl``
      - Conversation transcripts, one per corpus, and their archive.
+   * - ``terminals/``
+     - The ``spearka-chat`` open in the shell of each terminal, to open it again
+       after a deployment (:ref:`terminal_continuity`).
    * - ``memories-adhoc-<tag>.md`` · ``….md.metadata.json``
      - Legacy remembered notes and their metadata.  Not shown to a turn;
        their content reaches one only once migrated into workspace knowledge.

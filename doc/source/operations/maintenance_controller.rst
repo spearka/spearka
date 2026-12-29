@@ -106,11 +106,11 @@ While a turn runs it does nothing, and looks again a minute later
 Once the operator has turned it on, it also stops and replaces the SPEARKA
 container that is open in a terminal, without asking. It is one the checks of a
 manual deployment identify and accept; beside a bridge of the host there may be
-several (:ref:`several_containers`). The attached terminal is
-closed, the new container starts in the background, and the sessions of the
-bridge are resumed. ``spearka --attach`` joins the new container. What ran in
-the closed terminal, such as a shell and its jobs, is not guaranteed to be
-resumed.
+several (:ref:`several_containers`). The new container starts in the background,
+and the sessions of the bridge are resumed. The launcher of an open terminal
+waits and goes on with the new version (:ref:`terminal_continuity`);
+``spearka --attach`` joins the new container from another one. The jobs of a
+shell are not resumed.
 
 The standalone fixture covers finding, accepting and replacing such a container
 with a simulated Docker. The proof on a real terminal is a supervised
@@ -401,8 +401,69 @@ What it does
 
 A session resumed gets a new identifier, printed beside the former one. A
 session is not continued when the bridge now gives other permission flags. A
-chat opened by hand in the container is not started again; its stored
-conversation is loaded the next time one is opened there.
+chat opened by hand in the container is not started again by the controller, but
+by the launcher of its terminal, as follows.
+
+.. _terminal_continuity:
+
+The terminal SPEARKA is open in
+-------------------------------
+
+``spearka`` stays in the foreground of its terminal while the container runs. When
+a deployment stops that container, it says so and waits, then goes on in the same
+terminal::
+
+    spearka: SPEARKA is being updated to 1de45a1e0000. Waiting to resume in this terminal (Ctrl-C stops waiting)...
+    spearka: SPEARKA is updated.
+    spearka: resuming in container 0123456789ab.
+
+It does so on one condition: a journal of the controller, in
+``~/.local/state/spearka-maintenance``, names the full identifier of that container
+and is on a step that stops it, or just after. No container can write there. After
+``exit``, Ctrl-D, a crash or a refusal, ``spearka`` ends with the status it had.
+
+What is opened again:
+
+* ``spearka -- OPTIONS``, a ``spearka-chat`` started at once: the same command, with
+  the same options;
+* ``spearka``, then ``spearka-chat`` typed in the shell: a new shell, in which
+  ``spearka-chat`` is opened with the options and in the directory it had. The
+  shell notes them in ``terminals/`` of the state directory while the chat is in
+  the foreground;
+* ``spearka`` at its prompt, or running anything else: a new shell only, which says
+  that what ran in the former one is not restored;
+* ``spearka --attach``, with the shell or ``spearka-chat``: the same.
+
+``spearka-chat`` loads its stored conversation, as at any start. One opened with
+``--fresh`` was never stored, and starts empty again. What was typed in the prompt
+and not sent is lost, and what is typed during the wait is dropped. No message is
+sent again.
+
+Where it is opened depends on the bridge. Beside a bridge of the host, the launcher
+starts again with its own arguments, in a new container. Without one, the controller
+accepts a single container (:ref:`several_containers`): the terminal joins the one
+the controller started. That one must have the current directory, from the same
+place on the host. A terminal started with ``--image``, ``--mount``,
+``--import-file``, ``--toolchains`` or ``--corpus`` is not resumed there, nor one
+whose ``--host-session`` it lacks: the launcher says so and ends.
+
+The wait ends without resuming when the controller dies or leaves its rollback
+unfinished, on Ctrl-C, and after 30 minutes (``SPEARKA_DEPLOY_WAIT``, in seconds).
+After a rollback that succeeded, the terminal goes on with the former version.
+Nothing is tried twice: another resumption needs another deployment that stops the
+container then in use.
+
+A session of the bridge, a launch without a terminal, ``--record``, ``--replay`` and a
+command such as ``corpus`` are never resumed this way.
+
+The launcher that runs is the one that waits: a terminal opened before this version
+closes as it did. A copy of the launcher, in ``~/.local/bin`` or in a project, has to
+be renewed first (``spearka --install``, ``spearka-init --refresh``). Without a
+checkout bound in the container, the shell is the one of the image.
+
+``test_launcher_terminal.py`` covers this on a pseudo-terminal, with a simulated
+docker, controller and ``spearka-chat``. It does not show how a real docker ends a
+terminal: watch the first deployment.
 
 .. _running_turns:
 
@@ -516,8 +577,8 @@ containers, terminals included. Each must bind the checkout and the state
 directory, and have no label of another project. The plan, the journal and the
 authorization hold their full identifiers. Each one that still runs is checked
 again, told, then stopped, the background container last. One background
-container is started in their place, also by a rollback; the other terminals are
-not opened again. If one of them does not stop, those that still run are left as
+container is started in their place, also by a rollback; the launcher of each
+terminal opens its own again (:ref:`terminal_continuity`). If one of them does not stop, those that still run are left as
 they are.
 
 A container that is not in the plan is never stopped: when it uses the

@@ -332,6 +332,7 @@ MOUNTS=()
 IMPORT_FILES=()
 TOOLCHAINS=()
 ARGS=()
+ORIGINAL_ARGS=("$@")
 
 usage() { sed -n '2,110p' "$0" | sed 's/^# \{0,1\}//'; exit "${1:-0}"; }
 die() { flush_notices; echo "spearka: $*" >&2; exit 1; }
@@ -388,6 +389,18 @@ while [ $# -gt 0 ]; do
         *)          ARGS+=("$1"); shift ;;
     esac
 done
+
+# The options only a container of this very run has.
+
+RUN_OPTIONS=$((IMAGE_EXPLICIT + ${#MOUNTS[@]} + ${#IMPORT_FILES[@]} + ${#TOOLCHAINS[@]}))
+
+# Set by terminal_relaunch alone: the terminal this run goes on with. The image
+# is then the one just deployed, which a pull would replace.
+
+RESUMED_TERMINAL="${SPEARKA_TERMINAL:-}"
+unset SPEARKA_TERMINAL
+[[ $RESUMED_TERMINAL =~ ^[A-Za-z0-9]{10}$ ]] || RESUMED_TERMINAL=""
+[ -z "$RESUMED_TERMINAL" ] || PULL=0
 
 # The state lived in ~/.spear/state before it followed the XDG layout the
 # programs use. Moved once when the new place is free; otherwise said, since
@@ -1360,6 +1373,267 @@ backend() {
     BACKEND=(-e "SPEARKA_API_BASE=$ENDPOINT" -e "SPEARKA_MODEL_NAME=$MODEL_NAME")
 }
 
+# ── a terminal across a deployment ─────────────────────────────────────
+#
+# The Maintenance Controller stops the container a terminal is open in. This
+# script stays in the foreground of that terminal, waits for the end of the
+# deployment and goes on with the version that runs then. Only the controller's
+# journal makes it do so: it names each container it stops by its full
+# identifier, in a directory no container reaches. Any other end of the
+# container is the end of this script, as before.
+
+MAINTENANCE="$HOME/.local/state/spearka-maintenance"
+JOURNAL=""
+JOURNAL_FILE=""
+TERMINAL_DIR=""
+TERMINAL_CID=""
+TERMINAL_TOKEN=""
+TERMINAL_ID=""
+TERMINAL_CMD=()
+TERMINAL_RUN=()
+TERMINAL_ENVS=()
+TERMINAL_OPTIONS=()
+
+terminal_say() { printf 'spearka: %s\n' "$*" >&2; }
+
+# Whether a command is one to go on with: the shell, or an interactive
+# spearka-chat. A session of the bridge is the bridge's to start again, and any
+# other command may have been cut in the middle of its work.
+
+terminal_kept() {
+    local arg
+
+    [ -t 0 ] && [ -t 1 ] && [ -z "${SPEARKA_BRIDGE_SESSION:-}" ] || return 1
+    case " ${SPEARKA_DOCKER_ARGS:-} " in *" --entrypoint"*) return 1 ;; esac
+
+    case "$1" in
+        spearka-shell) [ $# = 1 ]; return ;;
+        spearka-chat) shift ;;
+        *) return 1 ;;
+    esac
+
+    case "${1:--}" in -*) ;; *) return 1 ;; esac
+    for arg in "$@"; do
+        case "$arg" in --record|--replay|--events|--help|-h) return 1 ;; esac
+    done
+    return 0
+}
+
+# Prepares the terminal of a command. Its name is the one under which the
+# shell of the container notes the spearka-chat that is open in it.
+
+terminal_begin() {
+    TERMINAL_CMD=("$@")
+    TERMINAL_DIR="$(mktemp -d "${TMPDIR:-/tmp}/spearka-terminal.XXXXXXXXXX")" || return 1
+    TERMINAL_CID="$TERMINAL_DIR/cid"
+    TERMINAL_TOKEN="${RESUMED_TERMINAL:-${TERMINAL_DIR##*.}}"
+    TERMINAL_OPTIONS=(-e "SPEARKA_TERMINAL=$TERMINAL_TOKEN")
+    [ -z "$RESUMED_TERMINAL" ] || TERMINAL_OPTIONS+=(-e SPEARKA_TERMINAL_RESUME=1)
+}
+
+terminal_cleanup() {
+    [ -z "$TERMINAL_DIR" ] || rm -rf "$TERMINAL_DIR"
+    [ -z "$TERMINAL_TOKEN" ] || rm -f "$STATE/terminals/$TERMINAL_TOKEN"
+}
+
+journal_value() { sed -n "s/^$1=//p" <<< "$JOURNAL"; }
+
+# Whether a deployment in progress has just stopped container $1. An older
+# journal that names it says nothing of how it ended.
+
+maintenance_stopped() {
+    local file
+
+    [[ $1 =~ ^[0-9a-f]{64}$ ]] || return 1
+    for file in "$MAINTENANCE"/*/journal; do
+        [ -f "$file" ] && [ ! -L "$file" ] && [ -O "$file" ] || continue
+        JOURNAL="$(cat "$file" 2>/dev/null)" || continue
+        case "$JOURNAL" in SPEARKA-JOURNAL/2$'\n'*) ;; *) continue ;; esac
+        case " $(journal_value container) $(journal_value others) " in
+            *" $1 "*) ;;
+            *) continue ;;
+        esac
+        case "$(journal_value state)" in running|rolling-back) ;; *) continue ;; esac
+        case "$(journal_value step)" in
+            'stop container'|'stop host bridge'|'verify offline'|'rename directories'|'fast-forward main'|'build checkout') ;;
+            *) continue ;;
+        esac
+        JOURNAL_FILE="$file"
+        return 0
+    done
+    return 1
+}
+
+# Whether the container a command was run in has ended. Docker may end the
+# command a moment before it says so of the container.
+
+terminal_ended() {
+    local tries
+
+    for ((tries = 0; tries < 5; tries++)); do
+        [ "$(docker inspect -f '{{.State.Running}}' "$TERMINAL_ID" 2>/dev/null)" = true ] || return 0
+        sleep 1
+    done
+    return 1
+}
+
+# Waits until SPEARKA runs again. The controller holds its lock for as long as
+# it lives, and writes the journal before it frees it: the lock is looked at
+# first, so that a journal still open under a free lock is a run that was cut.
+
+terminal_wait() {
+    local limit="${SPEARKA_DEPLOY_WAIT:-1800}" start=$SECONDS held commit
+
+    [[ $limit =~ ^[0-9]+$ ]] || limit=1800
+    commit="$(journal_value commit)"
+    trap 'echo >&2; terminal_say "no longer waiting; the deployment goes on. Run spearka again once it is done."; exit 130' INT
+
+    # What was cut may have left the terminal in its own modes.
+
+    [ "${TERM:-dumb}" = dumb ] || printf '\e[?2004l\e[?25h'
+    terminal_say "SPEARKA is being updated to ${commit:0:12}. Waiting to resume in this terminal (Ctrl-C stops waiting)..."
+
+    while :; do
+        held=1
+        ! flock -n -s "$MAINTENANCE/lock" true 2>/dev/null || held=0
+        JOURNAL="$(cat "$JOURNAL_FILE" 2>/dev/null)" || JOURNAL=""
+
+        case "$(journal_value state)" in
+            complete)
+                terminal_say "SPEARKA is updated."
+                break ;;
+            rolled-back)
+                terminal_say "the update failed; the former version runs again."
+                break ;;
+            running|rolling-back) ;;
+            *)
+                terminal_say "the journal of the deployment cannot be read: not resumed."
+                return 1 ;;
+        esac
+        if [ "$held" = 0 ]; then
+            terminal_say "the deployment stopped before its end: not resumed. See: spearka-maintenance status --commit $commit"
+            return 1
+        fi
+        if [ $((SECONDS - start)) -ge "$limit" ]; then
+            terminal_say "the deployment is not done after $limit s: not resumed. Run spearka again once it is."
+            return 1
+        fi
+        sleep 2
+    done
+
+    trap 'exit 130' INT
+}
+
+# Whether container $1 can stand for the one that was stopped: it must have
+# this directory of the host at the same place, and nothing of the former
+# run's own options may be missing.
+
+terminal_fits() {
+    local from to source="" place=""
+
+    if [ "$EDITOR_MODE" != attach ]; then
+        [ "$RUN_OPTIONS" = 0 ] && [ -z "$CORPUS" ] || return 1
+    fi
+    if [ "$HOST_SESSION" = 1 ]; then
+        docker exec "$1" test -S /run/spearka-session/host.sock || return 1
+    fi
+
+    while IFS='|' read -r from to; do
+        [ -n "$to" ] && path_within "$WORKDIR" "$to" || continue
+        [ ${#to} -gt ${#place} ] || continue
+        source="$from"
+        place="$to"
+    done < <(docker inspect -f '{{range .Mounts}}{{printf "%s|%s\n" .Source .Destination}}{{end}}' "$1")
+
+    [ -n "$place" ] && [ "$(readlink -f "$source${WORKDIR#"$place"}")" = "$(readlink -f "$PWD")" ]
+}
+
+# Starts this script again with its own arguments, in this process.
+
+terminal_relaunch() {
+    export SPEARKA_TERMINAL="$TERMINAL_TOKEN"
+
+    # The note of the terminal is the next run's.
+
+    TERMINAL_TOKEN=""
+    trap - EXIT
+    eval "${EXIT_CLEANUP:-}"
+    exec "$BASH" "$0" "${ORIGINAL_ARGS[@]}"
+}
+
+# Beside a bridge of the host a terminal has a container of its own again.
+# Without one the controller accepts a single container, which it has started:
+# the terminal joins it, or is not resumed.
+
+terminal_resume() {
+    local id
+
+    # What was typed meanwhile was meant for nobody.
+
+    while IFS= read -r -s -n 1 -t 0.05; do
+        :
+    done
+
+    if [ "$EDITOR_MODE" != attach ] && [ -n "$(journal_value host_mode)" ]; then
+        terminal_say "resuming."
+        terminal_relaunch
+    fi
+
+    id="$(docker ps -q --no-trunc --filter "label=$EDITOR_LABEL=$(journal_value parent)" | head -1)"
+    if [ -z "$id" ] || ! terminal_fits "$id"; then
+        terminal_say "SPEARKA runs, but its container lacks this directory or an option of this run: not resumed. Run spearka here again."
+        return 1
+    fi
+
+    # Chrome was paired with the container that ended.
+
+    if [ -n "${NATIVE_SESSION:-}" ]; then
+        native_cleanup
+        NATIVE_SESSION=""
+        NATIVE_WATCH_PID=""
+    fi
+
+    TERMINAL_ID="$id"
+    TERMINAL_OPTIONS=(-e "SPEARKA_TERMINAL=$TERMINAL_TOKEN" -e SPEARKA_TERMINAL_RESUME=1)
+    terminal_say "resuming in container ${id:0:12}."
+}
+
+# Runs the terminal: in TERMINAL_ID when it is set, else with TERMINAL_RUN.
+# Each new turn of the loop needs a deployment that stopped the container of
+# the one before.
+
+terminal_run() {
+    local status var tty
+
+    while :; do
+        status=0
+        if [ -n "$TERMINAL_ID" ]; then
+            tty=(-i -t -e "TERM=${TERM:-xterm-256color}")
+            for var in COLORTERM NO_COLOR; do
+                [[ ! -v $var ]] || tty+=(-e "$var=${!var}")
+            done
+            docker exec "${tty[@]}" "${TERMINAL_ENVS[@]}" "${TERMINAL_OPTIONS[@]}" \
+                -w "$WORKDIR" "$TERMINAL_ID" "${TERMINAL_CMD[@]}" || status=$?
+
+            # The status of a command cut with its container varies.
+
+            [ "$status" != 0 ] && maintenance_stopped "$TERMINAL_ID" && terminal_ended ||
+                return "$status"
+        else
+            docker "${TERMINAL_RUN[@]}" || status=$?
+
+            # 143 and 137: ended by docker stop, before or after its delay.
+
+            [ "$status" = 143 ] || [ "$status" = 137 ] || return "$status"
+            TERMINAL_ID="$(cat "$TERMINAL_CID" 2>/dev/null)" || return "$status"
+            maintenance_stopped "$TERMINAL_ID" || return "$status"
+        fi
+
+        terminal_wait || return "$status"
+        terminal_resume || return "$status"
+    done
+}
+
 # A shell needs no model to open; a session started at once does.
 ENTRY=()
 
@@ -1392,6 +1666,17 @@ if [ "$EDITOR_MODE" = attach ] || [ "$EDITOR_MODE" = chat ]; then
 
     _at="$(docker inspect -f '{{.Config.WorkingDir}}' "$_id")${PWD#"$SPEARKA_PROJECT_ROOT"}"
     [ "${EDITOR_CMD[0]}" != claude ] || _at="$PWD"
+
+    if terminal_kept "${EDITOR_CMD[@]}" && terminal_begin "${EDITOR_CMD[@]}"; then
+        trap terminal_cleanup EXIT
+        WORKDIR="$_at"
+        TERMINAL_ID="$(docker inspect -f '{{.Id}}' "$_id")"
+
+        # Read whole before it runs: a deployment may replace this file.
+
+        { terminal_run; exit; }
+    fi
+
     _tty=(-i); [ ! -t 0 ] || _tty=(-i -t -e "TERM=${TERM:-xterm-256color}" -e "COLORTERM=${COLORTERM:-}")
     docker_argv exec "${_tty[@]}" -w "$_at" "$_id" "${EDITOR_CMD[@]}"
     exec docker "${DOCKER_ARGV[@]}"
@@ -2125,8 +2410,31 @@ start_host_session() {
 
 start_host_session
 
-docker run --rm --name "$NAME" "${NATIVE_ARGS[@]}" "${TTY[@]}" \
-    "${TERMINAL_ENV[@]}" \
+# A terminal of the operator goes on after a deployment. What joins the
+# container started then is given the model and the project of this run.
+
+KEPT=0
+if [ -z "$EDITOR_MODE" ]; then
+    _cmd=(spearka-shell)
+    [ ${#ARGS[@]} = 0 ] || _cmd=(spearka-chat "${ARGS[@]}")
+    if terminal_kept "${_cmd[@]}" && terminal_begin "${_cmd[@]}"; then
+        KEPT=1
+        add_exit_cleanup terminal_cleanup
+        TERMINAL_ENVS=("${BACKEND[@]}" -e "SPEARKA_LAUNCH_ROOT=$LAUNCH_ROOT")
+        for var in "${ENVS[@]}"; do
+            case "$var" in SPEARKA_PROJECT_PRIVATE=*) TERMINAL_ENVS+=(-e "$var") ;; esac
+        done
+        if [ -n "$NATIVE_SESSION" ]; then
+            TERMINAL_CID="$NATIVE_SESSION/cid"
+        else
+            NATIVE_ARGS=(--cidfile "$TERMINAL_CID")
+        fi
+    fi
+    unset _cmd
+fi
+
+TERMINAL_RUN=(run --rm --name "$NAME" "${NATIVE_ARGS[@]}" "${TTY[@]}" \
+    "${TERMINAL_ENV[@]}" "${TERMINAL_OPTIONS[@]}" \
     --cap-drop ALL --security-opt no-new-privileges \
     "${ROOTFS[@]}" "${LIMITS[@]}" \
     --network "${SPEARKA_DOCKER_NETWORK:-host}" \
@@ -2144,4 +2452,15 @@ docker run --rm --name "$NAME" "${NATIVE_ARGS[@]}" "${TTY[@]}" \
     -w "$WORKDIR" \
     "${ENTRY[@]}" \
     "${DOCKER_ARGS[@]}" \
-    "$IMAGE" "${ARGS[@]}"
+    "$IMAGE" "${ARGS[@]}")
+
+# Read whole before it runs: a deployment may replace this file.
+
+{
+    if [ "$KEPT" = 1 ]; then
+        terminal_run
+    else
+        docker "${TERMINAL_RUN[@]}"
+    fi
+    exit
+}
