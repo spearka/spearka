@@ -1,6 +1,6 @@
 /* SPDX-License-Identifier: Apache-2.0 */
 /* Copyright (c) 2026 REDS Institute (HEIG-VD), Author: daniel.rossier@heig-vd.ch */
-/* SNBK binary protocol: the two server stages of Qwen4exp block 0, one token at a time. */
+/* SNBK binary protocol: the two server stages of the first Qwen4exp blocks, one token at a time. */
 
 #ifndef SNR_BLOCK_H
 #define SNR_BLOCK_H
@@ -19,6 +19,19 @@ constexpr uint32_t protocol_magic = 0x534e424b;
 constexpr uint32_t protocol_version = 1;
 constexpr uint32_t graph_id = 0x51424c30;
 
+/*
+ * Version 2, graph "QBL1", runs several blocks in turn on one connection. Its header
+ * adds the block and the position. A peer accepts one version only.
+ */
+
+constexpr uint32_t chain_version = 2;
+constexpr uint32_t chain_graph_id = 0x51424c31;
+
+/* The reference model has 40 main blocks. The MTP blocks, after them, have no place here. */
+
+constexpr uint32_t main_blocks = 40;
+constexpr uint32_t max_position = INT32_MAX;
+
 constexpr uint32_t model_block = 0;
 constexpr uint32_t hidden = 2048;
 constexpr uint32_t frame_tokens = 1;
@@ -32,22 +45,38 @@ constexpr uint32_t backend_cpu = 1;
 constexpr uint32_t backend_cuda = 2;
 
 constexpr size_t header_size = 24;
+constexpr size_t chain_header_size = 32;
 constexpr size_t caps_size = 20;
 constexpr size_t row_size = hidden * frame_tokens * sizeof(float);
 
-/** @brief Decoded SNBK frame header. */
+/**
+ * @brief What a peer runs on one connection: the blocks 0 to blocks - 1.
+ *
+ * The default is version 1, which has block 0 only.
+ */
+
+struct Mode {
+	uint32_t version = protocol_version;
+	uint32_t blocks = 1;
+};
+
+/** @brief Decoded SNBK frame header. The layer and the position are 0 in version 1. */
 
 struct Header {
 	uint32_t op;
 	uint32_t size;
 	uint64_t id;
+	uint32_t version = protocol_version;
+	uint32_t layer = 0;
+	uint32_t position = 0;
 };
 
 /**
  * @brief Order of the requests of one connection.
  *
- * A hello, then an attention and a MoE request for each token. The first id is 1
- * and each request adds 1. The first refusal is final.
+ * A hello, then for each token an attention and a MoE request for each block, in
+ * block order. The first id is 1 and each request adds 1. In version 2, the
+ * position is that of the token, from 0. The first refusal is final.
  */
 
 class Session
@@ -59,14 +88,21 @@ class Session
 		FAILED
 	};
 
+	Mode mode;
 	Phase phase = Phase::HELLO;
 	uint64_t last = 0;
+	uint32_t layer = 0;
+	uint32_t position = 0;
 
 public:
+	/** @brief Starts a connection. The mode must be a valid one. */
+
+	explicit Session(const Mode &selected = {});
+
 	/**
 	 * @brief Accepts the next request and advances.
 	 * @return 0, or -1 with pending error.
-	 * @exception ValueError if the operation or the id is not the expected one.
+	 * @exception ValueError if a field is not the expected one.
 	 */
 
 	int accept(const Header &header);
@@ -84,7 +120,12 @@ public:
 	void fail(void);
 };
 
-/** @brief The computations behind the protocol. They own the state of the sequence. */
+/**
+ * @brief The computations behind the protocol.
+ *
+ * They own the state of the sequence, one for each block. The layer is always
+ * below the number of blocks of the mode.
+ */
 
 class Stages
 {
@@ -94,11 +135,13 @@ protected:
 public:
 	/** @brief Computes the token mixer and advances its state. @return 0, or -1 with pending error. */
 
-	virtual int attention(const std::vector<float> &row, std::vector<float> *result) = 0;
+	virtual int attention(uint32_t layer, const std::vector<float> &row,
+			      std::vector<float> *result) = 0;
 
 	/** @brief Computes the mixture of experts. @return 0, or -1 with pending error. */
 
-	virtual int experts(const std::vector<float> &row, std::vector<float> *result) = 0;
+	virtual int experts(uint32_t layer, const std::vector<float> &row,
+			    std::vector<float> *result) = 0;
 };
 
 /** @brief SNBK frames over a pair of byte streams. */
@@ -114,26 +157,42 @@ public:
 
 	static int body_size(uint32_t op);
 
-	/** @brief Writes the header_size bytes of a header. */
+	/**
+	 * @brief Checks a mode: version 1 with one block, or version 2 with 1 to main_blocks.
+	 * @return 0, or -1 with pending error.
+	 * @exception ValueError if the mode is another one.
+	 */
+
+	static int check_mode(const Mode &mode);
+
+	/** @brief Gives the bytes of a header: header_size or chain_header_size. */
+
+	static size_t header_length(uint32_t version);
+
+	/** @brief Writes the header_length() bytes of a header, for its version. */
 
 	static void pack(const Header &header, uint8_t *out);
 
 	/**
-	 * @brief Reads and checks header_size bytes.
+	 * @brief Reads and checks the header_length() bytes of a header.
+	 * @param version  The only version accepted.
 	 * @return 0, or -1 with pending error.
-	 * @exception ValueError for a wrong magic, version, operation, size or id.
+	 * @exception ValueError for a wrong magic, version, operation, size, id, layer or
+	 *                       position.
 	 */
 
-	static int parse(const uint8_t *in, Header *header);
+	static int parse(const uint8_t *in, Header *header, uint32_t version = protocol_version);
 
 	/**
 	 * @brief Receives a checked header.
+	 * @param version  The only version accepted. Another one is refused at once, without
+	 *                 waiting for the end of a longer header.
 	 * @return 1, 0 on an end of stream before the header, or -1 with pending error.
 	 * @exception ValueError if the header is invalid.
 	 * @exception OSError on timeout, truncation or I/O error.
 	 */
 
-	static int receive(int fd, Header *header);
+	static int receive(int fd, Header *header, uint32_t version = protocol_version);
 
 	/**
 	 * @brief Receives the body of an attention or MoE frame.
@@ -146,16 +205,17 @@ public:
 
 	/**
 	 * @brief Sends one frame.
+	 * @param header  Fields of the frame. The size is that of the body.
 	 * @return 0, or -1 with pending error.
 	 * @exception ValueError if the frame is invalid; nothing is sent.
 	 * @exception OSError on timeout or I/O error.
 	 */
 
-	static int send(int fd, uint32_t op, uint64_t id, const std::vector<uint8_t> &body);
+	static int send(int fd, Header header, const std::vector<uint8_t> &body);
 
 	/** @brief Sends one row of finite values. The result and the errors are those of send(). */
 
-	static int send_row(int fd, uint32_t op, uint64_t id, const std::vector<float> &row);
+	static int send_row(int fd, const Header &header, const std::vector<float> &row);
 
 	/**
 	 * @brief Serves one connection until its end or the first error.
@@ -163,12 +223,13 @@ public:
 	 * No error frame exists: after a failure, the caller must close the streams.
 	 *
 	 * @param backend  backend_cpu or backend_cuda, for the capabilities.
+	 * @param mode     The version and the blocks that the stages hold.
 	 * @return 0 if the stream ends between two tokens, -1 with pending error otherwise.
-	 * @exception ValueError if a request or a result is invalid.
+	 * @exception ValueError if the mode, a request or a result is invalid.
 	 * @exception OSError if the stream is broken or ends elsewhere.
 	 */
 
-	static int serve(int in, int out, uint32_t backend, Stages *stages);
+	static int serve(int in, int out, uint32_t backend, Stages *stages, const Mode &mode = {});
 };
 
 /**
@@ -181,11 +242,12 @@ class BlockClient
 {
 	int in;
 	int out;
+	Mode mode;
 	uint64_t last = 0;
 	Session session;
 
-	int request(uint32_t op, const std::vector<uint8_t> &body);
-	int reply(uint32_t op);
+	int request(const Header &header, const std::vector<uint8_t> &body);
+	int reply(const Header &asked);
 
 public:
 	/* Bytes of the complete frames, headers included. */
@@ -195,15 +257,17 @@ public:
 
 	/** @brief Uses two distinct descriptors, which may refer to the same socket. */
 
-	BlockClient(int input, int output);
+	BlockClient(int input, int output, const Mode &selected = {});
 
 	/**
 	 * @brief Sends the hello and checks the capabilities.
 	 *
+	 * The worker must hold exactly the blocks of the mode.
+	 *
 	 * @param seconds  Longest wait for the answer: the worker loads its weights first.
 	 * @param backend  Receives backend_cpu or backend_cuda.
 	 * @return 0, or -1 with pending error.
-	 * @exception ValueError if the answer or a capability is not the expected one.
+	 * @exception ValueError if the mode, the answer or a capability is not a valid one.
 	 * @exception OSError on timeout, end of stream or I/O error.
 	 */
 
@@ -212,15 +276,18 @@ public:
 	/**
 	 * @brief Runs one remote stage on one row.
 	 *
-	 * @param op      attention_op, then moe_op, for each token.
-	 * @param row     Block input, hidden finite values.
-	 * @param result  Receives the stage output, hidden finite values.
+	 * @param op        attention_op, then moe_op, for each block of each token.
+	 * @param layer     Block, from 0.
+	 * @param position  Position of the token, from 0. Version 1 does not send it.
+	 * @param row       Block input, hidden finite values.
+	 * @param result    Receives the stage output, hidden finite values.
 	 * @return 0, or -1 with pending error.
 	 * @exception ValueError if the order, the row or the answer is invalid.
 	 * @exception OSError on timeout, end of stream or I/O error.
 	 */
 
-	int exchange(uint32_t op, const std::vector<float> &row, std::vector<float> *result);
+	int exchange(uint32_t op, uint32_t layer, uint32_t position, const std::vector<float> &row,
+		     std::vector<float> *result);
 
 	/**
 	 * @brief Closes the output, then waits for the worker to end the stream.

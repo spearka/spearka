@@ -12,12 +12,16 @@
 #include <cstdio>
 #include <cstring>
 
+using snr::block::BlockClient;
 using snr::block::BlockProtocol;
 using snr::block::Header;
+using snr::block::Mode;
 using snr::block::Session;
 using snr::ffn::FfnProtocol;
 
 using snr::block::attention_op;
+using snr::block::chain_header_size;
+using snr::block::chain_version;
 using snr::block::header_size;
 using snr::block::hello_op;
 using snr::block::hidden;
@@ -27,6 +31,10 @@ using snr::block::row_size;
 
 typedef std::vector<uint8_t> bytes;
 typedef std::vector<float> floats;
+
+/* The blocks 0 and 1 on one connection. */
+
+constexpr Mode two_blocks = {chain_version, 2};
 
 static int failures;
 
@@ -50,22 +58,30 @@ static void check_rejected(int rc, const struct sp_exc_type *type, const char *w
 	sp_err_clear();
 }
 
-/** @brief Stages with a visible state: the attention adds the number of tokens so far. */
+/**
+ * @brief Stages with a visible state for each block.
+ *
+ * The attention adds the number of tokens that its block has seen, plus 100 for each
+ * block before it. The MoE doubles the values, then adds the block.
+ */
 
 class FakeStages final : public snr::block::Stages
 {
+	int tokens[snr::block::main_blocks] = {};
+
 public:
 	int attention_calls = 0;
 	int moe_calls = 0;
 	bool bad_value = false;
 	bool bad_shape = false;
 
-	int attention(const floats &row, floats *result) override
+	int attention(uint32_t layer, const floats &row, floats *result) override
 	{
 		attention_calls++;
+		tokens[layer]++;
 		*result = row;
 		for (float &value : *result)
-			value += static_cast<float>(attention_calls);
+			value += static_cast<float>(tokens[layer]) + 100.0f * static_cast<float>(layer);
 		if (bad_value)
 			result->back() = NAN;
 		if (bad_shape)
@@ -74,12 +90,12 @@ public:
 		return 0;
 	}
 
-	int experts(const floats &row, floats *result) override
+	int experts(uint32_t layer, const floats &row, floats *result) override
 	{
 		moe_calls++;
 		*result = row;
 		for (float &value : *result)
-			value *= 2;
+			value = value * 2 + static_cast<float>(layer);
 
 		return 0;
 	}
@@ -87,13 +103,29 @@ public:
 
 /** @brief Appends a frame with any header values, valid or not. */
 
+static void add_header(bytes *stream, Header header, const bytes &body)
+{
+	uint8_t raw[chain_header_size];
+
+	header.size = static_cast<uint32_t>(body.size());
+	BlockProtocol::pack(header, raw);
+	stream->insert(stream->end(), raw, raw + BlockProtocol::header_length(header.version));
+	stream->insert(stream->end(), body.begin(), body.end());
+}
+
+/** @brief Appends a frame of version 1. */
+
 static void add_frame(bytes *stream, uint32_t op, uint64_t id, const bytes &body)
 {
-	uint8_t header[header_size];
+	add_header(stream, {op, 0, id}, body);
+}
 
-	BlockProtocol::pack({op, static_cast<uint32_t>(body.size()), id}, header);
-	stream->insert(stream->end(), header, header + sizeof(header));
-	stream->insert(stream->end(), body.begin(), body.end());
+/** @brief Appends a frame of version 2. */
+
+static void add_chain(bytes *stream, uint32_t op, uint64_t id, uint32_t layer, uint32_t position,
+		      const bytes &body)
+{
+	add_header(stream, {op, 0, id, chain_version, layer, position}, body);
 }
 
 /** @brief Gives the body of a row whose values are all the same. */
@@ -124,9 +156,28 @@ static bytes valid_stream(unsigned tokens)
 	return stream;
 }
 
+/** @brief Gives a stream of version 2 with the given number of complete tokens, for two blocks. */
+
+static bytes chain_stream(uint32_t tokens)
+{
+	bytes stream;
+	uint64_t id = 1;
+	uint32_t t, layer;
+
+	add_chain(&stream, hello_op, id++, 0, 0, {});
+	for (t = 0; t < tokens; t++) {
+		for (layer = 0; layer < two_blocks.blocks; layer++) {
+			add_chain(&stream, attention_op, id++, layer, t, row_body(1.5f));
+			add_chain(&stream, moe_op, id++, layer, t, row_body(-0.25f));
+		}
+	}
+
+	return stream;
+}
+
 /** @brief Serves a whole stream. Files have no capacity limit, unlike pipes. */
 
-static int serve(const bytes &stream, FakeStages *stages, bytes *replies)
+static int serve(const bytes &stream, FakeStages *stages, bytes *replies, const Mode &mode = {})
 {
 	FILE *in = tmpfile(), *out = tmpfile();
 	int rc = -1;
@@ -137,7 +188,8 @@ static int serve(const bytes &stream, FakeStages *stages, bytes *replies)
 	    fflush(in) || lseek(fileno(in), 0, SEEK_SET)) {
 		check(false, "prepare the streams");
 	} else {
-		rc = BlockProtocol::serve(fileno(in), fileno(out), snr::block::backend_cpu, stages);
+		rc = BlockProtocol::serve(fileno(in), fileno(out), snr::block::backend_cpu, stages,
+					  mode);
 		size = static_cast<long>(lseek(fileno(out), 0, SEEK_END));
 		if (size > 0) {
 			replies->resize(static_cast<size_t>(size));
@@ -335,6 +387,334 @@ static void test_refusals(void)
 	check(replies.size() == header_size + snr::block::caps_size, "a short result is sent");
 }
 
+/** @brief Checks the header of version 2, and that each version refuses the other one. */
+
+static void test_chain_header(void)
+{
+	static const uint8_t golden[chain_header_size] = {
+		0x53, 0x4e, 0x42, 0x4b, 0x00, 0x00, 0x00, 0x02,
+		0x00, 0x00, 0x00, 0x02, 0x00, 0x00, 0x20, 0x00,
+		0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08,
+		0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x07
+	};
+	const Header valid = {attention_op, 8192, 0x0102030405060708, chain_version, 1, 7};
+	uint8_t raw[chain_header_size];
+	Header header = {};
+
+	BlockProtocol::pack(valid, raw);
+	check(!memcmp(raw, golden, sizeof(raw)), "golden header of version 2");
+	check(!BlockProtocol::parse(golden, &header, chain_version) && header.op == attention_op &&
+	      header.id == valid.id && header.version == chain_version && header.layer == 1 &&
+	      header.position == 7, "parse the golden header of version 2");
+	check_rejected(BlockProtocol::parse(golden, &header), &ValueError,
+		       "version 1 accepts a header of version 2");
+	BlockProtocol::pack({attention_op, 8192, 1}, raw);
+	check_rejected(BlockProtocol::parse(raw, &header, chain_version), &ValueError,
+		       "version 2 accepts a header of version 1");
+
+	/* The first index of the MTP blocks, then the bounds of the fields. */
+
+	for (Header bad : {Header{attention_op, 8192, 1, chain_version, snr::block::main_blocks, 0},
+			   Header{moe_op, 8192, 1, chain_version, UINT32_MAX, 0},
+			   Header{moe_op, 8192, 1, chain_version, 0, snr::block::max_position + 1},
+			   Header{hello_op, 0, 1, chain_version, 1, 0},
+			   Header{hello_op, 0, 1, chain_version, 0, 1}}) {
+		BlockProtocol::pack(bad, raw);
+		check_rejected(BlockProtocol::parse(raw, &header, chain_version), &ValueError,
+			       "parse accepts a wrong block or position");
+	}
+
+	check(!BlockProtocol::check_mode({}) && !BlockProtocol::check_mode(two_blocks) &&
+	      !BlockProtocol::check_mode({chain_version, 40}), "valid modes");
+	for (Mode bad : {Mode{1, 2}, Mode{chain_version, 0}, Mode{chain_version, 41}, Mode{3, 1}})
+		check_rejected(BlockProtocol::check_mode(bad), &ValueError, "an invalid mode is accepted");
+}
+
+static void test_chain_session(void)
+{
+	const Header hello = {hello_op, 0, 1, chain_version};
+	const Header first = {attention_op, 8192, 2, chain_version};
+	const Header second = {moe_op, 8192, 3, chain_version};
+	const Header third = {attention_op, 8192, 4, chain_version, 1, 0};
+	Session session(two_blocks);
+
+	check(!session.accept(hello) && !session.accept(first) && !session.accept(second) &&
+	      !session.accept(third) && !session.accept({moe_op, 8192, 5, chain_version, 1, 0}) &&
+	      !session.accept({attention_op, 8192, 6, chain_version, 0, 1}), "order of two blocks");
+
+	/* Each header is wrong for the first request of block 1, then the refusal is final. */
+
+	for (Header bad : {Header{attention_op, 8192, 4, chain_version, 0, 0},
+			   Header{attention_op, 8192, 4, chain_version, 0, 1},
+			   Header{attention_op, 8192, 4, chain_version, 2, 0},
+			   Header{attention_op, 8192, 4, chain_version, 1, 1},
+			   Header{moe_op, 8192, 4, chain_version, 1, 0},
+			   Header{attention_op, 8192, 5, chain_version, 1, 0},
+			   Header{attention_op, 8192, 4}}) {
+		session = Session(two_blocks);
+		check(!session.accept(hello) && !session.accept(first) && !session.accept(second),
+		      "start a token of two blocks");
+		check_rejected(session.accept(bad), &ValueError, "request out of order after block 0");
+		check_rejected(session.accept(third), &ValueError, "request after a refusal");
+	}
+
+	/* Between two blocks, the token is not complete. */
+
+	session = Session(two_blocks);
+	check(!session.accept(hello) && !session.accept(first) && !session.accept(second),
+	      "start a token of two blocks");
+	check_rejected(session.finish(), &OSError, "end between two blocks");
+
+	/* A position is neither repeated nor skipped. */
+
+	for (uint32_t position : {0u, 2u}) {
+		session = Session({chain_version, 1});
+		check(!session.accept(hello) && !session.accept(first) && !session.accept(second),
+		      "first token of one block");
+		check_rejected(session.accept({attention_op, 8192, 4, chain_version, 0, position}),
+			       &ValueError, "wrong position of the second token");
+	}
+
+	/* Version 1 has no block 1. */
+
+	session = Session();
+	check(!session.accept({hello_op, 0, 1}), "hello");
+	check_rejected(session.accept({attention_op, 8192, 2, 1, 1, 0}), &ValueError,
+		       "version 1 accepts block 1");
+}
+
+/** @brief Gives the exact replies of version 2 to chain_stream(2). */
+
+static bytes chain_replies(void)
+{
+	static const float attention[2][2] = {{2.5f, 102.5f}, {3.5f, 103.5f}};
+	static const float experts[2] = {-0.5f, 0.5f};
+	bytes caps(snr::block::caps_size), replies;
+	uint64_t id = 2;
+	uint32_t t, layer;
+
+	FfnProtocol::put32(caps.data(), 0x51424c31);
+	FfnProtocol::put32(caps.data() + 4, 2);
+	FfnProtocol::put32(caps.data() + 8, 2048);
+	FfnProtocol::put32(caps.data() + 12, 1);
+	FfnProtocol::put32(caps.data() + 16, 1);
+	add_chain(&replies, hello_op | response_bit, 1, 0, 0, caps);
+	for (t = 0; t < 2; t++) {
+		for (layer = 0; layer < 2; layer++) {
+			add_chain(&replies, attention_op | response_bit, id++, layer, t,
+				  row_body(attention[t][layer]));
+			add_chain(&replies, moe_op | response_bit, id++, layer, t,
+				  row_body(experts[layer]));
+		}
+	}
+
+	return replies;
+}
+
+/** @brief Serves two blocks: their states are independent, and wrong streams run no other stage. */
+
+static void test_chain_serve(void)
+{
+	const size_t caps = chain_header_size + snr::block::caps_size;
+	const size_t row = chain_header_size + row_size;
+	const bytes hello = chain_stream(0), tokens = chain_stream(2);
+	FakeStages stages;
+	bytes stream, got;
+
+	check(!serve(tokens, &stages, &got, two_blocks), "serve two tokens of two blocks");
+	check(got == chain_replies(), "replies of two tokens of two blocks");
+	check(stages.attention_calls == 4 && stages.moe_calls == 4, "calls of two blocks");
+
+	stages = FakeStages();
+	check_rejected(serve(valid_stream(1), &stages, &got, two_blocks), &ValueError,
+		       "version 2 serves a client of version 1");
+	check(got.empty(), "a refused hello of version 1 has a reply");
+	check_rejected(serve(tokens, &stages, &got), &ValueError,
+		       "version 1 serves a client of version 2");
+	check(got.empty(), "a refused hello of version 2 has a reply");
+	check_rejected(serve(hello, &stages, &got, {chain_version, 41}), &ValueError,
+		       "serve accepts 41 blocks");
+
+	stream.assign(hello.begin(), hello.end() - 1);
+	check_rejected(serve(stream, &stages, &got, two_blocks), &OSError,
+		       "serve accepts a truncated header of version 2");
+
+	for (uint32_t layer : {1u, 2u, 40u}) {
+		stream = hello;
+		add_chain(&stream, attention_op, 2, layer, 0, row_body(1));
+		check_rejected(serve(stream, &stages, &got, two_blocks), &ValueError,
+			       "serve starts with another block");
+		check(got.size() == caps, "a refused block has a reply");
+	}
+	stream = hello;
+	add_chain(&stream, attention_op, 2, 0, 1, row_body(1));
+	check_rejected(serve(stream, &stages, &got, two_blocks), &ValueError,
+		       "serve starts at another position");
+	check(!stages.attention_calls && !stages.moe_calls, "a refused request of version 2 runs a stage");
+
+	/* Block 0 is complete and answered, but not the token. */
+
+	stream.assign(tokens.begin(), tokens.begin() + static_cast<ptrdiff_t>(hello.size() + 2 * row));
+	check_rejected(serve(stream, &stages, &got, two_blocks), &OSError,
+		       "serve accepts an end between two blocks");
+	check(got.size() == caps + 2 * row, "replies of block 0");
+	check(stages.attention_calls == 1 && stages.moe_calls == 1, "calls of block 0");
+}
+
+/** @brief A client over files: the answers are ready before the requests. */
+
+class RecordedWorker
+{
+	FILE *in = tmpfile();
+	FILE *out = tmpfile();
+
+public:
+	/** @brief Writes the answers. @return Whether the files are ready. */
+
+	bool create(const bytes &replies)
+	{
+		return in && out && fwrite(replies.data(), 1, replies.size(), in) == replies.size() &&
+		       !fflush(in) && !lseek(fileno(in), 0, SEEK_SET);
+	}
+
+	void close(void)
+	{
+		if (in)
+			fclose(in);
+		if (out)
+			fclose(out);
+	}
+
+	int input(void) const
+	{
+		return fileno(in);
+	}
+
+	/** @brief Gives a descriptor that the client may close. */
+
+	int output(void) const
+	{
+		return dup(fileno(out));
+	}
+
+	/** @brief Gives everything that the client has sent. */
+
+	bytes requests(void) const
+	{
+		const off_t size = lseek(fileno(out), 0, SEEK_END);
+		bytes data(size > 0 ? static_cast<size_t>(size) : 0);
+
+		if (pread(fileno(out), data.data(), data.size(), 0) != size)
+			check(false, "read the requests");
+
+		return data;
+	}
+};
+
+/** @brief Checks that the client sends exactly chain_stream() and reads the right answers. */
+
+static void test_chain_client(void)
+{
+	RecordedWorker worker;
+	uint32_t backend = 0, t, layer;
+	floats result;
+
+	if (!worker.create(chain_replies())) {
+		check(false, "prepare the recorded worker");
+		worker.close();
+		return;
+	}
+
+	BlockClient client(worker.input(), worker.output(), two_blocks);
+
+	check(!client.hello(1, &backend) && backend == snr::block::backend_cpu, "client hello");
+	for (t = 0; t < 2; t++) {
+		for (layer = 0; layer < 2; layer++) {
+			check(!client.exchange(attention_op, layer, t, floats(hidden, 1.5f), &result) &&
+			      result == floats(hidden, static_cast<float>(t) + 2.5f +
+						       100.0f * static_cast<float>(layer)),
+			      "client attention");
+			check(!client.exchange(moe_op, layer, t, floats(hidden, -0.25f), &result) &&
+			      result == floats(hidden, layer ? 0.5f : -0.5f), "client MoE");
+		}
+	}
+	check(!client.finish(), "client end");
+	check(worker.requests() == chain_stream(2), "requests of the client");
+	check(client.sent == chain_stream(2).size() && client.received == chain_replies().size(),
+	      "byte counts of the client");
+	worker.close();
+}
+
+/** @brief Checks that a client refuses the hello answer of a worker of another mode. */
+
+static void check_refused_worker(const Mode &worker_mode, const Mode &client_mode, const char *what)
+{
+	const bytes hello = worker_mode.version == chain_version ? chain_stream(0) : valid_stream(0);
+	RecordedWorker worker;
+	FakeStages stages;
+	bytes replies;
+	uint32_t backend;
+	floats result;
+	int out;
+
+	check(!serve(hello, &stages, &replies, worker_mode), "hello of the other worker");
+	if (!worker.create(replies)) {
+		check(false, "prepare the other worker");
+		worker.close();
+		return;
+	}
+
+	out = worker.output();
+	BlockClient client(worker.input(), out, client_mode);
+
+	check_rejected(client.hello(1, &backend), &ValueError, what);
+	check_rejected(client.exchange(attention_op, 0, 0, floats(hidden, 1), &result), &ValueError,
+		       "exchange after a refused hello");
+	close(out);
+	worker.close();
+}
+
+/** @brief Checks the refusals of the client, before and after a request is sent. */
+
+static void test_chain_client_refusals(void)
+{
+	bytes replies = chain_replies();
+	uint32_t backend;
+	floats result;
+	int out;
+
+	check_refused_worker({}, two_blocks, "a client of version 2 accepts a worker of version 1");
+	check_refused_worker(two_blocks, {}, "a client of version 1 accepts a worker of version 2");
+	check_refused_worker({chain_version, 3}, two_blocks, "a client accepts another block count");
+
+	/* The first attention answer names block 1. The layer follows the 24 common bytes. */
+
+	replies[chain_header_size + snr::block::caps_size + header_size + 3] = 1;
+	for (uint32_t layer : {0u, 1u}) {
+		RecordedWorker worker;
+
+		if (!worker.create(replies)) {
+			check(false, "prepare the wrong worker");
+			worker.close();
+			return;
+		}
+		out = worker.output();
+		BlockClient client(worker.input(), out, two_blocks);
+
+		check(!client.hello(1, &backend), "hello of the wrong worker");
+		check_rejected(client.exchange(attention_op, layer, 0, floats(hidden, 1), &result),
+			       &ValueError, "exchange accepts a wrong block");
+
+		/* A request out of order is not sent at all. */
+
+		check(worker.requests().size() ==
+		      chain_header_size + (layer ? 0 : chain_header_size + row_size),
+		      "requests before the refusal");
+		close(out);
+		worker.close();
+	}
+}
+
 SP_PROGRAM int main(void)
 {
 	sp_init();
@@ -343,6 +723,11 @@ SP_PROGRAM int main(void)
 	test_session();
 	test_serve();
 	test_refusals();
+	test_chain_header();
+	test_chain_session();
+	test_chain_serve();
+	test_chain_client();
+	test_chain_client_refusals();
 
 	fprintf(stderr, "SNR block protocol: %d failure(s)\n", failures);
 

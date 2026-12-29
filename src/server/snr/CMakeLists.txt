@@ -118,10 +118,10 @@ if(TARGET snr_ple AND SNR_BUILD_TESTS AND (CMAKE_SOURCE_DIR STREQUAL CMAKE_CURRE
   set_tests_properties(snr_ple_export PROPERTIES TIMEOUT 60)
 endif()
 
-# The block-0 worker needs both stages below, so it also enables them.
-option(SNR_BLOCK "Build the experimental block-0 worker" OFF)
+# The block worker needs both stages below, so it also enables them.
+option(SNR_BLOCK "Build the experimental worker of the first blocks" OFF)
 
-# Only the block-0 worker uses these stages, so the default build and tests leave
+# Only the block worker uses these stages, so the default build and tests leave
 # them out. They need a GGML that provides ggml_gated_delta_net_ext().
 option(SNR_LINEAR_ATTN "Build the experimental linear-attention stages" OFF)
 option(SNR_MOE "Build the experimental mixture-of-experts stage" OFF)
@@ -151,7 +151,7 @@ if(SNR_LINEAR_ATTN OR SNR_BLOCK)
   endif()
 endif()
 
-# Also used by the block-0 worker only, and independent of the linear attention.
+# Also used by the block worker only, and independent of the linear attention.
 if(SNR_MOE OR SNR_BLOCK)
   add_library(snrmoe STATIC moe.cpp)
   target_compile_features(snrmoe PUBLIC cxx_std_20)

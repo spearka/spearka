@@ -222,7 +222,8 @@ tensors, their types and the metadata.
 
 **Status: exported from the real shards** at commit `f490fb0f`: 11,542,705,600 bytes,
 SHA-256 `fa3e8d76109c60980b0e41bf8532cea73b588c61dd3dc182d757cc13e6450a42`, identical
-after the transfer to the laptop. This proves the copy, not the PLE computation. The test uses synthetic shards of at most
+after the transfer to the laptop. The PLE computation on this package was validated separately, on
+2026-12-29: see the [PLE result](#observed-ple-result). The test uses synthetic shards of at most
 about 1 MB. It compares the bytes and the metadata, loads and runs the package with the
 client code, and checks the refusals. `LLAMA` is a llama.cpp tree that implements
 `qwen4exp`, with its shared libraries in `build/bin`:
@@ -240,7 +241,7 @@ not needed.
 ## Main blocks of the model
 
 The stages below load one block, given by the last parameter of `create()`: 0 by
-default, which is all the worker uses. The metadata of the first shard decides what
+default. The worker uses block 0, or several blocks from 0 with `--blocks`. The metadata of the first shard decides what
 the block is:
 
 | Metadata, `qwen4exp.*` | Use | REDS model |
@@ -268,9 +269,12 @@ routed.
   refused.
 - `block_count` is required, except for block 0.
 
-Loading the stages of a block is not running the block. **Block 1 also needs its PLE
-module, which is not implemented.** The names, dimensions and types of the weights of
-blocks 1 to 39 have not been checked on the real shards.
+Loading the stages of a block is not running the block. Block 1 also needs its PLE module,
+which runs on the client: it was validated on the real weights on 2026-12-29, with exact
+agreement on [16 tokens](#observed-ple-result). The reference refuses a PLE block that is
+not a linear one, which agrees with the metadata of block 1. The names, dimensions and
+types of the attention and MoE weights of blocks 1 to 39 have not been checked on the real
+shards: the loaders check them, and refuse any difference.
 
 ## Linear attention
 
@@ -428,10 +432,41 @@ Rules of a connection:
 
 Only frames go to stdout: the worker redirects any other output to stderr. There is
 no network listener. The options are `--shard FILE`, once per shard and in order,
-`--backend cpu|cuda` (default `cpu`), `--threads N` (default 2) and `--device N`.
+`--backend cpu|cuda` (default `cpu`), `--threads N` (default 2), `--device N` and
+`--blocks N`, which selects version 2.
 
-The protocol test uses fake stages: frames, order, state across tokens, truncated
-streams and non-finite values. It does not start the worker, so it covers neither
+### Version 2: several blocks
+
+`--blocks N` runs the blocks 0 to N-1 on one connection. Without it, the worker speaks
+version 1, unchanged. A process accepts one version, and refuses the header of the other
+one at once: there is no negotiation and no fallback.
+
+- The version field is 2. Two 32-bit words follow the 24 common bytes, for a header of
+  32 bytes: the block at offset 24, and the position of the token, from 0, at offset 28.
+  The response copies both. They are 0 in the hello.
+- The hello response gives graph `0x51424c31`, the number of blocks, then the same three
+  words as version 1. The client refuses another number of blocks than its own.
+- For each token: attention then MoE of block 0, attention then MoE of block 1, and so on.
+  The position then adds 1. Another block, position, operation or id stops the worker
+  before any computation, and the stream may not end between two blocks.
+- The worker keeps one recurrent state for each block. A connection is one sequence: a new
+  sequence needs a new connection.
+- A block from 40 on is refused in the frame, and `--blocks` accepts 1 to 40. The loaders
+  then apply the [metadata of the model](#main-blocks-of-the-model): an MTP block, or a
+  full-attention one such as block 3, stops the worker before the hello response. With the
+  REDS model, `N` is therefore at most 3.
+- No frame holds a token ID or text. The PLE of block 1 runs on the client, between the
+  MoE response of block 0 and the attention request of block 1. The worker cannot check
+  that it was applied.
+
+**Status: run on the real weights on 2026-12-29 with two blocks, with exact agreement on one
+16-token CPU test.** See the [recorded result](#observed-laptopreds-blocks-0-and-1-2026-12-29).
+The client side and the whole procedure are in the
+[client README](../../../client/snr/README.md#blocks-0-and-1-with-the-ple).
+
+The protocol test uses fake stages: frames, order, state across tokens and blocks, version
+mismatches, truncated streams and non-finite values. It also runs the client side on
+recorded answers. It does not start the worker, so it covers neither
 its loading of a model nor the real weights. It needs no GGML:
 
 ```sh
@@ -539,8 +574,9 @@ does not validate the kernels. It covers neither CUDA nor the other blocks.
 `snr-block-reference` has a second mode, for the n-gram memory (PLE) at the start of
 block 1. It captures the residual streams just before and just after `build_ple()`.
 
-**Status: run once, with exact agreement on the 16-token CPU test.** See the
-[recorded result](#observed-ple-result).
+**Status: run on 2026-12-29, with exact agreement on the 16-token CPU test.** See the
+[recorded result](#observed-ple-result). The option `--block1-f32` was added later, and run
+the same day for [blocks 0 and 1](#observed-laptopreds-blocks-0-and-1-2026-12-29).
 
 ```sh
 build-snr-reference/snr-block-reference \
@@ -561,6 +597,9 @@ build-snr-reference/snr-block-reference \
   graph**: it is recognized by its operands,
   `l_last-0 + (ple_gated_value-1 + ple_conv_out-1)`. Each tensor must appear exactly
   once per decode, with the checks of the block-0 mode.
+- `--block1-f32 FILE` also writes `l_last-1`, the streams after the whole of block 1, from
+  the same decodes. It needs the two PLE files: with embeddings, block 1 would have no
+  meaning.
 - Each output is 16 x 4 x 2048 FP32 values, 524,288 bytes, in the block-0 layout. The
   files are new, of mode 0600, and appear only after every decode succeeded.
 - As in the block-0 mode, everything runs on the CPU and the whole model is read.
@@ -657,7 +696,7 @@ Limits of this result:
 ## Observed laptop–REDS block 0, 2026-12-28
 
 The whole of block 0, split between the laptop and REDS, gives exactly the output
-of the original llama.cpp graph on one 6-row CPU test.
+of the original llama.cpp graph on one 6-row CPU test. This run used SNBK version 1.
 
 | Side | Setup |
 |---|---|
@@ -726,5 +765,52 @@ Limits of this result:
 - The cuts include the worker's computation, SSH and the network. They are not a bare
   RTT, and 6 tokens without warm-up are not a performance benchmark.
 - Only block 0 is covered: there is no full-model generation.
+- This is not cryptographic confidentiality: the worker receives the activations in
+  clear.
+
+## Observed laptop–REDS blocks 0 and 1, 2026-12-29
+
+Block 0, the PLE and block 1, split between the laptop and REDS, give exactly the streams
+of the original llama.cpp graph after block 1, for the 16 synthetic fixture tokens. The
+commands are in the
+[client README](../../../client/snr/README.md#blocks-0-and-1-with-the-ple).
+
+| Side | Setup |
+|---|---|
+| Candidate | Hyper-connections and PLE on the laptop, attention and MoE of both blocks in the REDS worker, CPU backend, SNBK version 2 over one real SSH connection |
+| Worker | `snr-block-server`, SHA-256 `02c9df0de501b34588f50b0e63583f6b603ca2b238cdd02597ce5be820974657` |
+| Reference | `snr-block-reference --block1-f32`, llama.cpp pinned at revision `489b7443`, CPU, 4 threads: tensor `l_last-1`; invocation `30e2fd52bb524e49be1341363be19716`, exit status 0 |
+
+The model is Qwen4-35B-A3B in Q8_0, with its real weights. No token ID is sent over SNBK.
+
+The hyper-connection package of block 1 (`snr-hc-export --layer 1`) has 6 tensors,
+13,011,680 bytes and mode 0600. Its SHA-256 is the same on the laptop and on REDS:
+`3fb246d813a76f0c2144e1bca5e4c3a5b97396e4ffdf46ebe6326a13d2705260`.
+
+Numerical result:
+
+- Each output has 16 x 4 x 2048 FP32 values, 524,288 bytes. Both have the SHA-256
+  `3f9464593598f4ac4468408314a81f4a52e532b156cb79675f08a2cf81ba93c9`, and `cmp` exited
+  with status 0.
+- `compare_block.py` gave `WITHIN_LIMITS`: maximum absolute error 0, RMS 0, normalized
+  error 0, `differing=0`.
+- The targeted builds of the server, client and reference exited with status 0. CTest
+  `snr_block_protocol`: 1/1 passed, 0.01 s; `snr_block_client`: 1/1 passed, 1.08 s.
+
+Timing of the candidate, for one cold run of 16 tokens:
+
+| Step | p50 | p95 | Total |
+|---|---|---|---|
+| Row | 47.2253 ms | 51.6022 ms | 754.21 ms |
+| PLE on the laptop | 2.40488 ms | 3.37709 ms | 37.5484 ms |
+
+The SNBK hello took 811.975 ms. Excluding it, 526,336 bytes went in each direction.
+
+Limits of this result:
+
+- **One cold run of one 16-token sequence, on CPU.** It is not a benchmark, and guarantees
+  nothing for other inputs or CPUs. CUDA was not tested.
+- Only blocks 0 and 1 are covered: neither the other blocks nor the logits were validated.
+- Both sides share the weights and the GGML kernels, which are therefore not validated.
 - This is not cryptographic confidentiality: the worker receives the activations in
   clear.

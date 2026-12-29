@@ -34,7 +34,8 @@ def parse_options():
 	"""Parse and check the arguments of both modes."""
 	parser = argparse.ArgumentParser(description=__doc__)
 	parser.add_argument("--mode", choices=("ffn", "block"), default="ffn",
-			    help="ffn: QFF1 shared expert (default); block: SNBK block 0")
+			    help="ffn: QFF1 shared expert (default); block: SNBK block 0, "
+			    "or blocks 0 and 1 with the two packages of block 1")
 	parser.add_argument("--host", required=True, help="operator-approved USER@HOST")
 	parser.add_argument("--client", required=True)
 	parser.add_argument("--worker", required=True, help="absolute path on REDS")
@@ -45,12 +46,18 @@ def parse_options():
 	parser.add_argument("--verify", action="store_true", help="ffn only")
 	parser.add_argument("--hc-package", metavar="FILE",
 			    help="block: local hyper-connection weights, never sent")
+	parser.add_argument("--block1-hc-package", metavar="FILE",
+			    help="block: the same for block 1; the rows are then the PLE fixture")
+	parser.add_argument("--ple-package", metavar="FILE",
+			    help="block: local PLE weights, with --block1-hc-package; never sent")
 	parser.add_argument("--input-f32", metavar="FILE", help="local native FP32 rows")
 	parser.add_argument("--output-f32", metavar="FILE", help="new local file for the results")
 	options = parser.parse_args()
 
 	if (options.input_f32 is None) != (options.output_f32 is None):
 		parser.error("--input-f32 and --output-f32 go together")
+	if (options.block1_hc_package is None) != (options.ple_package is None):
+		parser.error("--block1-hc-package and --ple-package go together")
 	if options.mode == "block":
 		if options.rounds is not None or options.verify:
 			parser.error("--rounds and --verify do not exist in block mode")
@@ -58,10 +65,13 @@ def parse_options():
 			parser.error("block mode needs --hc-package, --input-f32 and --output-f32")
 		if not os.path.isfile(options.hc_package):
 			parser.error("the HC package is not a regular file")
+		if options.ple_package is not None and \
+		   not all(map(os.path.isfile, (options.block1_hc_package, options.ple_package))):
+			parser.error("a package of block 1 is not a regular file")
 		if not os.path.isdir(os.path.dirname(os.path.abspath(options.output_f32))):
 			parser.error("the directory of the FP32 output does not exist")
-	elif options.hc_package is not None:
-		parser.error("--hc-package needs --mode block")
+	elif options.hc_package is not None or options.ple_package is not None:
+		parser.error("the HC and PLE packages need --mode block")
 
 	if options.backend is None:
 		options.backend = "cpu" if options.mode == "block" else "cuda"
@@ -137,15 +147,19 @@ def run_block(options):
 	are known. os.link() refuses an existing name.
 	"""
 	worker = [options.worker, "--backend", options.backend]
+	client = [options.client, "--stdio", "--hc-package", options.hc_package,
+		  "--input-f32", options.input_f32]
+	if options.ple_package is not None:
+		worker.extend(("--blocks", "2"))
+		client.extend(("--block1-hc-package", options.block1_hc_package,
+			       "--ple-package", options.ple_package))
 	for path in options.shard:
 		worker.extend(("--shard", path))
 
 	parent = os.path.dirname(os.path.abspath(options.output_f32))
 	with tempfile.TemporaryDirectory(prefix=".snr-block-", dir=parent) as staging:
 		result = os.path.join(staging, "result.f32")
-		status = relay(options, worker, [
-			options.client, "--stdio", "--hc-package", options.hc_package,
-			"--input-f32", options.input_f32, "--output-f32", result])
+		status = relay(options, worker, [*client, "--output-f32", result])
 		if status == 0:
 			os.link(result, options.output_f32)
 		return status

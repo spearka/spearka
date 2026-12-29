@@ -3,6 +3,8 @@
 # Copyright (c) 2026 REDS Institute (HEIG-VD), Author: daniel.rossier@heig-vd.ch
 """Compare two residual files: native FP32, 4 streams of 2048 values per row.
 
+The files hold the streams after a block or after the PLE, up to 16 rows.
+
 With --base, also compare what a module added to its input streams: a small
 contribution can be wrong and still look right next to a large residual.
 

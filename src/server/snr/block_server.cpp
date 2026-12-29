@@ -1,6 +1,6 @@
 /* SPDX-License-Identifier: Apache-2.0 */
 /* Copyright (c) 2026 REDS Institute (HEIG-VD), Author: daniel.rossier@heig-vd.ch */
-/* Qwen4exp block-0 worker: one SNBK connection and one sequence on the standard streams. */
+/* Worker of the first Qwen4exp blocks: one SNBK connection, one sequence, standard streams. */
 
 #include <common/snr/block.h>
 #include <common/snr/ffn.h>
@@ -22,62 +22,87 @@
 
 namespace snr::block {
 
-/** @brief The two stages of block 0 and the recurrent state of the connection. */
+/** @brief The two stages of one block and its own recurrent state. */
 
-class BlockWorker final : public Stages
-{
+struct BlockStages {
 	linear::RecurrentStage mixer = {};
 	linear::RecurrentState state = {};
 	moe::Stage mixture = {};
+};
+
+/** @brief The stages of the blocks 0 to n - 1, for the sequence of the connection. */
+
+class BlockWorker final : public Stages
+{
+	std::vector<BlockStages> blocks;
 	moe::Result scratch;
 
 public:
 	/**
-	 * @brief Loads both stages and starts the sequence. Call close() even on failure.
+	 * @brief Loads the stages and starts the sequence. Call close() even on failure.
+	 *
+	 * @param count  Number of blocks, from block 0.
 	 * @return 0, or -1 with pending error.
-	 * @exception ValueError if the model does not match the protocol.
+	 * @exception ValueError if the model does not match the protocol, or if a block has
+	 *                       full attention or is not a main block.
 	 * @exception OSError if a shard cannot be read.
 	 * @exception RuntimeError if GGML cannot allocate the weights.
 	 */
 
-	int create(ggml_backend_t backend, const std::vector<std::string> &paths);
+	int create(ggml_backend_t backend, const std::vector<std::string> &paths, uint32_t count);
 
 	/** @brief Releases the weights, not the backend. */
 
 	void close(void);
 
-	int attention(const std::vector<float> &row, std::vector<float> *result) override;
-	int experts(const std::vector<float> &row, std::vector<float> *result) override;
+	int attention(uint32_t layer, const std::vector<float> &row,
+		      std::vector<float> *result) override;
+	int experts(uint32_t layer, const std::vector<float> &row,
+		    std::vector<float> *result) override;
 };
 
-int BlockWorker::create(ggml_backend_t backend, const std::vector<std::string> &paths)
+int BlockWorker::create(ggml_backend_t backend, const std::vector<std::string> &paths,
+			uint32_t count)
 {
-	if (linear::RecurrentStage::create(&mixer, backend, paths) < 0 ||
-	    moe::Stage::create(&mixture, backend, paths) < 0)
-		return -1;
+	uint32_t layer;
 
-	if (mixer.stage().hidden != hidden || mixture.hidden != hidden)
-		return SP_RAISE_INT(&ValueError, "SNBK needs a model of hidden size %u", hidden);
+	blocks.resize(count);
+	for (layer = 0; layer < count; layer++) {
+		BlockStages &block = blocks[layer];
 
-	mixer.reset(&state);
+		if (linear::RecurrentStage::create(&block.mixer, backend, paths, layer) < 0 ||
+		    moe::Stage::create(&block.mixture, backend, paths, layer) < 0)
+			return -1;
+
+		if (block.mixer.stage().hidden != hidden || block.mixture.hidden != hidden)
+			return SP_RAISE_INT(&ValueError, "SNBK needs a model of hidden size %u", hidden);
+
+		block.mixer.reset(&block.state);
+	}
 
 	return 0;
 }
 
 void BlockWorker::close(void)
 {
-	mixture.close();
-	mixer.close();
+	for (BlockStages &block : blocks) {
+		block.mixture.close();
+		block.mixer.close();
+	}
 }
 
-int BlockWorker::attention(const std::vector<float> &row, std::vector<float> *result)
+int BlockWorker::attention(uint32_t layer, const std::vector<float> &row,
+			   std::vector<float> *result)
 {
-	return mixer.run(row, &state, result);
+	BlockStages &block = blocks[layer];
+
+	return block.mixer.run(row, &block.state, result);
 }
 
-int BlockWorker::experts(const std::vector<float> &row, std::vector<float> *result)
+int BlockWorker::experts(uint32_t layer, const std::vector<float> &row,
+			 std::vector<float> *result)
 {
-	if (mixture.run(row, &scratch) < 0)
+	if (blocks[layer].mixture.run(row, &scratch) < 0)
 		return -1;
 
 	result->swap(scratch.output);
@@ -91,6 +116,7 @@ struct Options {
 	unsigned threads = 2;
 	unsigned device = 0;
 	bool cuda = false;
+	Mode mode;
 	std::vector<std::string> paths;
 };
 
@@ -99,6 +125,7 @@ struct Options {
 static int block_options(int argc, char **argv, Options *opts)
 {
 	const char *key, *value;
+	unsigned blocks;
 	int i;
 
 	for (i = 1; i < argc; i += 2) {
@@ -112,6 +139,11 @@ static int block_options(int argc, char **argv, Options *opts)
 		} else if (!strcmp(key, "--backend") &&
 			   (!strcmp(value, "cpu") || !strcmp(value, "cuda"))) {
 			opts->cuda = !strcmp(value, "cuda");
+		} else if (!strcmp(key, "--blocks")) {
+			if (ffn::FfnProtocol::number(value, 1, main_blocks, &blocks) < 0)
+				return -1;
+			opts->mode.version = chain_version;
+			opts->mode.blocks = blocks;
 		} else if (!strcmp(key, "--threads")) {
 			if (ffn::FfnProtocol::number(value, 1, 32, &opts->threads) < 0)
 				return -1;
@@ -188,11 +220,12 @@ static int block_run(const Options &opts, int out)
 	if (!backend)
 		return -1;
 
-	rc = worker.create(backend, opts.paths);
+	rc = worker.create(backend, opts.paths, opts.mode.blocks);
 	if (!rc) {
-		fprintf(stderr, "SNBK ready backend=%s\n", opts.cuda ? "cuda" : "cpu");
+		fprintf(stderr, "SNBK ready backend=%s version=%u blocks=%u\n",
+			opts.cuda ? "cuda" : "cpu", opts.mode.version, opts.mode.blocks);
 		rc = BlockProtocol::serve(STDIN_FILENO, out, opts.cuda ? backend_cuda : backend_cpu,
-					  &worker);
+					  &worker, opts.mode);
 	}
 
 	worker.close();
@@ -203,7 +236,7 @@ static int block_run(const Options &opts, int out)
 
 }
 
-/** @brief Runs the block-0 worker. */
+/** @brief Runs the worker: version 1 with block 0, or version 2 with --blocks. */
 
 SP_PROGRAM int main(int argc, char **argv)
 {
@@ -212,8 +245,8 @@ SP_PROGRAM int main(int argc, char **argv)
 
 	sp_init();
 	if (argc == 2 && !strcmp(argv[1], "--help")) {
-		printf("snr-block-server --shard FILE ... [--backend cpu|cuda] [--device N] "
-		       "[--threads N]\n");
+		printf("snr-block-server --shard FILE ... [--blocks N] [--backend cpu|cuda] "
+		       "[--device N] [--threads N]\n");
 		return 0;
 	}
 

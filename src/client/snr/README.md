@@ -15,7 +15,7 @@ inference adapter: no program here generates text. Worker, tests and architectur
 | `snr-hc-verify` | [Checks `snrhc` on real weights](#real-weight-verification-snr-hc-verify) | Private weight package and local FP32 rows | On request, with `SNR_TOKENIZER_ROOT` |
 | `snr_ple`, `snr-ple-test` | [N-gram hash embedding](#n-gram-hash-embedding-snr_ple) of block 1: library and its test | Synthetic | On request, with `SNR_TOKENIZER_ROOT`; the test only in a standalone client build |
 | `snr-ple-verify` | [Runs `snr_ple` on real weights](#real-weight-validation-snr-ple-verify), for a comparison with the llama.cpp graph | Private packages and the output of `snr-block-client` | On request, with `SNR_TOKENIZER_ROOT` |
-| `snr-block-client` | [Block 0](#block-0-client-snr-block-client): local hyper-connections, remote attention and MoE | Private weight package and local FP32 rows | On request, with `SNR_TOKENIZER_ROOT` |
+| `snr-block-client` | [Block 0](#block-0-client-snr-block-client), or [blocks 0 and 1 with the PLE](#blocks-0-and-1-with-the-ple): local hyper-connections and PLE, remote attention and MoE | Private weight packages and local FP32 rows | On request, with `SNR_TOKENIZER_ROOT` |
 
 `snr_ssh.py` connects a client to its remote worker over one SSH session: `snr-ffn-client` and
 `snr-ffn-server` by default, `snr-block-client` and `snr-block-server` with `--mode block`. Shared
@@ -130,7 +130,7 @@ one:
 It also needs, copied from the model, `general.architecture`,
 `qwen4exp.embedding_length` (2048), `qwen4exp.hyper_connection.count` (4),
 `qwen4exp.hyper_connection.low_rank` (256) and `qwen4exp.attention.layer_norm_rms_epsilon`.
-`snr-block-client` and `snr-hc-verify` use block 0 only. The tensors of block `N`, for `MODULE` = `attn` (before the token mixer) and `ffn` (before the MoE), with
+`snr-hc-verify` uses block 0 only, and `snr-block-client` blocks 0 and 1. The tensors of block `N`, for `MODULE` = `attn` (before the token mixer) and `ffn` (before the MoE), with
 GGML dimensions, fastest first:
 
 | Tensor | Dimensions | Type |
@@ -197,7 +197,7 @@ or below 1, it is not. `library_ms` is one call without warm-up, graph construct
 
 ## N-gram hash embedding (snr_ple)
 
-`snr_ple` is a static library, used by `snr-ple-verify` only. `src/include/client/snr/ple.h` gives the PLE
+`snr_ple` is a static library, used by `snr-ple-verify` and `snr-block-client`. `src/include/client/snr/ple.h` gives the PLE
 module, which the reference applies to the residual streams before the hyper-connections of block 1.
 It follows `set_input()`, `build_inp_ple()` and `build_ple()` of `qwen4exp.cpp`, on the local CPU and
 with the GGML of `SNR_TOKENIZER_ROOT`.
@@ -248,12 +248,12 @@ page of a mapped file kills the process.
 The test compares the row indices exactly, and the streams with scalar formulas written without GGML,
 within 2e-5 plus the effect of an uncertain BF16 rounding. It uses F32 weights, then IQ4_NL, Q8_0 and
 BF16 ones, in one run, in chunks and token by token. It also checks the refusal of invalid metadata,
-tensors, truncated files, inputs and states. It covers neither the real weights nor a comparison with
-a run of the original graph.
+tensors, truncated files, inputs and states. This test uses no real weights. The comparison with the
+original graph on the real ones was done separately, on 2026-12-29, as described below.
 
 ### Real-weight validation (snr-ple-verify)
 
-**Status: run once on real weights, with exact agreement on 16 tokens, on CPU.** Both comparisons of
+**Status: run on real weights on 2026-12-29, with exact agreement on 16 tokens, on CPU.** Both comparisons of
 step 5 met a limit of 0. Figures and limits are in the
 [recorded result](../../server/snr/docs/QWEN4_FFN.md#observed-ple-result).
 
@@ -343,14 +343,67 @@ ctest --test-dir build-snr-block-client -R '^snr_block_client$' --output-on-fail
 
 It compares the requests (order, ids, bytes) and the output exactly. It also checks the refusal of
 malformed answers and disconnections, that nothing is published when the worker fails, and the
-command lines of the QFF1 mode. It covers neither the real worker, SSH and weights, nor the general
-hyper-connection formulas, which `snr_hc` checks.
+command lines of the QFF1 mode. It does the same for blocks 0 and 1, with a synthetic PLE package whose
+rows depend on the tokens. It covers neither the real worker, SSH and weights, nor the general formulas,
+which `snr_hc` and `snr_ple` check.
 
 With the real worker, SSH and weights, the output for 6 synthetic rows is identical to that of the
 original llama.cpp graph, on CPU. To reproduce it, run the command above, then the
 [reference and the comparison](../../server/snr/docs/QWEN4_FFN.md#block-0-reference-from-the-llamacpp-graph)
 on the same input. Figures and limits are in the
 [recorded result](../../server/snr/docs/QWEN4_FFN.md#observed-laptopreds-block-0-2026-12-28).
+
+### Blocks 0 and 1 with the PLE
+
+**Status: run on the real weights on 2026-12-29, with exact agreement on one 16-token CPU test.** See the
+[recorded result](../../server/snr/docs/QWEN4_FFN.md#observed-laptopreds-blocks-0-and-1-2026-12-29).
+
+With `--block1-hc-package` and `--ple-package`, which go together, the client runs for each row, on one
+connection:
+
+1. block 0, as above;
+2. the [PLE](#n-gram-hash-embedding-snr_ple) of block 1, locally, on the mapped package;
+3. the hyper-connections of block 1 locally, its attention and MoE on the worker.
+
+- The tokens are the 16 of `src/include/common/snr/ple_fixture.h`, compiled into the client. Only the
+  local PLE reads them; no frame holds a token ID. The input must be their 16 embeddings, written by
+  `snr-ple-verify embed`. The client checks the number of rows, not their values: other rows give a
+  wrong result, which only the comparison shows.
+- The connection uses [SNBK version 2](../../server/snr/docs/QWEN4_FFN.md#version-2-several-blocks), and
+  the worker needs `--blocks 2`, which `snr_ssh.py` adds. A worker of version 1, or with another number of
+  blocks, is refused. The worker needs about twice the memory of block 0.
+- The output holds the streams after block 1, in the same layout. The steps of block 1 are reported with
+  the prefix `block1_`, and the PLE as `ple`.
+
+```bash
+# 1. where the shards are: the HC package of block 1, then copy it to the laptop
+snr-hc-export --layer 1 hc1.gguf SHARD1 SHARD2 SHARD3
+
+# 2. laptop: embeddings of the fixture tokens
+build-snr-ple/snr-ple-verify embed client.gguf ple-rows.f32
+
+# 3. laptop: the chain
+python3 src/client/snr/snr_ssh.py --mode block --host USER@REDS_HOST \
+    --client ./build-snr-block-client/snr-block-client \
+    --worker /absolute/remote/snr-block-server \
+    --shard /absolute/model-00001-of-00003.gguf \
+    --shard /absolute/model-00002-of-00003.gguf \
+    --shard /absolute/model-00003-of-00003.gguf \
+    --hc-package hc.gguf --block1-hc-package hc1.gguf --ple-package ple.gguf \
+    --input-f32 ple-rows.f32 --output-f32 block1.f32
+
+# 4. where the shards are: the reference, then copy block1-reference.f32 to the laptop
+build-snr-reference/snr-block-reference --model /absolute/model-00001-of-00003.gguf \
+    --ple-before-f32 ple-before.f32 --ple-after-f32 ple-after.f32 \
+    --block1-f32 block1-reference.f32 --threads 4
+
+# 5. laptop
+python3 src/server/snr/reference/compare_block.py --max-abs 0 \
+    --reason 'same GGML revision and kernels' block1-reference.f32 block1.f32
+```
+
+If step 5 is not exact, first run the [PLE validation](#real-weight-validation-snr-ple-verify), which
+compares block 0 and the PLE separately.
 
 ## Reproducing the tests
 
@@ -414,7 +467,11 @@ Still missing:
   weights and the CPU backend, matches the original llama.cpp graph exactly on 6 synthetic rows: see
   the [block-0 result](../../server/snr/docs/QWEN4_FFN.md#observed-laptopreds-block-0-2026-12-28).
   Other inputs, longer sequences and CUDA have not been compared.
-- **Text generation.** Only block 0 of the 40 blocks is distributed. There is no output head,
-  sampling or detokenization either.
+- **Blocks 0 and 1 beyond one CPU test.** With the PLE and real weights, the chain matches the llama.cpp
+  graph exactly after block 1, on the 16 synthetic fixture tokens: see the
+  [blocks 0 and 1 result](../../server/snr/docs/QWEN4_FFN.md#observed-laptopreds-blocks-0-and-1-2026-12-29).
+  Other inputs, longer sequences and CUDA have not been compared.
+- **Text generation.** Only blocks 0 and 1 of the 40 blocks can be distributed. Full attention, needed
+  from block 3 on, is not implemented. There is no output head, sampling or detokenization either.
 - **Confidentiality.** Keeping text and token IDs local does not stop a worker from inferring them
   from activations, and this has not been evaluated. Send only synthetic data.

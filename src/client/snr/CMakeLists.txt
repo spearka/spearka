@@ -90,13 +90,13 @@ if(SNR_TOKENIZER_ROOT)
     BUILD_RPATH "${SNR_TOKENIZER_ROOT}/build/bin")
   target_link_libraries(snr-ple-verify PRIVATE snr_ple)
 
-  # Built on request only, like the block-0 worker it talks to.
+  # Built on request only, like the block worker it talks to.
   add_executable(snr-block-client EXCLUDE_FROM_ALL block_client.cpp)
   target_compile_options(snr-block-client PRIVATE -Wall -Wextra)
   target_link_options(snr-block-client PRIVATE -Wl,--disable-new-dtags)
   set_target_properties(snr-block-client PROPERTIES
     BUILD_RPATH "${SNR_TOKENIZER_ROOT}/build/bin")
-  target_link_libraries(snr-block-client PRIVATE snrhc snrblockprotocol)
+  target_link_libraries(snr-block-client PRIVATE snrhc snr_ple snrblockprotocol)
   if(DEFINED SPEARKA_BIN_DIR)
     set_target_properties(snr-block-client PROPERTIES RUNTIME_OUTPUT_DIRECTORY "${SPEARKA_BIN_DIR}")
   elseif(DEFINED SNR_STANDALONE_BIN_DIR)
@@ -109,7 +109,7 @@ if(SNR_TOKENIZER_ROOT)
     add_test(NAME snr_block_client COMMAND "${Python3_EXECUTABLE}"
       "${CMAKE_CURRENT_SOURCE_DIR}/tests/block_integration.py" "$<TARGET_FILE:snr-block-client>"
       "${CMAKE_CURRENT_SOURCE_DIR}/snr_ssh.py")
-    set_tests_properties(snr_block_client PROPERTIES TIMEOUT 120)
+    set_tests_properties(snr_block_client PROPERTIES TIMEOUT 300)
     add_executable(snr-hc-test EXCLUDE_FROM_ALL tests/hc_test.cpp)
     target_compile_options(snr-hc-test PRIVATE -Wall -Wextra)
     target_link_options(snr-hc-test PRIVATE -Wl,--disable-new-dtags)

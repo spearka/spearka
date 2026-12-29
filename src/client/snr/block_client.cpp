@@ -1,10 +1,16 @@
 /* SPDX-License-Identifier: Apache-2.0 */
 /* Copyright (c) 2026 REDS Institute (HEIG-VD), Author: daniel.rossier@heig-vd.ch */
-/* Qwen4exp block 0 on local rows: hyper-connections here, attention and MoE on the worker. */
+/*
+ * Qwen4exp block 0 on local rows: hyper-connections here, attention and MoE on the worker.
+ * The chain adds the PLE, computed here from the fixture tokens, then block 1 on the same
+ * connection.
+ */
 
 #include <client/snr/hc.h>
+#include <client/snr/ple.h>
 #include <common/snr/block.h>
 #include <common/snr/ffn.h>
+#include <common/snr/ple_fixture.h>
 #include <common/sp_app.h>
 #include <common/sp_fs.h>
 
@@ -26,35 +32,39 @@ constexpr size_t max_rows = 4096;
 constexpr size_t streams = 4;
 constexpr size_t residual_values = hidden * streams;
 
-/* The worker reads about 1 GB of weights before it answers the hello. */
+/* The worker reads about 1 GB of weights per block before it answers the hello. */
 
 constexpr unsigned setup_seconds = 600;
 
-/** @brief The measured steps of a row. The two cuts include the network and the worker. */
+/* The chain: block 0, the PLE that starts block 1, then block 1. */
+
+constexpr uint32_t chain_blocks = 2;
+constexpr uint32_t ple_layer = 1;
+
+/** @brief The measured steps of a block. The two cuts include the network and the worker. */
 
 enum Step {
-	STEP_INIT,
 	STEP_ATTN_PRE,
 	STEP_ATTENTION,
 	STEP_ATTN_POST,
 	STEP_FFN_PRE,
 	STEP_MOE,
 	STEP_FFN_POST,
-	STEP_ROW,
 	STEP_COUNT
 };
 
 static const char *const step_names[STEP_COUNT] = {
-	"hc_init", "hc_attn_pre", "attention_cut", "hc_attn_post",
-	"hc_ffn_pre", "moe_cut", "hc_ffn_post", "row_end_to_end"
+	"hc_attn_pre", "attention_cut", "hc_attn_post", "hc_ffn_pre", "moe_cut", "hc_ffn_post"
 };
 
-/** @brief Parsed client options. */
+/** @brief Parsed client options. The last two go together and select the chain. */
 
 struct Options {
 	const char *package = NULL;
 	const char *input = NULL;
 	const char *output = NULL;
+	const char *next_package = NULL;
+	const char *ple_package = NULL;
 	bool stdio = false;
 };
 
@@ -75,53 +85,85 @@ static double block_now(void)
 	return time.count();
 }
 
-/** @brief The local half of block 0, with the duration of each step. */
+/** @brief Records the time since the mark and moves the mark. */
+
+static void block_lap(std::vector<double> *timings, double *mark)
+{
+	const double now = block_now();
+
+	timings->push_back(now - *mark);
+	*mark = now;
+}
+
+/** @brief Prints the median, the 95th percentile and the sum of a step, and sorts its values. */
+
+static void block_report(const char *prefix, const char *name, std::vector<double> *values)
+{
+	const size_t count = values->size();
+	double total = 0;
+
+	for (double value : *values)
+		total += value;
+
+	std::sort(values->begin(), values->end());
+	fprintf(stderr, "SNBK step=%s%s p50_ms=%.6g p95_ms=%.6g total_ms=%.6g\n", prefix, name,
+		(*values)[count / 2], (*values)[(95 * count + 99) / 100 - 1], total);
+}
+
+/** @brief The local half of one block, with the duration of each step. */
 
 class BlockRunner
 {
 	hc::HyperConnection attn = {};
 	hc::HyperConnection ffn = {};
 	std::vector<double> timings[STEP_COUNT];
-
-	void lap(Step step, double *mark);
+	uint32_t layer = 0;
 
 public:
 	/**
 	 * @brief Loads both hyper-connection modules. Call close() even on failure.
+	 *
+	 * @param index  Block that the package must hold, from 0.
 	 * @return 0, or -1 with pending error.
 	 * @exception ValueError if the package does not match the protocol.
 	 * @exception OSError if the package cannot be opened.
 	 */
 
-	int create(const char *package);
+	int create(const char *package, uint32_t index);
 
 	/** @brief Releases the weights. */
 
 	void close(void);
 
+	/** @brief Makes the residual streams of an input row. @return 0, or -1 with pending error. */
+
+	int init(const floats &row, floats *initial) const;
+
 	/**
-	 * @brief Runs one row through the block and appends its residual streams.
+	 * @brief Runs one token through the block.
 	 *
 	 * @param client    Connection; its worker keeps the recurrent state.
-	 * @param row       Input row, hidden values.
-	 * @param residual  Receives residual_values more values, stream after stream.
+	 * @param position  Position of the token, from 0.
+	 * @param initial   Residual streams before the block.
+	 * @param last      Receives those after the block, stream after stream.
 	 * @return 0, or -1 with pending error.
 	 * @exception ValueError if a value or an answer is invalid.
 	 * @exception RuntimeError if GGML fails.
 	 * @exception OSError if the transport fails.
 	 */
 
-	int run(BlockClient *client, const floats &row, floats *residual);
+	int run(BlockClient *client, uint32_t position, const floats &initial, floats *last);
 
-	/** @brief Prints the median, the 95th percentile and the sum of each step. */
+	/** @brief Prints the durations of the steps, each name after a prefix. */
 
-	void report(void);
+	void report(const char *prefix);
 };
 
-int BlockRunner::create(const char *package)
+int BlockRunner::create(const char *package, uint32_t index)
 {
-	if (hc::HyperConnection::create(&attn, package, "attn") < 0 ||
-	    hc::HyperConnection::create(&ffn, package, "ffn") < 0)
+	layer = index;
+	if (hc::HyperConnection::create(&attn, package, "attn", layer) < 0 ||
+	    hc::HyperConnection::create(&ffn, package, "ffn", layer) < 0)
 		return -1;
 
 	if (attn.hidden != static_cast<int64_t>(hidden) ||
@@ -138,77 +180,177 @@ void BlockRunner::close(void)
 	ffn.close();
 }
 
-/** @brief Records the time since the mark and moves the mark. */
-
-void BlockRunner::lap(Step step, double *mark)
+int BlockRunner::init(const floats &row, floats *initial) const
 {
-	const double now = block_now();
-
-	timings[step].push_back(now - *mark);
-	*mark = now;
+	return attn.init(row, initial);
 }
 
-int BlockRunner::run(BlockClient *client, const floats &row, floats *residual)
+int BlockRunner::run(BlockClient *client, uint32_t position, const floats &initial, floats *last)
 {
-	floats initial, middle, last, mixed, inject, result;
+	floats middle, mixed, inject, result;
 	double mark = block_now();
-	double start = mark;
-
-	if (attn.init(row, &initial) < 0)
-		return -1;
-	lap(STEP_INIT, &mark);
 
 	if (attn.pre(initial, &mixed, &inject) < 0)
 		return -1;
-	lap(STEP_ATTN_PRE, &mark);
+	block_lap(&timings[STEP_ATTN_PRE], &mark);
 
-	if (client->exchange(attention_op, mixed, &result) < 0)
+	if (client->exchange(attention_op, layer, position, mixed, &result) < 0)
 		return -1;
-	lap(STEP_ATTENTION, &mark);
+	block_lap(&timings[STEP_ATTENTION], &mark);
 
 	if (attn.post(initial, result, inject, &middle) < 0)
 		return -1;
-	lap(STEP_ATTN_POST, &mark);
+	block_lap(&timings[STEP_ATTN_POST], &mark);
 
 	if (ffn.pre(middle, &mixed, &inject) < 0)
 		return -1;
-	lap(STEP_FFN_PRE, &mark);
+	block_lap(&timings[STEP_FFN_PRE], &mark);
 
-	if (client->exchange(moe_op, mixed, &result) < 0)
+	if (client->exchange(moe_op, layer, position, mixed, &result) < 0)
 		return -1;
-	lap(STEP_MOE, &mark);
+	block_lap(&timings[STEP_MOE], &mark);
 
-	if (ffn.post(middle, result, inject, &last) < 0)
+	if (ffn.post(middle, result, inject, last) < 0)
 		return -1;
-	lap(STEP_FFN_POST, &mark);
-
-	if (last.size() != residual_values)
-		return SP_RAISE_INT(&ValueError, "unexpected residual size");
-
-	residual->insert(residual->end(), last.begin(), last.end());
-	lap(STEP_ROW, &start);
+	block_lap(&timings[STEP_FFN_POST], &mark);
 
 	return 0;
 }
 
-void BlockRunner::report(void)
+void BlockRunner::report(const char *prefix)
 {
-	double total;
-	size_t step, count;
+	size_t step;
 
-	for (step = 0; step < STEP_COUNT; step++) {
-		std::vector<double> &values = timings[step];
+	for (step = 0; step < STEP_COUNT; step++)
+		block_report(prefix, step_names[step], &timings[step]);
+}
 
-		total = 0;
-		for (double value : values)
-			total += value;
+/**
+ * @brief The local work of one sequence: block 0, then the PLE and block 1 in the chain.
+ *
+ * The tokens of the chain are those of the fixture. Only the PLE reads them, here.
+ */
 
-		count = values.size();
-		std::sort(values.begin(), values.end());
-		fprintf(stderr, "SNBK step=%s p50_ms=%.6g p95_ms=%.6g total_ms=%.6g\n",
-			step_names[step], values[count / 2], values[(95 * count + 99) / 100 - 1],
-			total);
+class ModelRunner
+{
+	BlockRunner blocks[chain_blocks];
+	ple::PleStage memory = {};
+	ple::SequenceState history = {};
+	bool chain = false;
+	std::vector<double> init_times;
+	std::vector<double> ple_times;
+	std::vector<double> row_times;
+
+public:
+	/**
+	 * @brief Loads the packages and starts the sequence. Call close() even on failure.
+	 * @return 0, or -1 with pending error.
+	 * @exception ValueError if a package does not match the protocol or the fixture.
+	 * @exception OSError if a package cannot be opened.
+	 */
+
+	int create(const Options &opts);
+
+	/** @brief Releases the weights. */
+
+	void close(void);
+
+	/** @brief Gives the protocol version and the blocks that the worker must have. */
+
+	Mode mode(void) const;
+
+	/**
+	 * @brief Runs the next row and appends the residual streams after the last block.
+	 *
+	 * @param position  Position of the row, from 0. In the chain, it also selects the token.
+	 * @param row       Input row, hidden values.
+	 * @param residual  Receives residual_values more values, stream after stream.
+	 * @return 0, or -1 with pending error. The errors are those of BlockRunner::run().
+	 */
+
+	int run(BlockClient *client, uint32_t position, const floats &row, floats *residual);
+
+	/** @brief Prints the durations of the steps. */
+
+	void report(void);
+};
+
+int ModelRunner::create(const Options &opts)
+{
+	if (blocks[0].create(opts.package, 0) < 0)
+		return -1;
+	if (!opts.ple_package)
+		return 0;
+
+	chain = true;
+	if (blocks[1].create(opts.next_package, 1) < 0 ||
+	    ple::PleStage::create(&memory, opts.ple_package, ple_layer) < 0)
+		return -1;
+	if (memory.hidden != static_cast<int64_t>(hidden) ||
+	    memory.streams != static_cast<int64_t>(streams))
+		return SP_RAISE_INT(&ValueError, "SNBK needs a PLE package of 4 streams of %u values",
+				    hidden);
+	if (memory.eos_token() != ple_fixture::eos)
+		return SP_RAISE_INT(&ValueError, "the EOS token of the package is not that of the fixture");
+
+	memory.reset(&history);
+
+	return 0;
+}
+
+void ModelRunner::close(void)
+{
+	for (BlockRunner &block : blocks)
+		block.close();
+	memory.close();
+}
+
+Mode ModelRunner::mode(void) const
+{
+	return chain ? Mode{chain_version, chain_blocks} : Mode{};
+}
+
+int ModelRunner::run(BlockClient *client, uint32_t position, const floats &row, floats *residual)
+{
+	floats input, output;
+	double mark = block_now();
+	double start = mark;
+
+	if (blocks[0].init(row, &input) < 0)
+		return -1;
+	block_lap(&init_times, &mark);
+
+	if (blocks[0].run(client, position, input, &output) < 0)
+		return -1;
+
+	if (chain) {
+		mark = block_now();
+		if (memory.run({ple_fixture::tokens[position]}, position, output, &history, &input) < 0)
+			return -1;
+		block_lap(&ple_times, &mark);
+
+		if (blocks[1].run(client, position, input, &output) < 0)
+			return -1;
 	}
+
+	if (output.size() != residual_values)
+		return SP_RAISE_INT(&ValueError, "unexpected residual size");
+
+	residual->insert(residual->end(), output.begin(), output.end());
+	block_lap(&row_times, &start);
+
+	return 0;
+}
+
+void ModelRunner::report(void)
+{
+	block_report("", "hc_init", &init_times);
+	blocks[0].report("");
+	if (chain) {
+		block_report("", "ple", &ple_times);
+		blocks[1].report("block1_");
+	}
+	block_report("", "row_end_to_end", &row_times);
 }
 
 /**
@@ -305,6 +447,10 @@ static int block_options(int argc, char **argv, Options *opts)
 			value = &opts->input;
 		else if (!strcmp(argv[i], "--output-f32"))
 			value = &opts->output;
+		else if (!strcmp(argv[i], "--block1-hc-package"))
+			value = &opts->next_package;
+		else if (!strcmp(argv[i], "--ple-package"))
+			value = &opts->ple_package;
 		else
 			return SP_RAISE_INT(&ValueError, "invalid client option");
 
@@ -315,6 +461,8 @@ static int block_options(int argc, char **argv, Options *opts)
 	if (!opts->stdio || !opts->package || !opts->input || !opts->output)
 		return SP_RAISE_INT(&ValueError, "--stdio, --hc-package, --input-f32 and --output-f32 "
 				    "are required");
+	if (!opts->next_package != !opts->ple_package)
+		return SP_RAISE_INT(&ValueError, "--block1-hc-package and --ple-package go together");
 
 	return 0;
 }
@@ -343,7 +491,7 @@ static int block_output(void)
  * @return 0, or -1 with pending error and no output file.
  */
 
-static int block_run(const Options &opts, BlockRunner *runner)
+static int block_run(const Options &opts, ModelRunner *runner)
 {
 	floats rows, row, residual;
 	Setup setup;
@@ -360,7 +508,16 @@ static int block_run(const Options &opts, BlockRunner *runner)
 
 	if (!lstat(opts.output, &st) || errno != ENOENT)
 		return SP_RAISE_INT(&OSError, "the output exists or its path is not usable");
-	if (block_load(opts.input, &rows) < 0 || runner->create(opts.package) < 0)
+	if (block_load(opts.input, &rows) < 0)
+		return -1;
+
+	/* The PLE pairs each row with a token of the fixture. */
+
+	count = rows.size() / hidden;
+	if (opts.ple_package && count != ple_fixture::count)
+		return SP_RAISE_INT(&ValueError, "the chain needs one row for each of the %zu fixture tokens",
+				    ple_fixture::count);
+	if (runner->create(opts) < 0)
 		return -1;
 	setup.load = block_now() - mark;
 
@@ -368,7 +525,7 @@ static int block_run(const Options &opts, BlockRunner *runner)
 	if (out < 0)
 		return -1;
 
-	BlockClient client(STDIN_FILENO, out);
+	BlockClient client(STDIN_FILENO, out, runner->mode());
 
 	mark = block_now();
 	if (client.hello(setup_seconds, &backend) < 0)
@@ -377,11 +534,10 @@ static int block_run(const Options &opts, BlockRunner *runner)
 	setup_sent = client.sent;
 	setup_received = client.received;
 
-	count = rows.size() / hidden;
 	residual.reserve(count * residual_values);
 	for (i = 0; i < count; i++) {
 		row.assign(rows.data() + i * hidden, rows.data() + (i + 1) * hidden);
-		if (runner->run(&client, row, &residual) < 0)
+		if (runner->run(&client, static_cast<uint32_t>(i), row, &residual) < 0)
 			return -1;
 	}
 
@@ -408,18 +564,18 @@ static int block_run(const Options &opts, BlockRunner *runner)
 
 }
 
-/** @brief Runs the laptop side of block 0. */
+/** @brief Runs the laptop side of block 0, or of the chain of blocks 0 and 1. */
 
 SP_PROGRAM int main(int argc, char **argv)
 {
 	snr::block::Options opts;
-	snr::block::BlockRunner runner;
+	snr::block::ModelRunner runner;
 	int rc;
 
 	sp_init();
 	if (argc == 2 && !strcmp(argv[1], "--help")) {
 		printf("snr-block-client --stdio --hc-package FILE --input-f32 FILE "
-		       "--output-f32 FILE\n");
+		       "--output-f32 FILE [--block1-hc-package FILE --ple-package FILE]\n");
 		return 0;
 	}
 

@@ -5,13 +5,15 @@
 
 The weights, the rows and the worker answers are synthetic. They are chosen so
 that every FP32 operation is exact, so requests and results are compared byte
-for byte. The gates are constant: snr-hc-test checks the general formulas.
-No network, no GPU, no real worker: a local program stands in for ssh.
+for byte. The gates are constant: snr-hc-test checks the general formulas, and
+snr-ple-test those of the PLE. No network, no GPU, no real worker: a local
+program stands in for ssh.
 """
 
 import json
 import math
 import os
+import re
 import shlex
 import socket
 import stat
@@ -28,11 +30,14 @@ EPSILON = 1e-12
 
 MAGIC = 0x534E424B
 QFF1_MAGIC = 0x534E5231
-VERSION = 1
+VERSION, CHAIN_VERSION = 1, 2
 HELLO, ATTENTION, MOE = 1, 2, 3
 RESPONSE = 0x80000000
-CAPABILITIES = (0x51424C30, 0, HIDDEN, 1, 1)
-HEADER = struct.Struct(">IIIIQ")
+CAPABILITIES = {VERSION: (0x51424C30, 0, HIDDEN, 1, 1),
+		CHAIN_VERSION: (0x51424C31, 2, HIDDEN, 1, 1)}
+
+# Version 2 adds the block and the position.
+HEADERS = {VERSION: struct.Struct(">IIIIQ"), CHAIN_VERSION: struct.Struct(">IIIIQII")}
 WIRE_ROW = struct.Struct(f">{HIDDEN}f")
 
 # One magnitude per row, a power of two: the RMSNorm of such a row is exact.
@@ -41,6 +46,14 @@ SCALES = (0.5, 1.0, 4.0)
 # Wanted 2*sigmoid(inject) of each stream. Only 0, 1 and 2 are exact.
 ATTENTION_SCATTER = (1, 2, 0, 1)
 MOE_SCATTER = (2, 0, 1, 1)
+EQUAL_SCATTER = (1, 1, 1, 1)
+
+# PLE fixture: bigrams, one head, and one table row per remainder of the hash.
+PLE_MULTIPLIERS = (23703573157769, 20109073645365)
+PLE_ROWS = 7
+PLE_KERNEL = 4
+FIXTURE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "..", "..",
+		       "include", "common", "snr", "ple_fixture.h")
 
 HOST = "user@example.invalid"
 WORKER = "/remote/snr worker"
@@ -88,22 +101,117 @@ def combine(streams, scatter, block):
 		for stream, weight in zip(streams, scatter)]
 
 
-def expected_run():
-	"""Return the exact requests of the client and the bytes of its output file."""
-	requests = [(HELLO, 1, b"")]
-	output = []
+class Scenario:
+	"""The exact requests, answers and files of one valid run."""
+
+	def __init__(self, version):
+		self.version = version
+		self.header = HEADERS[version]
+		self.requests = [(HELLO, 1, 0, 0, b"")]
+		self.answers = [struct.pack(">5I", *CAPABILITIES[version])]
+		self.inputs = []
+		self.outputs = []
+
+	def add(self, operation, layer, position, request, answer):
+		"""Add one exchange. Version 1 has no position."""
+		if self.version == VERSION:
+			position = 0
+		self.requests.append((operation, len(self.requests) + 1, layer, position,
+				      WIRE_ROW.pack(*request)))
+		self.answers.append(WIRE_ROW.pack(*answer))
+
+	def run_block(self, layer, position, streams, answers, scatters):
+		"""Add the two exchanges of a block and return the streams after it."""
+		self.add(ATTENTION, layer, position, premix(streams, ATTENTION_GAMMA), answers[0])
+		streams = combine(streams, scatters[0], answers[0])
+		self.add(MOE, layer, position, premix(streams, MOE_GAMMA), answers[1])
+		return combine(streams, scatters[1], answers[1])
+
+	def finish_row(self, row, streams):
+		"""Keep the input row and its result."""
+		self.inputs.append(row)
+		self.outputs.append(sum(streams, []))
+
+	def input_bytes(self):
+		"""Return the content of the input file."""
+		return b"".join(struct.pack(f"={HIDDEN}f", *row) for row in self.inputs)
+
+	def output_bytes(self):
+		"""Return the expected content of the output file."""
+		return b"".join(struct.pack(f"={WIDTH}f", *row) for row in self.outputs)
+
+
+def block_scenario():
+	"""Block 0 alone, over version 1."""
+	scenario = Scenario(VERSION)
 	for row in range(len(SCALES)):
-		streams = [input_row(row)] * STREAMS
-		requests.append((ATTENTION, len(requests) + 1,
-				 WIRE_ROW.pack(*premix(streams, ATTENTION_GAMMA))))
-		streams = combine(streams, ATTENTION_SCATTER, attention_answer(row))
-		requests.append((MOE, len(requests) + 1, WIRE_ROW.pack(*premix(streams, MOE_GAMMA))))
-		for stream in combine(streams, MOE_SCATTER, moe_answer(row)):
-			output.extend(stream)
-	return requests, struct.pack(f"={len(output)}f", *output)
+		values = input_row(row)
+		streams = scenario.run_block(0, 0, [values] * STREAMS,
+					     (attention_answer(row), moe_answer(row)),
+					     (ATTENTION_SCATTER, MOE_SCATTER))
+		scenario.finish_row(values, streams)
+	return scenario
 
 
-# HC package
+def fixture_tokens():
+	"""Read the EOS and the tokens that are compiled into the client."""
+	with open(FIXTURE, encoding="utf-8") as file:
+		text = file.read()
+	eos = int(re.search(r"\beos = (\d+);", text).group(1))
+	names = re.search(r"\btokens\[\] = \{([^}]*)\}", text).group(1).split(",")
+	return eos, [eos if name.strip() == "eos" else int(name) for name in names]
+
+
+def ple_rows(eos, tokens):
+	"""Return the table row of each token, from its bigram. The first one follows an EOS."""
+	rows = []
+	for previous, token in zip([eos] + tokens, tokens):
+		mixed = token * PLE_MULTIPLIERS[0] ^ previous * PLE_MULTIPLIERS[1]
+		rows.append(mixed % 2 ** 64 % PLE_ROWS)
+	return rows
+
+
+def sign(index):
+	"""Sign of a value of the chain rows, the same for every token."""
+	return 1 if index == 0 or (index * 7 + index // 5) % 5 < 3 else -1
+
+
+def scaled(factor):
+	"""Give the values of one magnitude, with the signs of the chain."""
+	return [factor * sign(h) for h in range(HIDDEN)]
+
+
+def chain_scenario():
+	"""Block 0, the PLE and block 1 over version 2.
+
+	The PLE adds r + 1 to the magnitude, r being the table row of the token. The mock
+	MoE of block 0 compensates it, so that block 1 also gets a power of two. A wrong
+	token, history or order then changes the requests of block 1.
+	"""
+	scenario = Scenario(CHAIN_VERSION)
+	eos, tokens = fixture_tokens()
+	rows = ple_rows(eos, tokens)
+	require(len(set(rows)) > 2, "the tokens select too few PLE rows")
+
+	for position, selected in enumerate(rows):
+		scale = SCALES[position % len(SCALES)]
+		wanted = SCALES[(position + 1) % len(SCALES)]
+		added = selected + 1
+		values = scaled(scale)
+		streams = scenario.run_block(0, position, [values] * STREAMS,
+					     (scaled(-1.5 * scale), scaled(wanted - added + 0.5 * scale)),
+					     (EQUAL_SCATTER, EQUAL_SCATTER))
+		streams = [[value + more for value, more in zip(stream, scaled(added))]
+			   for stream in streams]
+		require(streams == [scaled(wanted)] * STREAMS, "inconsistent chain fixture")
+		streams = scenario.run_block(1, position, streams,
+					     (scaled(-1.5 * wanted), moe_answer(position)),
+					     (ATTENTION_SCATTER, MOE_SCATTER))
+		scenario.finish_row(values, streams)
+	return scenario
+
+
+# HC and PLE packages
 
 def inject_matrix(scatter, sign):
 	"""Read only the first normalized value (+1 or -1) and saturate the sigmoid with it."""
@@ -113,52 +221,114 @@ def inject_matrix(scatter, sign):
 	return values
 
 
-def write_package(path):
-	"""Write a GGUF v3 HC package: separate attn weights, merged ffn ones."""
-	def string(text):
-		return struct.pack("<Q", len(text)) + text.encode("ascii")
+# GGUF value types, then tensor types.
 
-	def padded(data):
-		return data + bytes(-len(data) % 32)
+UINT32, INT32, FLOAT32, STRING, ARRAY, UINT64 = 4, 5, 6, 8, 9, 10
+F32, Q8_0 = 0, 8
+
+
+def string(text):
+	"""Encode a GGUF string."""
+	return struct.pack("<Q", len(text)) + text.encode("ascii")
+
+
+def padded(data):
+	"""Align a GGUF section."""
+	return data + bytes(-len(data) % 32)
+
+
+def packed(values):
+	"""Encode FP32 weights."""
+	return struct.pack(f"<{len(values)}f", *values)
+
+
+def write_gguf(path, integers, arrays, tensors):
+	"""Write a GGUF v3 package, with the fields common to all of them."""
+	fields = [string("general.architecture") + struct.pack("<I", STRING) + string("qwen4exp"),
+		  string("qwen4exp.attention.layer_norm_rms_epsilon") +
+		  struct.pack("<If", FLOAT32, EPSILON)]
+	for key, value in (("qwen4exp.embedding_length", HIDDEN),
+			   ("qwen4exp.hyper_connection.count", STREAMS), *integers):
+		fields.append(string(key) + struct.pack("<II", UINT32, value))
+	for key, kind, values in arrays:
+		code = "Q" if kind == UINT64 else "i"
+		fields.append(string(key) + struct.pack(f"<IIQ{len(values)}{code}", ARRAY, kind,
+							len(values), *values))
+
+	infos = b""
+	offset = 0
+	for name, shape, kind, data in tensors:
+		infos += string(name)
+		infos += struct.pack(f"<I{len(shape)}QIQ", len(shape), *shape, kind, offset)
+		offset += len(padded(data))
+
+	head = b"GGUF" + struct.pack("<IQQ", 3, len(tensors), len(fields))
+	with open(path, "wb") as package:
+		package.write(padded(head + b"".join(fields) + infos))
+		for _, _, _, data in tensors:
+			package.write(padded(data))
+
+
+def write_package(path, layer=0, scatters=(ATTENTION_SCATTER, MOE_SCATTER)):
+	"""Write an HC package: separate attn weights, merged ffn ones."""
 
 	# A zero "down" matrix makes every gate sigmoid(0) = 0.5.
 
 	zeros = [0.0] * (WIDTH * RANK)
 	attention_first = 1
-	moe_first = 1 - 1.5 * ATTENTION_SCATTER[0]
+	moe_first = 1 - 1.5 * scatters[0][0]
 	tensors = (
 		("attn_norm", (WIDTH,), sum(ATTENTION_GAMMA, [])),
 		("attn_down", (WIDTH, RANK), zeros),
 		("attn_up", (RANK, WIDTH), zeros),
 		("attn_inject", (WIDTH, STREAMS),
-		 inject_matrix(ATTENTION_SCATTER, math.copysign(1, attention_first))),
+		 inject_matrix(scatters[0], math.copysign(1, attention_first))),
 		("ffn_norm", (HIDDEN, STREAMS), sum(MOE_GAMMA, [])),
 		("ffn_down_inject", (WIDTH, RANK + STREAMS),
-		 zeros + inject_matrix(MOE_SCATTER, math.copysign(1, moe_first))),
+		 zeros + inject_matrix(scatters[1], math.copysign(1, moe_first))),
 		("ffn_up", (RANK, WIDTH), zeros),
 	)
+	identity = [("snr.hc_package.version", 1)] if layer == 0 else \
+		   [("snr.hc_package.version", 2), ("snr.hc_package.layer", layer)]
+	write_gguf(path, [*identity, ("qwen4exp.hyper_connection.low_rank", RANK)], [],
+		   [(f"blk.{layer}.hc_{name}.weight", shape, F32, packed(values))
+		    for name, shape, values in tensors])
 
-	# GGUF value types: 4 is uint32, 6 is float32, 8 is a string. Tensor type 0 is F32.
 
-	fields = [string("general.architecture") + struct.pack("<I", 8) + string("qwen4exp")]
-	for key, value in (("snr.hc_package.version", 1),
-			   ("qwen4exp.embedding_length", HIDDEN),
-			   ("qwen4exp.hyper_connection.count", STREAMS),
-			   ("qwen4exp.hyper_connection.low_rank", RANK)):
-		fields.append(string(key) + struct.pack("<II", 4, value))
-	fields.append(string("qwen4exp.attention.layer_norm_rms_epsilon") +
-		      struct.pack("<If", 6, EPSILON))
+def write_ple(path, eos):
+	"""Write a PLE package of block 1 that adds sign * (row + 1) to each stream.
 
-	infos = b""
-	data = b""
-	for name, shape, values in tensors:
-		infos += string(f"blk.0.hc_{name}.weight")
-		infos += struct.pack(f"<I{len(shape)}QIQ", len(shape), *shape, 0, len(data))
-		data += padded(struct.pack(f"<{len(values)}f", *values))
+	The zero key gives a gate of 0.5, and the zero kernel no convolution. The value
+	matrix reads only the first value of the table row, and doubles it.
+	"""
+	value = bytearray(HIDDEN * HIDDEN * 4)
+	for h in range(HIDDEN):
+		struct.pack_into("<f", value, h * HIDDEN * 4, 2.0 * sign(h))
+	table = [float(row + 1) for row in range(PLE_ROWS) for _ in range(HIDDEN)]
+	ones = packed([1.0] * WIDTH)
 
-	head = b"GGUF" + struct.pack("<IQQ", 3, len(tensors), len(fields))
-	with open(path, "wb") as package:
-		package.write(padded(head + b"".join(fields) + infos) + data)
+	# A Q8_0 block is an FP16 scale and 32 integers: 34 bytes, here all zero.
+
+	tensors = [
+		("blk.1.ple_key.weight", (HIDDEN, WIDTH), Q8_0, bytes(HIDDEN * WIDTH // 32 * 34)),
+		("blk.1.ple_value.weight", (HIDDEN, HIDDEN), F32, bytes(value)),
+		("blk.1.ple_norm_key.weight", (WIDTH,), F32, ones),
+		("blk.1.ple_norm_query.weight", (WIDTH,), F32, ones),
+		("blk.1.ple_norm_conv.weight", (WIDTH,), F32, ones),
+		("blk.1.ple_conv1d.weight", (PLE_KERNEL, WIDTH), F32, bytes(PLE_KERNEL * WIDTH * 4)),
+		("per_layer_token_embd.weight", (HIDDEN, PLE_ROWS), F32, packed(table)),
+	]
+	write_gguf(path, [
+		("snr.ple_package.version", 1), ("snr.ple_package.layer", 1),
+		("qwen4exp.embedding_length_per_layer_input", HIDDEN),
+		("qwen4exp.ple.ngram_size", 2), ("qwen4exp.ple.heads_per_ngram", 1),
+		("qwen4exp.ple.conv_kernel", PLE_KERNEL), ("qwen4exp.ple.eos_token_id", eos),
+	], [
+		("qwen4exp.ple.layers", INT32, (1,)),
+		("qwen4exp.ple.layer_multipliers", UINT64, PLE_MULTIPLIERS),
+		("qwen4exp.ple.head_offsets", UINT64, (0,)),
+		("qwen4exp.ple.head_vocab_sizes", UINT64, (PLE_ROWS,)),
+	], tensors)
 
 
 # Mock worker
@@ -175,18 +345,23 @@ def receive(peer, size, allow_eof=False):
 	return data
 
 
-def answer(operation, number):
-	"""Return the correct answer to a request as [magic, version, op, size, id, body]."""
-	if operation == HELLO:
-		body = struct.pack(">5I", *CAPABILITIES)
-	else:
-		values = attention_answer if operation == ATTENTION else moe_answer
-		body = WIRE_ROW.pack(*values((number - 2) // 2))
-	return [MAGIC, VERSION, operation | RESPONSE, len(body), number, body]
+def answer(scenario, number):
+	"""Return the correct answer to a request: the fields of its header, then the body.
+
+	The fields are magic, version, operation, size and id, then layer and position in
+	version 2.
+	"""
+	operation, _, layer, position, _ = scenario.requests[number - 1]
+	body = scenario.answers[number - 1]
+	fields = [MAGIC, scenario.version, operation | RESPONSE, len(body), number]
+	if scenario.version == CHAIN_VERSION:
+		fields += [layer, position]
+	return [*fields, body]
 
 
 def spoil(frame, fault):
 	"""Apply one defect to an answer and return its bytes."""
+	header = HEADERS[frame[1]]
 	if fault == "magic":
 		frame[0] = QFF1_MAGIC
 	elif fault == "version":
@@ -197,25 +372,35 @@ def spoil(frame, fault):
 		frame[3] -= 4
 	elif fault == "id":
 		frame[4] += 1
+	elif fault == "layer":
+		frame[5] ^= 1
+	elif fault == "position":
+		frame[6] += 1
 	elif fault == "nan":
-		frame[5] = struct.pack(">f", math.nan) + frame[5][4:]
+		frame[-1] = struct.pack(">f", math.nan) + frame[-1][4:]
 	elif fault == "capabilities":
-		frame[5] = struct.pack(">I", QFF1_MAGIC) + frame[5][4:]
-	data = HEADER.pack(*frame[:5]) + frame[5]
+		frame[-1] = struct.pack(">I", QFF1_MAGIC) + frame[-1][4:]
+	elif fault == "blocks":
+		frame[-1] = frame[-1][:4] + struct.pack(">I", 3) + frame[-1][8:]
+	elif fault == "old worker":
+		header = HEADERS[VERSION]
+		frame = [MAGIC, VERSION, *frame[2:5], frame[-1]]
+	data = header.pack(*frame[:-1]) + frame[-1]
 	if fault == "truncated":
-		return data[:HEADER.size + 100]
+		return data[:header.size + 100]
 	return b"" if fault == "disconnect" else data
 
 
-def serve(peer, fault=None, faulty=0):
-	"""Answer until the client ends the stream; return its requests as (op, id, body).
+def serve(peer, scenario, fault=None, faulty=0):
+	"""Answer until the client ends the stream.
 
-	The answer to the request of rank faulty gets the defect named by fault.
+	Return its requests as (operation, id, layer, position, body). The answer to the
+	request of rank faulty gets the defect named by fault.
 	"""
 	requests = []
 	while True:
 		try:
-			header = receive(peer, HEADER.size, allow_eof=True)
+			header = receive(peer, scenario.header.size, allow_eof=True)
 		except ConnectionResetError:
 			# The client left without reading the whole refused answer.
 
@@ -224,14 +409,16 @@ def serve(peer, fault=None, faulty=0):
 		if header is None:
 			return requests
 
-		magic, version, operation, size, number = HEADER.unpack(header)
-		require((magic, version) == (MAGIC, VERSION), "wrong magic or version in a request")
+		magic, version, operation, size, number, *place = scenario.header.unpack(header)
+		require((magic, version) == (MAGIC, scenario.version),
+			"wrong magic or version in a request")
 		require(operation in (HELLO, ATTENTION, MOE), f"unknown request {operation}")
 		require(size == (0 if operation == HELLO else WIRE_ROW.size), "wrong request size")
-		requests.append((operation, number, receive(peer, size)))
-		require(len(requests) <= 1 + 2 * len(SCALES), "too many requests")
+		requests.append((operation, number, *(place or (0, 0)), receive(peer, size)))
+		require(len(requests) <= len(scenario.requests), "too many requests")
+		require(operation == scenario.requests[len(requests) - 1][0], "wrong request order")
 
-		frame = answer(operation, len(requests))
+		frame = answer(scenario, len(requests))
 		peer.sendall(spoil(frame, fault if len(requests) == faulty else None))
 		if len(requests) == faulty and fault in ("disconnect", "truncated"):
 			return requests
@@ -241,9 +428,10 @@ def fake_ssh(log, status, arguments):
 	"""Stand in for ssh: record the arguments, serve the socket, exit with the status."""
 	with open(log, "w", encoding="utf-8") as file:
 		json.dump(arguments, file)
+	chain = "--blocks" in shlex.split(arguments[-1])
 	with socket.socket(fileno=os.dup(0)) as peer:
 		peer.settimeout(TIMEOUT)
-		serve(peer)
+		serve(peer, chain_scenario() if chain else block_scenario())
 	return int(status)
 
 
@@ -261,14 +449,32 @@ class Checker:
 		self.bin = os.path.join(directory, "bin")
 		self.results = os.path.join(directory, "results")
 		self.output = os.path.join(self.results, "result.f32")
-		self.requests, self.expected = expected_run()
+		self.block = block_scenario()
+		self.chain = chain_scenario()
 
 		os.mkdir(self.bin)
 		os.mkdir(self.results)
 		write_package(self.package)
 		with open(self.input, "wb") as file:
-			for row in range(len(SCALES)):
-				file.write(struct.pack(f"={HIDDEN}f", *input_row(row)))
+			file.write(self.block.input_bytes())
+		self.block.options = ["--hc-package", self.package, "--input-f32", self.input]
+
+		self.chain_files = {name: os.path.join(directory, name)
+				    for name in ("hc0.gguf", "hc1.gguf", "ple.gguf", "chain.f32")}
+		write_package(self.chain_files["hc0.gguf"], 0, (EQUAL_SCATTER, EQUAL_SCATTER))
+		write_package(self.chain_files["hc1.gguf"], 1)
+		write_ple(self.chain_files["ple.gguf"], fixture_tokens()[0])
+		with open(self.chain_files["chain.f32"], "wb") as file:
+			file.write(self.chain.input_bytes())
+		self.chain.options = self.chain_options()
+
+	def chain_options(self, **replaced):
+		"""Return the client options of the chain, with other files for some of them."""
+		files = {"hc0": self.chain_files["hc0.gguf"], "hc1": self.chain_files["hc1.gguf"],
+			 "ple": self.chain_files["ple.gguf"], "rows": self.chain_files["chain.f32"],
+			 **replaced}
+		return ["--hc-package", files["hc0"], "--block1-hc-package", files["hc1"],
+			"--ple-package", files["ple"], "--input-f32", files["rows"]]
 
 	def script(self, name, command):
 		"""Create an executable shell script and return its path."""
@@ -278,18 +484,19 @@ class Checker:
 		os.chmod(path, 0o700)
 		return path
 
-	def check_published(self, errors):
+	def check_published(self, errors, scenario):
 		"""Check the only file of the output directory, then remove it."""
+		rows = len(scenario.inputs)
 		require(os.listdir(self.results) == ["result.f32"], "unexpected files beside the output")
 		mode = stat.S_IMODE(os.stat(self.output).st_mode)
 		require(mode == 0o600, f"output mode {mode:o}")
 		with open(self.output, "rb") as file:
 			data = file.read()
-		require(len(data) == len(SCALES) * WIDTH * 4, f"output of {len(data)} bytes")
-		require(data == self.expected, "wrong output values")
+		require(len(data) == rows * WIDTH * 4, f"output of {len(data)} bytes")
+		require(data == scenario.output_bytes(), "wrong output values")
 
-		size = 2 * len(SCALES) * (HEADER.size + WIRE_ROW.size)
-		report = f"SNBK rows={len(SCALES)} backend=cpu sent_bytes={size} received_bytes={size}\n"
+		size = (len(scenario.requests) - 1) * (scenario.header.size + WIRE_ROW.size)
+		report = f"SNBK rows={rows} backend=cpu sent_bytes={size} received_bytes={size}\n"
 		require(report in errors, f"missing report: {errors}")
 		os.unlink(self.output)
 
@@ -305,22 +512,24 @@ class Checker:
 		with open(self.output, "xb") as file:
 			file.write(b"keep")
 
-	def run_client(self, fault=None, faulty=0, at_end=None):
+	def run_client(self, fault=None, faulty=0, at_end=None, scenario=None, options=None):
 		"""Run the client on a socketpair; return its status, its stderr and its requests.
 
 		at_end(peer) runs when the client has ended its stream and waits for the
-		worker to close: the output is not published yet.
+		worker to close: the output is not published yet. The default scenario is
+		block 0 alone, and the default options are those of the scenario.
 		"""
+		scenario = scenario or self.block
 		ours, theirs = socket.socketpair()
 		with ours, theirs, tempfile.TemporaryFile() as errors:
 			process = subprocess.Popen(
-				[self.client, "--stdio", "--hc-package", self.package,
-				 "--input-f32", self.input, "--output-f32", self.output],
+				[self.client, "--stdio", *(options or scenario.options),
+				 "--output-f32", self.output],
 				stdin=theirs, stdout=theirs, stderr=errors)
 			try:
 				theirs.close()
 				ours.settimeout(TIMEOUT)
-				requests = serve(ours, fault, faulty)
+				requests = serve(ours, scenario, fault, faulty)
 				if at_end is not None:
 					at_end(ours)
 				ours.close()
@@ -336,10 +545,8 @@ class Checker:
 		"""Check the requests, the output, and that an existing file is never replaced."""
 		status, errors, requests = self.run_client()
 		require(status == 0, f"client exited with {status}: {errors}")
-		require([request[:2] for request in requests] ==
-			[request[:2] for request in self.requests], "wrong request order or ids")
-		require(requests == self.requests, "wrong request bytes")
-		self.check_published(errors)
+		self.check_requests(requests, self.block)
+		self.check_published(errors, self.block)
 
 		self.occupy()
 		status, errors, requests = self.run_client()
@@ -347,8 +554,52 @@ class Checker:
 		self.check_kept()
 
 		status, errors, requests = self.run_client(at_end=self.occupy)
-		require(status == 1 and requests == self.requests, f"late output: status {status}, {errors}")
+		require(status == 1 and requests == self.block.requests,
+			f"late output: status {status}, {errors}")
 		self.check_kept()
+
+	def check_requests(self, requests, scenario):
+		"""Check all that the client has sent. Nothing else is on the wire."""
+		require([request[:4] for request in requests] ==
+			[request[:4] for request in scenario.requests], "wrong request order or ids")
+		require(requests == scenario.requests, "wrong request bytes")
+
+	def check_chain(self):
+		"""Check block 0, the local PLE and block 1 on one connection."""
+		status, errors, requests = self.run_client(scenario=self.chain)
+		require(status == 0, f"chain: client exited with {status}: {errors}")
+		self.check_requests(requests, self.chain)
+		for step in ("attention_cut", "ple", "block1_attention_cut", "block1_moe_cut"):
+			require(f"SNBK step={step} " in errors, f"chain: no time for {step}: {errors}")
+		self.check_published(errors, self.chain)
+
+	def check_chain_refusals(self):
+		"""Check the wrong answers and the wrong local files of the chain."""
+		for fault, faulty, reason in (
+				("old worker", 1, "unsupported SNBK protocol"),
+				("version", 1, "unsupported SNBK protocol"),
+				("blocks", 1, "unexpected SNBK capabilities"),
+				("layer", 2, "answer to another request"),
+				("layer", 4, "answer to another request"),
+				("position", 6, "answer to another request"),
+				("disconnect", 4, "closed the connection")):
+			status, errors, requests = self.run_client(fault, faulty, scenario=self.chain)
+			self.check_refused(f"chain {fault}@{faulty}", status, errors, reason)
+			require(requests == self.chain.requests[:faulty],
+				f"chain {fault}@{faulty}: wrong requests")
+
+		files = self.chain_files
+		for options, reason in (
+				(self.chain_options(hc1=files["hc0.gguf"]), "holds block 0, not 1"),
+				(self.chain_options(hc0=files["hc1.gguf"]), "holds block 1, not 0"),
+				(self.chain_options(ple=files["hc1.gguf"]), "ple_package.version"),
+				(self.chain_options(rows=self.input), "fixture tokens"),
+				(self.block.options + ["--ple-package", files["ple.gguf"]], "go together"),
+				(self.block.options + ["--block1-hc-package", files["hc1.gguf"]],
+				 "go together")):
+			status, errors, requests = self.run_client(scenario=self.chain, options=options)
+			self.check_refused(f"chain files: {reason}", status, errors, reason)
+			require(not requests, f"chain files: {reason}: a request was sent")
 
 	def check_refusals(self):
 		"""Check that a bad answer stops the client without output or further request."""
@@ -365,10 +616,11 @@ class Checker:
 				("nan", 3, "non-finite")):
 			status, errors, requests = self.run_client(fault, faulty)
 			self.check_refused(f"{fault}@{faulty}", status, errors, reason)
-			require(requests == self.requests[:faulty], f"{fault}@{faulty}: wrong requests")
+			require(requests == self.block.requests[:faulty],
+				f"{fault}@{faulty}: wrong requests")
 
 		def trailing(peer):
-			peer.sendall(spoil(answer(MOE, len(self.requests)), None))
+			peer.sendall(spoil(answer(self.block, len(self.block.requests)), None))
 
 		status, errors, _ = self.run_client(at_end=trailing)
 		self.check_refused("trailing", status, errors, "after the last answer")
@@ -408,7 +660,15 @@ class Checker:
 		result = self.run_wrapper(0, arguments)
 		require(result.returncode == 0, f"wrapper: {result.returncode}: {result.stderr}")
 		self.check_remote(remote)
-		self.check_published(result.stderr)
+		self.check_published(result.stderr, self.block)
+
+		# The two packages of block 1 select version 2 on both sides.
+
+		result = self.run_wrapper(0, ["--mode", "block", "--client", self.client,
+					      *self.chain.options, "--output-f32", self.output])
+		require(result.returncode == 0, f"chain wrapper: {result.returncode}: {result.stderr}")
+		self.check_remote([WORKER, "--backend", "cpu", "--blocks", "2", "--shard", SHARD])
+		self.check_published(result.stderr, self.chain)
 
 		# The report proves that the client itself succeeded.
 
@@ -455,6 +715,7 @@ def main():
 		with tempfile.TemporaryDirectory(prefix="snr-block-test-") as directory:
 			checker = Checker(sys.argv[1], sys.argv[2], directory)
 			for check in (checker.check_client, checker.check_refusals,
+				      checker.check_chain, checker.check_chain_refusals,
 				      checker.check_wrapper, checker.check_qff1):
 				check()
 				print(f"{check.__name__}: ok", flush=True)

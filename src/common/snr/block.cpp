@@ -22,8 +22,13 @@ static_assert(protocol_magic != ffn::protocol_magic && graph_id != ffn::graph_id
 
 static_assert(row_size <= ffn::max_bytes);
 
+Session::Session(const Mode &selected) : mode(selected)
+{
+}
+
 int Session::accept(const Header &header)
 {
+	const uint32_t token = mode.version == chain_version ? position : 0;
 	uint32_t expected;
 
 	switch (phase) {
@@ -44,20 +49,33 @@ int Session::accept(const Header &header)
 		return SP_RAISE_INT(&ValueError, "SNBK session already failed");
 	}
 
-	if (header.op != expected || header.id != last + 1) {
+	if (header.version != mode.version || header.op != expected || header.id != last + 1) {
 		phase = Phase::FAILED;
 		return SP_RAISE_INT(&ValueError, "SNBK request out of order");
+	}
+	if (header.layer != layer || header.position != token) {
+		phase = Phase::FAILED;
+		return SP_RAISE_INT(&ValueError, "SNBK request for block %u at position %u, "
+				    "expected block %u at position %u", header.layer, header.position,
+				    layer, token);
 	}
 
 	last = header.id;
 	phase = expected == attention_op ? Phase::MOE : Phase::ATTENTION;
+	if (expected == moe_op) {
+		layer++;
+		if (layer == mode.blocks) {
+			layer = 0;
+			position++;
+		}
+	}
 
 	return 0;
 }
 
 int Session::finish(void)
 {
-	const bool complete = phase == Phase::ATTENTION;
+	const bool complete = phase == Phase::ATTENTION && !layer;
 
 	phase = Phase::FAILED;
 	if (!complete)
@@ -94,48 +112,105 @@ int BlockProtocol::body_size(uint32_t op)
 	}
 }
 
+int BlockProtocol::check_mode(const Mode &mode)
+{
+	if (mode.version == protocol_version && mode.blocks == 1)
+		return 0;
+	if (mode.version == chain_version && mode.blocks && mode.blocks <= main_blocks)
+		return 0;
+
+	return SP_RAISE_INT(&ValueError, "SNBK version %u cannot run %u blocks", mode.version,
+			    mode.blocks);
+}
+
+size_t BlockProtocol::header_length(uint32_t version)
+{
+	return version == chain_version ? chain_header_size : header_size;
+}
+
+/** @brief Checks the first two words of a header. @exception ValueError if one is different. */
+
+static int block_identity(const uint8_t *in, uint32_t version)
+{
+	if (FfnProtocol::get32(in) != protocol_magic || FfnProtocol::get32(in + 4) != version)
+		return SP_RAISE_INT(&ValueError, "unsupported SNBK protocol or version");
+
+	return 0;
+}
+
+/**
+ * @brief Checks the fields of a header, whatever the order of the requests.
+ * @return 0, or -1 with pending ValueError.
+ */
+
+static int block_check(const Header &header)
+{
+	const int size = BlockProtocol::body_size(header.op);
+	const bool hello = (header.op & ~response_bit) == hello_op;
+
+	if (size < 0)
+		return -1;
+	if (!header.id || header.size != static_cast<uint32_t>(size))
+		return SP_RAISE_INT(&ValueError, "invalid SNBK id or body size");
+	if ((hello || header.version != chain_version) && (header.layer || header.position))
+		return SP_RAISE_INT(&ValueError, "SNBK block or position in a frame that has none");
+	if (header.layer >= main_blocks || header.position > max_position)
+		return SP_RAISE_INT(&ValueError, "SNBK block %u or position %u out of range",
+				    header.layer, header.position);
+
+	return 0;
+}
+
 void BlockProtocol::pack(const Header &header, uint8_t *out)
 {
 	FfnProtocol::put32(out, protocol_magic);
-	FfnProtocol::put32(out + 4, protocol_version);
+	FfnProtocol::put32(out + 4, header.version);
 	FfnProtocol::put32(out + 8, header.op);
 	FfnProtocol::put32(out + 12, header.size);
 	FfnProtocol::put32(out + 16, static_cast<uint32_t>(header.id >> 32));
 	FfnProtocol::put32(out + 20, static_cast<uint32_t>(header.id));
+	if (header.version == chain_version) {
+		FfnProtocol::put32(out + 24, header.layer);
+		FfnProtocol::put32(out + 28, header.position);
+	}
 }
 
-int BlockProtocol::parse(const uint8_t *in, Header *header)
+int BlockProtocol::parse(const uint8_t *in, Header *header, uint32_t version)
 {
-	int size;
+	const bool chain = version == chain_version;
 
-	if (FfnProtocol::get32(in) != protocol_magic ||
-	    FfnProtocol::get32(in + 4) != protocol_version)
-		return SP_RAISE_INT(&ValueError, "unsupported SNBK protocol or version");
+	if (block_identity(in, version) < 0)
+		return -1;
 
 	header->op = FfnProtocol::get32(in + 8);
 	header->size = FfnProtocol::get32(in + 12);
 	header->id = (static_cast<uint64_t>(FfnProtocol::get32(in + 16)) << 32) |
 		     FfnProtocol::get32(in + 20);
+	header->version = version;
+	header->layer = chain ? FfnProtocol::get32(in + 24) : 0;
+	header->position = chain ? FfnProtocol::get32(in + 28) : 0;
 
-	size = body_size(header->op);
-	if (size < 0)
-		return -1;
-	if (!header->id || header->size != static_cast<uint32_t>(size))
-		return SP_RAISE_INT(&ValueError, "invalid SNBK id or body size");
-
-	return 0;
+	return block_check(*header);
 }
 
-int BlockProtocol::receive(int fd, Header *header)
+int BlockProtocol::receive(int fd, Header *header, uint32_t version)
 {
-	uint8_t bytes[header_size];
+	const size_t rest = header_length(version) - header_size;
+	uint8_t bytes[chain_header_size];
 	int rc;
 
-	rc = FfnProtocol::transfer(fd, bytes, sizeof(bytes), false, true);
+	rc = FfnProtocol::transfer(fd, bytes, header_size, false, true);
 	if (rc <= 0)
 		return rc;
 
-	return parse(bytes, header) < 0 ? -1 : 1;
+	/* A peer of version 1 sends no more bytes: waiting for them would hide the reason. */
+
+	if (block_identity(bytes, version) < 0)
+		return -1;
+	if (rest && FfnProtocol::read_body(fd, bytes + header_size, rest) < 0)
+		return -1;
+
+	return parse(bytes, header, version) < 0 ? -1 : 1;
 }
 
 int BlockProtocol::receive_row(int fd, std::vector<float> *row)
@@ -148,56 +223,63 @@ int BlockProtocol::receive_row(int fd, std::vector<float> *row)
 	return FfnProtocol::decode(bytes, row);
 }
 
-int BlockProtocol::send(int fd, uint32_t op, uint64_t id, const std::vector<uint8_t> &body)
+int BlockProtocol::send(int fd, Header header, const std::vector<uint8_t> &body)
 {
-	const int size = body_size(op);
-	std::vector<uint8_t> frame(header_size + body.size());
+	const size_t length = header_length(header.version);
+	std::vector<uint8_t> frame(length + body.size());
 
-	if (size < 0)
+	header.size = static_cast<uint32_t>(body.size());
+	if (block_check(header) < 0)
 		return -1;
-	if (!id || body.size() != static_cast<size_t>(size))
-		return SP_RAISE_INT(&ValueError, "invalid outbound SNBK frame");
 
-	pack({op, static_cast<uint32_t>(size), id}, frame.data());
-	std::copy(body.begin(), body.end(), frame.begin() + header_size);
+	pack(header, frame.data());
+	std::copy(body.begin(), body.end(), frame.begin() + static_cast<ptrdiff_t>(length));
 
 	return FfnProtocol::transfer(fd, frame.data(), frame.size(), true, false) < 0 ? -1 : 0;
 }
 
-int BlockProtocol::send_row(int fd, uint32_t op, uint64_t id, const std::vector<float> &row)
+int BlockProtocol::send_row(int fd, const Header &header, const std::vector<float> &row)
 {
 	std::vector<uint8_t> bytes;
 
 	if (FfnProtocol::encode(row, &bytes) < 0)
 		return -1;
 
-	return send(fd, op, id, bytes);
+	return send(fd, header, bytes);
 }
 
-/** @brief Answers the hello with the fixed graph and the backend. The errors are those of send(). */
+/**
+ * @brief Gives the capabilities of a mode, which both sides must agree on.
+ *
+ * The second word is the block in version 1, and the number of blocks in version 2.
+ */
 
-static int block_send_caps(int fd, uint64_t id, uint32_t backend)
+static std::vector<uint8_t> block_caps(const Mode &mode, uint32_t backend)
 {
+	const bool chain = mode.version == chain_version;
 	std::vector<uint8_t> caps(caps_size);
 
-	FfnProtocol::put32(caps.data(), graph_id);
-	FfnProtocol::put32(caps.data() + 4, model_block);
+	FfnProtocol::put32(caps.data(), chain ? chain_graph_id : graph_id);
+	FfnProtocol::put32(caps.data() + 4, chain ? mode.blocks : model_block);
 	FfnProtocol::put32(caps.data() + 8, hidden);
 	FfnProtocol::put32(caps.data() + 12, frame_tokens);
 	FfnProtocol::put32(caps.data() + 16, backend);
 
-	return BlockProtocol::send(fd, hello_op | response_bit, id, caps);
+	return caps;
 }
 
-int BlockProtocol::serve(int in, int out, uint32_t backend, Stages *stages)
+int BlockProtocol::serve(int in, int out, uint32_t backend, Stages *stages, const Mode &mode)
 {
-	Session session;
-	Header header;
+	Session session(mode);
+	Header header, answer;
 	std::vector<float> row, result;
 	int rc;
 
+	if (check_mode(mode) < 0)
+		return -1;
+
 	for (;;) {
-		rc = receive(in, &header);
+		rc = receive(in, &header, mode.version);
 		if (rc < 0)
 			return -1;
 		if (!rc)
@@ -205,17 +287,19 @@ int BlockProtocol::serve(int in, int out, uint32_t backend, Stages *stages)
 		if (session.accept(header) < 0)
 			return -1;
 
+		answer = header;
+		answer.op |= response_bit;
 		if (header.op == hello_op) {
-			if (block_send_caps(out, header.id, backend) < 0)
+			if (send(out, answer, block_caps(mode, backend)) < 0)
 				return -1;
 			continue;
 		}
 
 		if (receive_row(in, &row) < 0)
 			return -1;
-		rc = header.op == attention_op ? stages->attention(row, &result) :
-						 stages->experts(row, &result);
-		if (rc < 0 || send_row(out, header.op | response_bit, header.id, result) < 0)
+		rc = header.op == attention_op ? stages->attention(header.layer, row, &result) :
+						 stages->experts(header.layer, row, &result);
+		if (rc < 0 || send_row(out, answer, result) < 0)
 			return -1;
 	}
 }
@@ -247,44 +331,46 @@ static int block_wait(int fd, unsigned seconds)
 	}
 }
 
-BlockClient::BlockClient(int input, int output) : in(input), out(output)
+BlockClient::BlockClient(int input, int output, const Mode &selected)
+	: in(input), out(output), mode(selected), session(selected)
 {
 }
 
 /** @brief Sends the next request, if the order allows it. The errors are those of send(). */
 
-int BlockClient::request(uint32_t op, const std::vector<uint8_t> &body)
+int BlockClient::request(const Header &header, const std::vector<uint8_t> &body)
 {
-	if (session.accept({op, static_cast<uint32_t>(body.size()), last + 1}) < 0)
+	if (session.accept(header) < 0)
 		return -1;
 
-	last++;
-	if (BlockProtocol::send(out, op, last, body) < 0)
+	last = header.id;
+	if (BlockProtocol::send(out, header, body) < 0)
 		return -1;
 
-	sent += header_size + body.size();
+	sent += BlockProtocol::header_length(mode.version) + body.size();
 
 	return 0;
 }
 
 /**
- * @brief Receives the header that answers the last request.
+ * @brief Receives the header that answers a request.
  * @return 0, or -1 with pending error.
  * @exception ValueError if it answers something else.
  * @exception OSError on timeout, end of stream or I/O error.
  */
 
-int BlockClient::reply(uint32_t op)
+int BlockClient::reply(const Header &asked)
 {
 	Header header;
 	int rc;
 
-	rc = BlockProtocol::receive(in, &header);
+	rc = BlockProtocol::receive(in, &header, mode.version);
 	if (rc < 0)
 		return -1;
 	if (!rc)
 		return SP_RAISE_INT(&OSError, "the SNBK worker closed the connection");
-	if (header.op != (op | response_bit) || header.id != last)
+	if (header.op != (asked.op | response_bit) || header.id != asked.id ||
+	    header.layer != asked.layer || header.position != asked.position)
 		return SP_RAISE_INT(&ValueError, "SNBK answer to another request");
 
 	return 0;
@@ -292,40 +378,42 @@ int BlockClient::reply(uint32_t op)
 
 int BlockClient::hello(unsigned seconds, uint32_t *backend)
 {
+	const Header header = {hello_op, 0, last + 1, mode.version};
 	std::vector<uint8_t> caps(caps_size);
 
-	if (request(hello_op, {}) < 0 || block_wait(in, seconds) < 0 || reply(hello_op) < 0 ||
+	if (BlockProtocol::check_mode(mode) < 0 || request(header, {}) < 0 ||
+	    block_wait(in, seconds) < 0 || reply(header) < 0 ||
 	    FfnProtocol::read_body(in, caps.data(), caps.size()) < 0) {
 		session.fail();
 		return -1;
 	}
 
 	*backend = FfnProtocol::get32(caps.data() + 16);
-	if (FfnProtocol::get32(caps.data()) != graph_id ||
-	    FfnProtocol::get32(caps.data() + 4) != model_block ||
-	    FfnProtocol::get32(caps.data() + 8) != hidden ||
-	    FfnProtocol::get32(caps.data() + 12) != frame_tokens ||
-	    (*backend != backend_cpu && *backend != backend_cuda)) {
+	if ((*backend != backend_cpu && *backend != backend_cuda) ||
+	    caps != block_caps(mode, *backend)) {
 		session.fail();
 		return SP_RAISE_INT(&ValueError, "unexpected SNBK capabilities");
 	}
 
-	received += header_size + caps.size();
+	received += BlockProtocol::header_length(mode.version) + caps.size();
 
 	return 0;
 }
 
-int BlockClient::exchange(uint32_t op, const std::vector<float> &row, std::vector<float> *result)
+int BlockClient::exchange(uint32_t op, uint32_t layer, uint32_t position,
+			  const std::vector<float> &row, std::vector<float> *result)
 {
+	const Header header = {op, static_cast<uint32_t>(row_size), last + 1, mode.version, layer,
+			       mode.version == chain_version ? position : 0};
 	std::vector<uint8_t> body;
 
-	if (FfnProtocol::encode(row, &body) < 0 || request(op, body) < 0 || reply(op) < 0 ||
+	if (FfnProtocol::encode(row, &body) < 0 || request(header, body) < 0 || reply(header) < 0 ||
 	    BlockProtocol::receive_row(in, result) < 0) {
 		session.fail();
 		return -1;
 	}
 
-	received += header_size + row_size;
+	received += BlockProtocol::header_length(mode.version) + row_size;
 
 	return 0;
 }
@@ -343,7 +431,7 @@ int BlockClient::finish(void)
 	shutdown(out, SHUT_WR);
 	close(out);
 
-	rc = BlockProtocol::receive(in, &header);
+	rc = BlockProtocol::receive(in, &header, mode.version);
 	if (rc < 0)
 		return -1;
 	if (rc)
