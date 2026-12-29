@@ -20,6 +20,7 @@
 #define HANDOVER_SESSION "handover"
 
 SP_EXC_DEFINE(HandoverError, Exception);
+SP_EXC_DEFINE(HandoverActive, HandoverError);
 
 /**
  * @brief Writes the record, whole.
@@ -66,43 +67,6 @@ static sp_val *load_record(const struct session_handover *h)
 	}
 
 	return record;
-}
-
-/**
- * @brief Gives the last request sent to a session.
- *
- * An answer sent in the middle of a turn is not one.
- *
- * @param h        What to work on.
- * @param session  The bridge session id.
- * @return Its text; "" when none is recorded.
- */
-
-static const char *last_request(const struct session_handover *h, const char *session)
-{
-	const char *path = sp_path_join(h->state_dir, "bridge", "sessions", session,
-					"inputs.jsonl", NULL);
-	const char *found = "";
-	char *text = sp_fs_is_file(path) ? sp_fs_read_text(path) : NULL;
-	Strv *lines;
-
-	sp_err_clear();
-
-	if (!text)
-		return found;
-
-	lines = sp_split(text, "\n");
-
-	for (size_t i = 0; i < lines->len; i++) {
-		sp_val *input = sp_empty(lines->items[i]) ? NULL : sp_json_loads(lines->items[i]);
-
-		sp_err_clear();
-
-		if (input && !spv_truthy(spv_get(input, "mid_turn")) && spv_get_str(input, "text"))
-			found = spv_get_str(input, "text");
-	}
-
-	return found;
 }
 
 /**
@@ -164,12 +128,13 @@ static bool bridge_exists(const struct session_handover *h)
 /**
  * @brief Lists the bridge's live sessions, as the record keeps them.
  *
- * @param h  What to work on.
+ * @param h       What to work on.
+ * @param active  Receives one that is not idle, or NULL; may be NULL.
  * @return The list, empty when there is no bridge; NULL with a pending error,
  *         also when there is one and it does not answer.
  */
 
-static sp_val *live_sessions(const struct session_handover *h)
+static sp_val *live_sessions(const struct session_handover *h, const char **active)
 {
 	sp_val *found = spv_list(), *listed, *item;
 
@@ -201,11 +166,13 @@ static sp_val *live_sessions(const struct session_handover *h)
 		if (!session || sp_startswith(state, "exited"))
 			continue;
 
+		/* One that starts, or whose state is not known, is not idle either. */
+
+		if (active && !sp_streq(state, "idle"))
+			*active = session;
+
 		kept = spv_dict_of("session", spv_str(session), "cwd", spv_get(item, "cwd"),
-				   "command", spv_get(item, "command"),
-				   "running", spv_bool(sp_streq(state, "running") &&
-						       spv_get_int(item, "messages_sent", 0) > 0),
-				   "request", spv_str(last_request(h, session)), NULL);
+				   "command", spv_get(item, "command"), NULL);
 
 		if (spv_truthy(spv_get(item, "group")))
 			spv_set(kept, "group", spv_get(item, "group"));
@@ -246,71 +213,49 @@ static const char *checkpoint_conversations(const struct session_handover *h)
 }
 
 /**
- * @brief Ends the running turns and records the sessions and their conversations.
+ * @brief Records the idle sessions and their conversations.
  *
- * Without a bridge that answers there is no session to record, and only the
- * conversations are kept. Run again on the same record, it adds nothing: the
- * first record is the one that knows what was running.
+ * No turn is ever interrupted. Without a bridge there is no session to record,
+ * and only the conversations are kept. Run again on the same record, it adds
+ * nothing.
  *
- * @param h  What to work on.
- * @return Number of sessions recorded; -1 with a pending error.
- * @exception HandoverError when a session does not become idle.
+ * @param h      What to work on.
+ * @param check  Only tell whether every session is idle: nothing is written.
+ * @return Number of sessions recorded, 0 for a check; -1 with a pending error.
+ * @exception HandoverActive when a session is not idle; nothing was written.
+ * @exception HandoverError when the bridge or the record cannot be used.
  * @exception WatchError, CheckpointError, OSError from the bridge, the
  *            checkpoint and the files.
  */
 
-int session_handover_suspend(const struct session_handover *h)
+int session_handover_suspend(const struct session_handover *h, bool check)
 {
-	sp_val *record = load_record(h), *sessions, *item;
-	const char *checkpoint;
+	const char *active = NULL, *checkpoint;
+	sp_val *sessions = live_sessions(h, &active), *record;
+
+	if (!sessions)
+		return -1;
+
+	if (active)
+		return sp_raise(&HandoverActive, "session %s is not idle", active), -1;
+
+	if (check)
+		return 0;
+
+	record = load_record(h);
 
 	if (sp_err())
 		return -1;
 
-	/*
-	 * What was running is written down before anything is interrupted: a
-	 * second run would find those sessions idle.
-	 */
+	/* One that is there may name sessions whose bridge is stopped by now. */
 
-	if (!record) {
-		sessions = live_sessions(h);
-
-		if (!sessions)
-			return -1;
-
+	if (!record)
 		record = spv_dict_of("sessions", sessions, NULL);
-
-		if (save_record(h, record) < 0)
-			return -1;
-	}
 
 	sessions = spv_get(record, "sessions");
 
 	if (spv_get_str(record, "checkpoint"))
 		return (int)spv_len(sessions);
-
-	SPV_LIST_FOREACH(sessions, item) {
-		const char *session = spv_get_str(item, "session");
-		int idle;
-
-		if (!spv_truthy(spv_get(item, "running")))
-			continue;
-
-		if (!h->client)
-			return sp_raise(&HandoverError, "session %s runs and the bridge has no token",
-					session), -1;
-
-		if (!h->client->get_call("interrupt", spv_dict_of("session", spv_str(session), NULL)))
-			return -1;
-
-		idle = wait_idle(h, session);
-
-		if (idle < 0)
-			return -1;
-
-		if (!idle)
-			return sp_raise(&HandoverError, "session %s did not stop its turn", session), -1;
-	}
 
 	checkpoint = checkpoint_conversations(h);
 
@@ -604,7 +549,7 @@ int session_handover_resume(const struct session_handover *h, const char *commit
 	 * the bridge knows it.
 	 */
 
-	live = live_sessions(h);
+	live = live_sessions(h, NULL);
 
 	if (!live)
 		return -1;
@@ -694,29 +639,48 @@ static int failed(const char *name)
  * @brief Runs "spearka-chat bridge suspend".
  *
  * @param argc  Number of arguments, the program name included.
- * @param argv  --record FILE --store DIR [--state-dir DIR] [--url URL].
- * @return 0; 1 on failure; 2 on a usage error.
+ * @param argv  --record FILE --store DIR [--check] [--state-dir DIR] [--url URL].
+ * @return 0; 1 on failure; 2 on a usage error; HANDOVER_EXIT_ACTIVE when a
+ *         session is not idle, with a line "active ..." on standard output.
  */
 
 int session_handover_suspend_main(int argc, char **argv)
 {
 	struct sp_args_parser_opt popts = {
 		.prog = "spearka-chat bridge suspend",
-		.description = "Interrupt the bridge's sessions and record them, before a redeployment.",
+		.description = "Record the bridge's sessions before a redeployment, once all are idle.",
 	};
 	Args *parser = Args::create(&popts);
 	struct session_handover h;
+	sp_val *args;
+	bool check;
 	int count;
 
-	if (!read_arguments(parser, argc, argv, &h))
+	parser->add("--check", SP_TEMP(struct sp_args_opt, {
+		.action = SP_ARGS_STORE_TRUE,
+		.help = "only tell whether every session is idle" }));
+	args = read_arguments(parser, argc, argv, &h);
+
+	if (!args)
 		return Args::exit_code();
 
-	count = session_handover_suspend(&h);
+	check = spv_truthy(Args::get(args, "check"));
+	count = session_handover_suspend(&h, check);
+
+	/* The controller tells a deployment to defer from a failure by this line. */
+
+	if (count < 0 && sp_err_is(&HandoverActive)) {
+		printf("active %s\n", sp_err_msg());
+		sp_err_clear();
+
+		return HANDOVER_EXIT_ACTIVE;
+	}
 
 	if (count < 0)
 		return failed("suspend");
 
-	printf("%d session(s) recorded\n", count);
+	if (!check)
+		printf("%d session(s) recorded\n", count);
 
 	return 0;
 }

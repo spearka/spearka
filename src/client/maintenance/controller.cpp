@@ -1,5 +1,6 @@
 /* SPDX-License-Identifier: Apache-2.0 */
 #include "controller.h"
+#include <client/maintenance/turn_gate.h>
 #include <algorithm>
 #include <cstdio>
 #include <cstdlib>
@@ -688,6 +689,20 @@ struct Context {
     Runner &r;
     std::string why;
 
+	// The lock that keeps new turns out; -1 while they are admitted.
+
+	int gate = -1;
+
+	// What failed did so because a turn runs.
+
+	bool deferred = false;
+
+	/**
+	 * @brief Admits the turns again, however the run ended.
+	 */
+
+	~Context() { turn_gate_release(gate); }
+
     const Plan &p() const { return j.plan; }
     std::string source() const { return p().work + "/source"; }
     std::string prebuilt() const { return p().work + "/build"; }
@@ -813,7 +828,13 @@ static bool migration_plan(Context &c)
 
 static bool prebuild(Context &c)
 {
-    return build(c, c.source(), c.prebuilt());
+	std::error_code ec;
+
+	// The controller's own copy, not a checkout: a deferred run left one.
+
+	fs::remove_all(c.prebuilt(), ec);
+
+    return !ec && build(c, c.source(), c.prebuilt());
 }
 
 /**
@@ -836,38 +857,159 @@ static bool revalidate(Context &c)
 /**
  * @brief Runs one half of the handover of the sessions, from the copy built.
  *
- * @param c        The run.
+ * @param p        The plan.
+ * @param r        Runs the command.
  * @param command  The half and its own options.
+ * @param active   Receives whether it refused because a session works; null for
+ *                 the half that does not.
  * @return true on success.
  */
 
-static bool sessions(Context &c, const std::vector<std::string> &command)
+static bool sessions(const Plan &p, Runner &r, const std::vector<std::string> &command,
+		     bool *active = nullptr)
 {
-    std::vector<std::string> args{c.prebuilt() + "/bin/spearka-chat", "bridge"};
-    args.insert(args.end(), command.begin(), command.end());
-    args.insert(args.end(), {"--state-dir", data_path(c.p(), "-state"),
-                             "--record", c.p().work + "/sessions.json",
-                             "--store", c.p().work + "/checkpoints"});
-    return c.r.run(args);
+	std::vector<std::string> args{p.work + "/build/bin/spearka-chat", "bridge"};
+	std::string out;
+
+	args.insert(args.end(), command.begin(), command.end());
+	args.insert(args.end(), {"--state-dir", data_path(p, "-state"),
+				 "--record", p.work + "/sessions.json",
+				 "--store", p.work + "/checkpoints"});
+
+	if (!active)
+		return r.run(args);
+
+	const bool ok = r.run(args, &out);
+
+	*active = !ok && out.starts_with("active ");
+	std::fputs(out.c_str(), stderr);
+
+	return ok;
 }
 
 /**
- * @brief Step: interrupts and records the sessions of the bridge.
+ * @brief Keeps new turns out, once none runs.
  *
- * @param c  The run.
+ * Both are one operation of the kernel: no turn begins between the two. The
+ * lock is kept until the sessions are resumed or the run ends.
+ *
+ * @param c  The run; deferred is set when a turn runs.
+ * @return true when no turn runs, and none will.
+ */
+
+static bool hold_turns(Context &c)
+{
+	const std::string state = data_path(c.p(), "-state");
+	bool busy = false;
+
+	// Without a state directory nothing runs that could use it.
+
+	if (c.gate >= 0 || !present(state))
+		return true;
+
+	c.gate = turn_gate_take(state, true, busy);
+
+	if (c.gate >= 0) {
+		std::fputs("No turn runs; new ones wait for the end of the deployment.\n", stderr);
+		return true;
+	}
+
+	c.deferred = busy;
+	c.why = busy ? "a turn is running" : state + "/turns.lock cannot be used";
+
+	return false;
+}
+
+/**
+ * @brief Tells whether no turn runs, before the work of a deployment is begun.
+ *
+ * It only spares a build: execute() decides again, and keeps new turns out.
+ *
+ * @param p         The plan.
+ * @param r         Runs the commands.
+ * @param deferred  A run of this commit was deferred: the copy it built is
+ *                  asked about the sessions, for a bridge that takes no lock.
+ * @param why       Receives what runs, or why it cannot be told.
+ * @return true when nothing runs.
+ */
+
+bool turns_idle(const Plan &p, Runner &r, bool deferred, std::string &why)
+{
+	const std::string state = data_path(p, "-state");
+	bool busy = false, active = false;
+
+	if (present(state)) {
+		int gate = turn_gate_take(state, true, busy);
+
+		if (gate < 0) {
+			why = busy ? "a turn is running" : state + "/turns.lock cannot be used";
+			return false;
+		}
+
+		turn_gate_release(gate);
+	}
+
+	if (!deferred || !present(p.work + "/build/bin/spearka-chat") ||
+	    sessions(p, r, {"suspend", "--check"}, &active))
+		return true;
+
+	why = active ? "a session of the bridge is not idle" :
+		"it cannot be told whether the sessions of the bridge are idle";
+
+	return false;
+}
+
+/**
+ * @brief Tells whether the containers of a plan take the lock of the turns.
+ *
+ * Those of a version before it work without a sign of it on the host. The
+ * launcher of Claude Code is laid with the code of an image: it tells for both.
+ *
+ * @param p  The plan, with its containers and the commit deployed.
+ * @param r  Runs git and docker.
+ * @return true when the version deployed and every container do.
+ */
+
+bool turns_gated(const Plan &p, Runner &r)
+{
+	if (!r.run({git, "-C", data_path(p, ""), "cat-file", "-e",
+		    p.deployed + ":src/include/client/maintenance/turn_gate.h"}))
+		return false;
+
+	for (const auto &id : planned_ids(p))
+		if (!r.run({docker, "exec", id, "grep", "-q", "turns.lock", "/usr/local/bin/claude"}))
+			return false;
+
+	return true;
+}
+
+/**
+ * @brief Step: records the sessions of the bridge, all idle.
+ *
+ * The lock tells of the turns of this version; the bridge is asked as well, as
+ * one of an earlier version does not take it.
+ *
+ * @param c  The run; deferred is set when a session is not idle.
  * @return true on success.
  */
 
 static bool suspend_sessions(Context &c)
 {
-    if (c.p().host.on())
-        return sessions(c, {"suspend"});
-    if (c.p().container.empty())
-        return true;
-    bool running = false;
-    if (!is_running(c.r, {c.p().container}, running))
-        return false;
-    return !running || sessions(c, {"suspend"});
+	bool running = c.p().host.on();
+
+	if (!running && c.p().container.empty())
+		return true;
+
+	if (!running && !is_running(c.r, {c.p().container}, running))
+		return false;
+
+	if (!running || sessions(c.p(), c.r, {"suspend"}, &c.deferred))
+		return true;
+
+	if (c.deferred)
+		c.why = "a session of the bridge is not idle";
+
+	return false;
 }
 
 /**
@@ -1232,7 +1374,7 @@ static bool verify_status(Context &c)
 }
 
 /**
- * @brief Step: starts the recorded sessions again.
+ * @brief Step: admits the turns again, and starts the recorded sessions.
  *
  * @param c  The run.
  * @return true on success.
@@ -1240,9 +1382,11 @@ static bool verify_status(Context &c)
 
 static bool resume_sessions(Context &c)
 {
+	turn_gate_release(c.gate);
+
     if (!present(c.p().work + "/sessions.json"))
         return true;
-    return sessions(c, {"resume", "--commit", c.p().request.commit});
+    return sessions(c.p(), c.r, {"resume", "--commit", c.p().request.commit});
 }
 
 /**
@@ -1593,6 +1737,11 @@ static bool roll_back(Context &c)
 {
     const bool host = c.p().host.on();
     if (step_of(c.j.step) >= step_of("start")) {
+
+        // Cut short and run again, it may find turns in the new version.
+
+        if (!hold_turns(c))
+            return false;
         if ((!host || !c.p().container.empty()) && !launcher(c, {"--stop"})) {
             c.why = "the new container does not stop";
             return false;
@@ -1650,8 +1799,9 @@ static bool roll_back(Context &c)
             (c.why.empty() ? "" : ": " + c.why);
         return false;
     }
+    turn_gate_release(c.gate);
     if (present(c.p().work + "/sessions.json") &&
-        !sessions(c, {"resume", "--rolled-back", "--commit", c.p().request.commit}))
+        !sessions(c.p(), c.r, {"resume", "--rolled-back", "--commit", c.p().request.commit}))
         std::fputs("The former version runs; its sessions were not resumed.\n", stderr);
     return true;
 }
@@ -1659,7 +1809,9 @@ static bool roll_back(Context &c)
 /**
  * @brief Runs the plan of a journal from the step it names.
  *
- * A failure once the sessions are being suspended is rolled back before this
+ * No turn is interrupted: one that runs when something is to be stopped defers
+ * the run, and none can begin from then until the sessions are resumed. A
+ * failure once the sessions are being suspended is rolled back before this
  * returns.
  *
  * @param j    The journal, kept up to date on disk.
@@ -1671,8 +1823,10 @@ static bool roll_back(Context &c)
 bool execute(Journal &j, Runner &r, std::string &why)
 {
     Context c{j, r, ""};
-    const size_t disruptive = step_of("suspend sessions");
+    const size_t disruptive = step_of("suspend sessions"), offline = step_of("rename directories");
     std::string cause;
+
+    j.deferred = false;
 
     // A rebuild runs against a policy the operator left whole. A half policy
     // is refused before any step runs, so that no command can reach a docker
@@ -1691,9 +1845,10 @@ bool execute(Journal &j, Runner &r, std::string &why)
             return false;
         }
 
-        // Before anything was touched there is nothing to continue.
+        // Before anything was touched there is nothing to continue, and a
+        // deferred run did not keep its images.
 
-        if (i < disruptive)
+        if (i < disruptive || j.state == DEFERRED)
             i = 0;
         for (; i < std::size(steps); ++i) {
             j.state = RUNNING;
@@ -1704,10 +1859,27 @@ bool execute(Journal &j, Runner &r, std::string &why)
             }
             std::fprintf(stderr, "== %s\n", steps[i].name);
             c.why.clear();
-            if (steps[i].run(c))
+
+            // From here to there something that runs is stopped.
+
+            if ((i < disruptive || i >= offline || hold_turns(c)) && steps[i].run(c))
                 continue;
             cause = std::string(steps[i].name) + (c.why.empty() ? " failed" : ": " + c.why);
             break;
+        }
+        if (c.deferred) {
+            j.deferred = true;
+            why = cause + "; no turn was interrupted";
+
+            // Past the first of these steps the run stays open, on its step.
+
+            if (i == disruptive) {
+                clean_images(c);
+                j.state = DEFERRED;
+                if (!save_journal(j))
+                    why += "; the journal cannot be written";
+            }
+            return false;
         }
         if (cause.empty() || j.step == "resume sessions") {
             clean_images(c);
@@ -1741,6 +1913,11 @@ bool execute(Journal &j, Runner &r, std::string &why)
     }
     c.why.clear();
     if (!roll_back(c)) {
+        j.deferred = c.deferred;
+        if (c.deferred) {
+            why = cause + (cause.empty() ? "" : "; ") + "the rollback waits: " + c.why;
+            return false;
+        }
         why = cause + (cause.empty() ? "" : "; ") + "ROLLBACK INCOMPLETE: " +
             (c.why.empty() ? "a command failed" : c.why) + ". Repair it, then run resume";
         return false;

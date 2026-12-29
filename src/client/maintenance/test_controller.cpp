@@ -2,6 +2,7 @@
 /* Copyright (c) 2026 REDS Institute (HEIG-VD), Author: daniel.rossier@heig-vd.ch */
 #include "controller.h"
 #include <client/maintenance/inbox.h>
+#include <client/maintenance/turn_gate.h>
 #include "test_former_parser.h"
 #include <cstdio>
 #include <cstdlib>
@@ -76,6 +77,27 @@ public:
     int lock = -1, host_attempts = 0;
     bool host_up = false, seize = false, session = false, supported = true;
     std::vector<std::string> host_started;
+
+	// A session of the bridge works, which only the bridge tells; the image of
+	// the containers takes the lock of the turns.
+
+	bool active = false, gated = true;
+
+	/**
+	 * @brief Tells whether a turn that would begin now is refused.
+	 *
+	 * @return true while the controller keeps new turns out.
+	 */
+
+	bool frozen() const
+	{
+		bool busy = false;
+		int gate = turn_gate_take(state(), false, busy);
+
+		turn_gate_release(gate);
+
+		return busy;
+	}
 
     /**
      * @brief Gives the process file system of the fixture.
@@ -240,6 +262,7 @@ private:
             a[3] == "SPEARKA_CONNECT_RUN=" + run_dir &&
             a[4] == "SPEARKA_LAUNCH_ROOT=" + p.parent + "/candidate", "on the directories of the bridge");
         if (a[6] == "stop") {
+            require(frozen(), "no turn can begin under the bridge that is stopped");
             host_down();
             return true;
         }
@@ -297,6 +320,9 @@ private:
             return true;
         }
         if (a[0] == "/usr/bin/docker") {
+            require(a[1] != "stop" || frozen(), "no turn can begin in what is stopped");
+            if (has("grep -q turns.lock"))
+                return gated;
             if (a[1] == "image" && a[2] == "ls") {
                 const auto found = images.find(a.back().substr(std::string("reference=").size()));
                 *out = found == images.end() ? "" : found->second + "\n";
@@ -376,12 +402,21 @@ private:
             return true;
         if (a[0] == p.work + "/build/bin/spearka-chat") {
             if (has("suspend")) {
+                if (active) {
+                    *out = "active session abc is not idle\n";
+                    return false;
+                }
+                if (has("--check"))
+                    return true;
                 require(running || host_up, "suspended while it runs");
+                require(frozen(), "no turn can begin once the sessions are recorded");
                 std::ofstream(p.work + "/sessions.json") << "{}";
                 suspended++;
             } else if (has("--rolled-back")) {
+                require(!frozen(), "sessions that go back may work");
                 resumed_rolled_back++;
             } else {
+                require(!frozen(), "resumed sessions may work");
                 require(restarted || host_up, "resumed on the new version");
                 resumed++;
             }
@@ -549,6 +584,7 @@ struct Fixture {
     void check_new(const std::string &what)
     {
         const std::string now = m.p.parent + "/spearka";
+        require(!m.frozen(), what + ": turns are admitted again");
         require(fs::is_symlink(m.p.parent + "/spear"), what + ": former name kept");
         require(m.head == new_commit && m.restarted, what + ": new version runs");
         require(text_of(now + "/bin/spearka-chat") == "new", what + ": new binary");
@@ -570,6 +606,7 @@ struct Fixture {
     void check_old(const std::string &what)
     {
         const std::string now = m.p.parent + (m.p.rename ? "/spear" : "/spearka");
+        require(!m.frozen(), what + ": turns are admitted again");
         require(fs::exists(m.p.parent + "/spearka") != m.p.rename && !fs::is_symlink(now),
             what + ": names as before");
 
@@ -1173,6 +1210,159 @@ static void test_host_records()
 		require(!load_journal(f.m.p.work, read), "a journal with " + to + " for " + from);
 	}
 	unsetenv("SPEARKA_CONNECT_RUN");
+}
+
+/**
+ * @brief Checks that a deferred run left everything as it was.
+ *
+ * @param f     The fixture.
+ * @param why   What the run reported.
+ * @param what  What was tried.
+ */
+
+static void check_deferred(Fixture &f, const std::string &why, const std::string &what)
+{
+	Journal read;
+
+	require(f.j.deferred && f.j.state == DEFERRED, what + ": deferred, " + why);
+	require(load_journal(f.m.p.work, read) && read.state == DEFERRED, what + ": in the journal");
+	require(f.m.running && !f.m.noticed && !f.m.restarted && f.m.suspended == 0 &&
+		f.m.host_attempts == 0, what + ": nothing stopped or told to");
+	require(load_deployed(f.m.p).empty(), what + ": not marked as deployed");
+	require(f.m.images["spearka:1-project"] == "old" && f.m.images.count("spearka-next:1-project") == 0,
+		what + ": no image published or left over");
+	require(!f.m.frozen(), what + ": a turn may begin");
+}
+
+/**
+ * @brief A turn defers the run, which succeeds once the turn is over.
+ */
+
+static void test_running_turn()
+{
+	for (bool host : {false, true}) {
+		Fixture f(IN_PLACE);
+		std::string why;
+		bool busy = false;
+
+		if (host)
+			f.run_host_bridge(true);
+
+		int turn = turn_gate_take(f.m.state(), false, busy);
+
+		require(turn >= 0 && !turns_idle(f.m.p, f.m, false, why), "turn: seen before a build");
+		require(!execute(f.j, f.m, why), "turn: not deployed");
+		check_deferred(f, why, "turn");
+
+		// Each attempt of the timer is refused for as long as the turn runs.
+
+		require(!execute(f.j, f.m, why), "turn: not deployed later either");
+		check_deferred(f, why, "turn, again");
+
+		turn_gate_release(turn);
+		require(turns_idle(f.m.p, f.m, true, why), "turn: over, " + why);
+		require(execute(f.j, f.m, why) && !f.j.deferred && f.j.state == COMPLETE, "turn: deployed, " + why);
+		require(f.m.suspended == 1 && f.m.resumed == 1 && !f.m.frozen(), "turn: sessions carried over");
+	}
+	unsetenv("SPEARKA_CONNECT_RUN");
+}
+
+/**
+ * @brief A bridge that does not take the lock is asked for its sessions.
+ */
+
+static void test_active_session()
+{
+	Fixture f(IN_PLACE);
+	std::string why;
+
+	f.m.active = true;
+	require(turns_idle(f.m.p, f.m, false, why), "session: nothing to ask yet");
+	require(!execute(f.j, f.m, why), "session: not deployed");
+	check_deferred(f, why, "session");
+	require(!turns_idle(f.m.p, f.m, true, why), "session: seen before another build");
+	f.m.active = false;
+	f.m.fail = "suspend --check";
+	require(!turns_idle(f.m.p, f.m, true, why) && why.find("cannot be told") != std::string::npos,
+		"session: not told idle, " + why);
+	f.m.fail = "";
+	require(turns_idle(f.m.p, f.m, true, why) && execute(f.j, f.m, why), "session: deployed, " + why);
+	f.check_new("session");
+
+	// A container tells that it takes the lock, or is not trusted to be idle.
+
+	Fixture g(IN_PLACE);
+	require(turns_gated(g.m.p, g.m), "gated");
+	g.m.gated = false;
+	require(!turns_gated(g.m.p, g.m), "an image of before");
+	g.m.gated = true;
+	g.m.supported = false;
+	require(!turns_gated(g.m.p, g.m), "a deployed version of before");
+}
+
+/**
+ * @brief A lock that cannot be used stops nothing.
+ */
+
+static void test_unusable_lock()
+{
+	Fixture f(IN_PLACE);
+	std::string why;
+
+	fs::create_directory(f.m.state() + "/turns.lock");
+	require(!turns_idle(f.m.p, f.m, false, why), "lock: not told idle");
+	require(!execute(f.j, f.m, why) && !f.j.deferred && f.j.state == ROLLED_BACK, "lock: refused, " + why);
+	require(f.m.running && !f.m.noticed && f.m.suspended == 0, "lock: nothing stopped");
+}
+
+/**
+ * @brief Cut short, a run and a rollback wait for the turns begun since.
+ */
+
+static void test_turn_after_interruption()
+{
+	Fixture f(IN_PLACE);
+	std::string why;
+	bool killed = false, busy = false;
+
+	f.m.kill = "connect stop";
+	try {
+		execute(f.j, f.m, why);
+	} catch (const Killed &) {
+		killed = true;
+	}
+
+	Journal again;
+	int turn = turn_gate_take(f.m.state(), false, busy);
+
+	require(killed && turn >= 0, "since: a controller that died keeps no turn out");
+	require(load_journal(f.m.p.work, again) && !execute(again, f.m, why) && again.deferred &&
+		again.state == RUNNING && f.m.running, "since: the run waits, " + why);
+	turn_gate_release(turn);
+	require(execute(again, f.m, why) && again.state == COMPLETE, "since: then ends, " + why);
+	f.check_new("since");
+
+	// A rollback that has the new version to stop.
+
+	Fixture g(IN_PLACE);
+	Journal back;
+
+	killed = false;
+	g.m.kill = "connect start";
+	try {
+		execute(g.j, g.m, why);
+	} catch (const Killed &) {
+		killed = true;
+	}
+	require(killed && load_journal(g.m.p.work, back) && g.m.restarted, "since: the new version runs");
+	back.state = ROLLING_BACK;
+	turn = turn_gate_take(g.m.state(), false, busy);
+	require(!execute(back, g.m, why) && back.deferred && back.state == ROLLING_BACK && g.m.restarted &&
+		g.m.head == new_commit, "since: the rollback waits, " + why);
+	turn_gate_release(turn);
+	require(!execute(back, g.m, why) && !back.deferred && back.state == ROLLED_BACK,
+		"since: rolled back, " + why);
+	g.check_old("since");
 }
 
 /**
@@ -1839,6 +2029,10 @@ int main()
     test_several_containers_runs();
     test_host_conflict();
     test_host_records();
+    test_running_turn();
+    test_active_session();
+    test_unusable_lock();
+    test_turn_after_interruption();
     test_automatic();
     test_authorization();
     test_base_policy();

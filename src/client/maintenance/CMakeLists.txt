@@ -6,7 +6,7 @@ if(CMAKE_SOURCE_DIR STREQUAL CMAKE_CURRENT_SOURCE_DIR)
   set(SPEARKA_BUILD_TESTS ON)
 endif()
 
-add_library(spearka_maintenance_request STATIC request.cpp)
+add_library(spearka_maintenance_request STATIC request.cpp turn_gate.cpp)
 target_include_directories(spearka_maintenance_request PUBLIC ../../include)
 target_compile_features(spearka_maintenance_request PUBLIC cxx_std_20)
 add_library(spearka_maintenance_inbox STATIC inbox.cpp)

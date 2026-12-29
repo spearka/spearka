@@ -52,6 +52,7 @@
 #include <client/learning/trajectory_learning.h>
 #include <client/models/model_backend.h>
 #include <client/maintenance/request.h>
+#include <client/maintenance/turn_gate.h>
 #include <client/normative/requirement_set.h>
 #include <client/retrieval/embedding.h>
 #include <client/runtime/budgets.h>
@@ -3698,7 +3699,51 @@ static char *next_line(struct session *s)
 }
 
 /**
+ * @brief Takes the lock that makes a deployment wait for the turn.
+ *
+ * Where the lock cannot be used at all the turn runs, and says once that
+ * nothing protects it.
+ *
+ * @param gate  Receives the lock, for turn_gate_release(); -1 without one.
+ * @return False when a deployment has begun: the turn must not start.
+ */
+
+static bool turn_admitted(int *gate)
+{
+	static const char *const refused = "SPEARKA is being redeployed: this was not started. Send it "
+					   "again in the session that replaces this one.";
+	static bool warned;
+	bool busy = false;
+
+	*gate = sp_maintenance::turn_gate_take(sp_app_state_dir(), false, busy);
+
+	if (*gate >= 0)
+		return true;
+
+	if (busy) {
+		if (event_stream_on())
+			event_stream_emit("error", spv_dict_of("code", spv_str("maintenance"), "text",
+							       spv_str(refused), NULL));
+		else
+			sp_print("%s%s%s", C_WARN, refused, C_RST);
+
+		return false;
+	}
+
+	if (!warned)
+		sp_print("%s%s/turns.lock cannot be used: a deployment will not wait for the turns%s",
+			 C_WARN, sp_app_state_dir(), C_RST);
+
+	warned = true;
+
+	return true;
+}
+
+/**
  * @brief Reads and runs the operator's lines until the session ends.
+ *
+ * Every turn goes through here, whether a terminal, an editor or the bridge
+ * sent it, and whether the model, Claude Code or a command does the work.
  *
  * @param s  The session.
  * @return 0, or -1 with a pending error.
@@ -3707,6 +3752,7 @@ static char *next_line(struct session *s)
 static int chat_loop(struct session *s)
 {
 	StatusLine *status = terminal_ui_status();
+	int gate = -1;
 
 	session_event(s, true);
 
@@ -3717,6 +3763,7 @@ static int chat_loop(struct session *s)
 		char *line;
 
 		status->end_turn();
+		sp_maintenance::turn_gate_release(gate);
 		event_stream_state(false);
 		line = next_line(s);
 
@@ -3752,6 +3799,9 @@ static int chat_loop(struct session *s)
 			    sp_streq(lowered, "q"))
 				break;
 		}
+
+		if (!turn_admitted(&gate))
+			continue;
 
 		terminal_ui_print_spearka_heading();
 		event_stream_state(true);

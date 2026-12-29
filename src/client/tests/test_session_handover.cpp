@@ -20,7 +20,6 @@ struct fake_bridge {
 	const char *flag;	/**< The permission flag it gives its sessions. */
 	const char *sent;	/**< The last message; NULL before one. */
 	int interrupts, starts, stops, sends;
-	bool stuck;		/**< Its turns never end. */
 	bool silent;		/**< It does not answer. */
 };
 
@@ -86,9 +85,6 @@ static sp_val *fake_call(void *ctx, const char *name, const sp_val *arguments)
 
 	if (sp_streq(name, "interrupt")) {
 		bridge->interrupts++;
-
-		if (!bridge->stuck)
-			spv_set_str(mine, "state", "idle");
 	} else if (sp_streq(name, "stop_session")) {
 		bridge->stops++;
 		spv_set_str(mine, "state", "exited (0)");
@@ -101,34 +97,27 @@ static sp_val *fake_call(void *ctx, const char *name, const sp_val *arguments)
 }
 
 /**
- * @brief A state directory with one conversation and one session at work.
+ * @brief A state directory with one conversation and one idle session.
  *
- * @param h        Receives what to work on.
- * @param bridge   Receives the bridge.
- * @param request  The session's request.
+ * @param h       Receives what to work on.
+ * @param bridge  Receives the bridge.
  */
 
-static void prepare(struct session_handover *h, struct fake_bridge *bridge, const char *request)
+static void prepare(struct session_handover *h, struct fake_bridge *bridge)
 {
 	const char *top = sp_fs_mkdtemp("handover-test-", NULL, NULL);
-	const char *inputs;
 
 	h->state_dir = sp_path_join(top, "state", NULL);
 	h->record = sp_path_join(top, "sessions.json", NULL);
 	h->store = sp_path_join(top, "store", NULL);
 	h->patience = 0;
-	inputs = sp_path_join(h->state_dir, "bridge", "sessions", "old", NULL);
-	SP_EXPECT_INT(sp_fs_mkdir(inputs, 0700, true, true), 0);
-	SP_EXPECT_INT(sp_fs_write_text(sp_path_join(inputs, "inputs.jsonl", NULL), sp_cat(
-		sp_json_dumps(spv_dict_of("text", spv_str(request), "mid_turn", spv_bool(false),
-					  NULL)), "\n",
-		"{\"text\": \"yes\", \"mid_turn\": true}\n", NULL)), 0);
+	SP_EXPECT_INT(sp_fs_mkdir(h->state_dir, 0700, true, true), 0);
 	SP_EXPECT_INT(sp_fs_write_text(sp_path_join(h->state_dir, "history-a.json", NULL),
 				       "[{\"role\": \"user\"}]"), 0);
 	*bridge = {};
 	bridge->flag = "--auto";
 	bridge->sessions = sp_json_loads(
-		"[{\"session\": \"old\", \"state\": \"running\", \"cwd\": \"/w\", \"messages_sent\": 2,"
+		"[{\"session\": \"old\", \"state\": \"idle\", \"cwd\": \"/w\", \"messages_sent\": 2,"
 		" \"command\": [\"/old/launcher\", \"--auto\", \"--single-root\"]},"
 		" {\"session\": \"gone\", \"state\": \"exited (0)\", \"messages_sent\": 1}]");
 	h->client = Client::create("http://127.0.0.1:1/mcp", "t");
@@ -137,7 +126,44 @@ static void prepare(struct session_handover *h, struct fake_bridge *bridge, cons
 }
 
 /**
- * @brief The turn is ended, then continued once, with the session's own flags.
+ * @brief Makes the record one of a version that interrupted the turns.
+ *
+ * @param h        What to work on.
+ * @param request  The request that was cut.
+ */
+
+static void cut(const struct session_handover *h, const char *request)
+{
+	sp_val *record = sp_json_loads(sp_fs_read_text(h->record));
+	sp_val *kept = spv_at(spv_get(record, "sessions"), 0);
+
+	spv_set_bool(kept, "running", true);
+	spv_set_str(kept, "request", request);
+	SP_EXPECT_INT(sp_fs_write_text(h->record, sp_json_dumps(record)), 0);
+}
+
+/**
+ * @brief An idle session is started again, with its flags and nothing sent.
+ */
+
+static void test_idle(void)
+{
+	struct session_handover h;
+	struct fake_bridge bridge;
+
+	prepare(&h, &bridge);
+	SP_EXPECT_INT(session_handover_suspend(&h, true), 0);
+	SP_EXPECT(!sp_fs_is_file(h.record) && !sp_fs_is_dir(h.store));
+	SP_EXPECT_INT(session_handover_suspend(&h, false), 1);
+	bridge.sessions = spv_list();
+	SP_EXPECT_INT(session_handover_resume(&h, "c0ffee", false), 0);
+	SP_EXPECT_INT(bridge.starts, 2);
+	SP_EXPECT_INT(bridge.sends, 0);
+	SP_EXPECT_INT(bridge.interrupts, 0);
+}
+
+/**
+ * @brief A cut request is sent back once, with the session's own flags.
  */
 
 static void test_round_trip(void)
@@ -145,14 +171,13 @@ static void test_round_trip(void)
 	struct session_handover h;
 	struct fake_bridge bridge;
 
-	prepare(&h, &bridge, "port the driver");
-	SP_EXPECT_INT(session_handover_suspend(&h), 1);
-	SP_EXPECT_INT(bridge.interrupts, 1);
+	prepare(&h, &bridge);
+	SP_EXPECT_INT(session_handover_suspend(&h, false), 1);
+	cut(&h, "port the driver");
 
-	/* A second run neither interrupts again nor forgets what was running. */
+	/* A second run does not forget what was running. */
 
-	SP_EXPECT_INT(session_handover_suspend(&h), 1);
-	SP_EXPECT_INT(bridge.interrupts, 1);
+	SP_EXPECT_INT(session_handover_suspend(&h, false), 1);
 
 	/* The new bridge knows none of the former sessions. */
 
@@ -177,8 +202,9 @@ static void test_command_not_repeated(void)
 	struct session_handover h;
 	struct fake_bridge bridge;
 
-	prepare(&h, &bridge, "!run make install");
-	SP_EXPECT_INT(session_handover_suspend(&h), 1);
+	prepare(&h, &bridge);
+	SP_EXPECT_INT(session_handover_suspend(&h, false), 1);
+	cut(&h, "!run make install");
 	bridge.sessions = spv_list();
 	SP_EXPECT_INT(session_handover_resume(&h, "c0ffee", false), 0);
 	SP_EXPECT_INT(bridge.sends, 0);
@@ -193,10 +219,11 @@ static void test_other_mode(void)
 	struct session_handover h;
 	struct fake_bridge bridge;
 
-	prepare(&h, &bridge, "port the driver");
+	prepare(&h, &bridge);
 	spv_set(spv_at(bridge.sessions, 0), "command",
 		sp_json_loads("[\"/old/launcher\", \"--ask\"]"));
-	SP_EXPECT_INT(session_handover_suspend(&h), 1);
+	SP_EXPECT_INT(session_handover_suspend(&h, false), 1);
+	cut(&h, "port the driver");
 	bridge.sessions = spv_list();
 	SP_EXPECT_INT(session_handover_resume(&h, "c0ffee", false), 1);
 	SP_EXPECT_INT(bridge.sends, 0);
@@ -212,8 +239,9 @@ static void test_same_bridge(void)
 	struct session_handover h;
 	struct fake_bridge bridge;
 
-	prepare(&h, &bridge, "port the driver");
-	SP_EXPECT_INT(session_handover_suspend(&h), 1);
+	prepare(&h, &bridge);
+	SP_EXPECT_INT(session_handover_suspend(&h, false), 1);
+	cut(&h, "port the driver");
 	SP_EXPECT_INT(session_handover_resume(&h, "c0ffee", true), 0);
 	SP_EXPECT_INT(bridge.starts, 0);
 	SP_EXPECT_INT(bridge.sends, 1);
@@ -221,20 +249,36 @@ static void test_same_bridge(void)
 }
 
 /**
- * @brief A turn that does not end is an error, and nothing is checkpointed.
+ * @brief What is not known to be idle is refused, not interrupted or recorded.
  */
 
-static void test_stuck(void)
+static void test_active(void)
 {
-	struct session_handover h;
-	struct fake_bridge bridge;
+	static const struct {
+		const char *state;
+		int sent;
+	} active[] = { { "running", 2 }, { "running", 0 }, { "", 2 } };
 
-	prepare(&h, &bridge, "port the driver");
-	bridge.stuck = true;
-	SP_EXPECT_INT(session_handover_suspend(&h), -1);
-	SP_EXPECT(sp_err_is(&HandoverError));
-	sp_err_clear();
-	SP_EXPECT(!sp_fs_is_dir(h.store));
+	for (size_t i = 0; i < SP_ARRAY_LEN(active) * 2; i++) {
+		struct session_handover h;
+		struct fake_bridge bridge;
+		sp_val *mine;
+
+		prepare(&h, &bridge);
+		mine = spv_at(bridge.sessions, 0);
+		spv_set_str(mine, "state", active[i / 2].state);
+		spv_set(mine, "messages_sent", spv_int(active[i / 2].sent));
+		SP_EXPECT_INT(session_handover_suspend(&h, i % 2), -1);
+		SP_EXPECT(sp_err_is(&HandoverActive));
+		sp_err_clear();
+		SP_EXPECT_INT(bridge.interrupts, 0);
+		SP_EXPECT(!sp_fs_is_file(h.record) && !sp_fs_is_dir(h.store));
+
+		/* The turn over, the same call succeeds. */
+
+		spv_set_str(mine, "state", "idle");
+		SP_EXPECT_INT(session_handover_suspend(&h, false), 1);
+	}
 }
 
 /**
@@ -248,18 +292,18 @@ static void test_silent(void)
 	const char *lock;
 	int fd;
 
-	prepare(&h, &bridge, "port the driver");
+	prepare(&h, &bridge);
 	bridge.silent = true;
 	lock = sp_path_join(h.state_dir, "connect", NULL);
 	SP_EXPECT_INT(sp_fs_mkdir(lock, 0700, true, true), 0);
 	fd = open(sp_path_join(lock, "bridge.lock", NULL), O_CREAT | O_RDWR | O_CLOEXEC, 0600);
 	SP_EXPECT_INT(flock(fd, LOCK_EX), 0);
-	SP_EXPECT_INT(session_handover_suspend(&h), -1);
+	SP_EXPECT_INT(session_handover_suspend(&h, false), -1);
 	SP_EXPECT(sp_err_is(&BridgeUnreachable));
 	sp_err_clear();
 	SP_EXPECT(!sp_fs_is_file(h.record));
 	close(fd);
-	SP_EXPECT_INT(session_handover_suspend(&h), 0);
+	SP_EXPECT_INT(session_handover_suspend(&h, false), 0);
 }
 
 /**
@@ -279,9 +323,9 @@ static void test_conversations(void)
 		struct fake_bridge bridge;
 		const char *path;
 
-		prepare(&h, &bridge, "port the driver");
+		prepare(&h, &bridge);
 		path = sp_path_join(h.state_dir, "history-a.json", NULL);
-		SP_EXPECT_INT(session_handover_suspend(&h), 1);
+		SP_EXPECT_INT(session_handover_suspend(&h, false), 1);
 
 		if (now[i][0])
 			SP_EXPECT_INT(sp_fs_write_text(path, now[i][0]), 0);
@@ -302,11 +346,12 @@ static void test_conversations(void)
 int main(void)
 {
 	sp_init();
+	SP_RUN(test_idle);
 	SP_RUN(test_round_trip);
 	SP_RUN(test_command_not_repeated);
 	SP_RUN(test_other_mode);
 	SP_RUN(test_same_bridge);
-	SP_RUN(test_stuck);
+	SP_RUN(test_active);
 	SP_RUN(test_silent);
 	SP_RUN(test_conversations);
 

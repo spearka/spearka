@@ -395,6 +395,8 @@ public:
 	FILE *console;				/**< console.log, appended as read. */
 	struct spearka_process_child *process;	/**< The child and its pipes. */
 	Thread *reader;		/**< Thread reading the child's output. */
+	const char *state_dir;	/**< Where a turn takes its lock; NULL: it takes none. */
+	int gate;		/**< The turn_gate.h lock of the open turn; -1 for none. */
 
 	/**
 	 * @brief Starts a session and the thread that reads its console.
@@ -459,7 +461,8 @@ public:
 	 * @param message  The text; line ends are normalised.
 	 * @return True when a turn was running; false also on error, so test
 	 *         sp_err().
-	 * @exception chatgpt_bridge_ToolError when the session has exited.
+	 * @exception chatgpt_bridge_ToolError when the session has exited, or when a
+	 *            deployment keeps new turns out: nothing was sent.
 	 * @exception OSError when the record or the session's pipe cannot be written.
 	 */
 

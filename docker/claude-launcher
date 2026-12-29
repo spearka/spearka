@@ -10,6 +10,21 @@
 
 set -e
 
+# A deployment waits for Claude Code as it does for a turn of SPEARKA: the lock
+# (src/include/client/maintenance/turn_gate.h) is held for as long as it is
+# open, since nothing tells here whether it works or waits. The controller also
+# looks for the name of this file to know an image that takes the lock.
+
+gate="${SPEARKA_STATE_DIR:-/state}/turns.lock"
+if { [ -r "$gate" ] || : >> "$gate"; } 2>/dev/null && exec 9< "$gate"; then
+    flock -s -n 9 || {
+        echo "claude: SPEARKA is being redeployed and this container is about to stop: start it again afterwards" >&2
+        exit 75
+    }
+else
+    echo "claude: $gate cannot be used: a deployment will not wait for this session" >&2
+fi
+
 spearka-claude-setup
 
 # What a tree holds for Claude Code (.claude/, .mcp.json) is not read: a session

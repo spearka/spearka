@@ -3,6 +3,7 @@
 /* Tests of the bridge: console cleaning, paging, the turn recording, the exchange. */
 
 #include <client/bridge/chatgpt_bridge.h>
+#include <client/maintenance/turn_gate.h>
 #include <common/sp_fs.h>
 #include <common/sp_hash.h>
 #include <common/sp_test.h>
@@ -253,6 +254,93 @@ static void test_calls_and_groups(void)
 }
 
 /**
+ * @brief Tells whether a deployment could begin.
+ *
+ * @param state  The state directory.
+ * @return true when no turn holds the lock.
+ */
+
+static bool deployable(const char *state)
+{
+	bool busy = false;
+	int gate = sp_maintenance::turn_gate_take(state, true, busy);
+	bool taken = gate >= 0;
+
+	sp_maintenance::turn_gate_release(gate);
+
+	return taken;
+}
+
+/**
+ * @brief A turn keeps a deployment out from its message to its prompt, and a
+ *        deployment keeps out sessions and messages.
+ */
+
+static void test_deployment(void)
+{
+	char *dir = sp_path_resolve(sp_fs_mkdtemp("bridge-gate-", "", NULL), false);
+	char *state = sp_path_join(dir, "state", NULL), *launcher = sp_path_join(dir, "chat", NULL);
+	char *over = sp_path_join(dir, "over", NULL);
+	Bridge *bridge = Bridge::create(launcher, Strv::of(dir, NULL), state,
+					sp_path_join(state, "sessions", NULL), NULL);
+	sp_val *start = sp_json_loads("{\"wait_seconds\": 10}"), *session, *message;
+	bool busy = false;
+	int gate;
+
+	/* A chat whose turn lasts until the file "over" is there. */
+
+	SP_EXPECT_INT(sp_fs_mkdir(state, 0700, true, true), 0);
+	SP_EXPECT_INT(sp_fs_write_text(launcher, sp_fmt(
+		"#!/bin/bash\n"
+		"mark=$'\\x01\\x1b[1m\\x02> \\x01\\x1b[0m\\x02'\n"
+		"printf '%%s' \"$mark\"\n"
+		"while read -r line; do\n"
+		"    [ \"$line\" != exit ] || exit 0\n"
+		"    until [ -e '%s' ]; do sleep 0.05; done\n"
+		"    printf 'did %%s\\n%%s' \"$line\" \"$mark\"\n"
+		"done\n", over)), 0);
+	SP_EXPECT_INT(sp_fs_chmod(launcher, 0700), 0);
+
+	gate = sp_maintenance::turn_gate_take(state, true, busy);
+	SP_EXPECT(gate >= 0);
+	SP_EXPECT(!Bridge::start_session(bridge, start));
+	SP_EXPECT(sp_contains(sp_err_msg(), "being redeployed"));
+	sp_err_clear();
+	SP_EXPECT_INT(spv_len(spv_get(Bridge::list_sessions(bridge, spv_dict()), "bridge_sessions")), 0);
+	sp_maintenance::turn_gate_release(gate);
+
+	session = Bridge::start_session(bridge, start);
+	SP_EXPECT_STR(spv_get_str(session, "state"), "idle");
+	SP_EXPECT(deployable(state));
+	message = spv_dict_of("session", spv_get(session, "session"), "message", spv_str("work"),
+			      "wait_seconds", spv_int(0), NULL);
+
+	/* Refused, a message leaves no trace: the same one is sent afterwards. */
+
+	gate = sp_maintenance::turn_gate_take(state, true, busy);
+	SP_EXPECT(!Bridge::send(bridge, message));
+	SP_EXPECT(sp_contains(sp_err_msg(), "being redeployed"));
+	sp_err_clear();
+	session = spv_at(spv_get(Bridge::list_sessions(bridge, spv_dict()), "bridge_sessions"), 0);
+	SP_EXPECT_INT(spv_get_int(session, "messages_sent", -1), 0);
+	SP_EXPECT_STR(spv_get_str(session, "state"), "idle");
+	sp_maintenance::turn_gate_release(gate);
+
+	SP_EXPECT_STR(spv_get_str(Bridge::send(bridge, message), "state"), "running");
+	SP_EXPECT(!deployable(state));
+	SP_EXPECT_INT(sp_fs_write_text(over, ""), 0);
+	spv_set(message, "wait_seconds", spv_int(10));
+	session = Bridge::wait(bridge, message);
+	SP_EXPECT_STR(spv_get_str(session, "state"), "idle");
+	SP_EXPECT(sp_contains(spv_get_str(session, "output"), "did work"));
+	SP_EXPECT(deployable(state));
+
+	bridge->close();
+	SP_EXPECT(deployable(state));
+	sp_fs_rmtree(dir, true);
+}
+
+/**
  * @brief Runs every test of this file.
  *
  * @return 0 when every check passed, 1 otherwise.
@@ -265,6 +353,7 @@ int main(void)
 	SP_RUN(test_turn_recording);
 	SP_RUN(test_respond);
 	SP_RUN(test_calls_and_groups);
+	SP_RUN(test_deployment);
 
 	return sp_test_report();
 }

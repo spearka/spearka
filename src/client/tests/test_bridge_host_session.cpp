@@ -18,6 +18,7 @@
 #include <client/bridge/bridge_host_session.h>
 #include <client/bridge/chatgpt_bridge.h>
 #include <client/maintenance/session.h>
+#include <client/maintenance/turn_gate.h>
 #include <common/sp_fs.h>
 #include <common/sp_test.h>
 
@@ -41,8 +42,36 @@ static Bridge *bridge_with(const char *socket_path)
 		host->socket_path = socket_path;
 	}
 
-	return Bridge::create("/bin/true", Strv::of("/tmp", NULL), "/nonexistent", "/tmp/x",
+	/* A command takes the lock of the turns, in the state directory. */
+
+	return Bridge::create("/bin/true", Strv::of("/tmp", NULL),
+			      sp_fs_mkdtemp("bridge-host-state-", "", NULL), "/tmp/x",
 			      SP_TEMP(struct bridge_opts, { .host_session = host }));
+}
+
+/**
+ * @brief A command is not begun during a deployment, and gives its lock back.
+ */
+
+static void test_deployment(void)
+{
+	Bridge *bridge = bridge_with("/nonexistent/host.sock");
+	sp_val *command = sp_json_loads("{\"command\": \"true\"}");
+	bool busy = false;
+	int gate = turn_gate_take(bridge->state_dir, true, busy);
+
+	SP_EXPECT(gate >= 0);
+	SP_EXPECT(!bridge->call(HOST_SESSION_TOOL, command));
+	SP_EXPECT(sp_contains(sp_err_msg(), "being redeployed"));
+	sp_err_clear();
+	turn_gate_release(gate);
+
+	SP_EXPECT(!bridge->call(HOST_SESSION_TOOL, command));
+	SP_EXPECT(!sp_contains(sp_err_msg(), "being redeployed"));
+	sp_err_clear();
+	gate = turn_gate_take(bridge->state_dir, true, busy);
+	SP_EXPECT(gate >= 0);
+	turn_gate_release(gate);
 }
 
 /**
@@ -221,6 +250,7 @@ int main(void)
 	SP_RUN(test_activation);
 	SP_RUN(test_create);
 	SP_RUN(test_arguments);
+	SP_RUN(test_deployment);
 	SP_RUN(test_exchange);
 
 	return sp_test_report();

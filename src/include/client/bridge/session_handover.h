@@ -3,10 +3,11 @@
 /*
  * Carry the bridge's sessions over a redeployment of the harness.
  *
- * The maintenance controller runs both halves on the host. suspend ends the
- * running turns, so that what they did is in the stored conversation, takes a
- * checkpoint of the conversations and records the sessions. resume starts the
- * sessions again on the new bridge and sends back the requests that were cut.
+ * The maintenance controller runs both halves on the host. suspend refuses while
+ * a session works and never interrupts one; it takes a checkpoint of the
+ * conversations and records the sessions. resume starts the sessions again on
+ * the new bridge. It still sends back the requests a record names as cut, which
+ * only the versions that interrupted the turns wrote.
  */
 
 #ifndef BRIDGE_SESSION_HANDOVER_H
@@ -19,6 +20,14 @@ class Client;
 /** The sessions cannot be handed over. */
 
 SP_EXC_DECLARE(HandoverError);
+
+/** A session works, or cannot be told to be idle: try again later. */
+
+SP_EXC_DECLARE(HandoverActive);
+
+/** Exit status of "bridge suspend" for HandoverActive. */
+
+#define HANDOVER_EXIT_ACTIVE 3
 
 /**
  * @brief What both halves work on.
@@ -33,20 +42,22 @@ struct session_handover {
 };
 
 /**
- * @brief Ends the running turns and records the sessions and their conversations.
+ * @brief Records the idle sessions and their conversations.
  *
- * Without a bridge that answers there is no session to record, and only the
- * conversations are kept. Run again on the same record, it adds nothing: the
- * first record is the one that knows what was running.
+ * No turn is ever interrupted. Without a bridge there is no session to record,
+ * and only the conversations are kept. Run again on the same record, it adds
+ * nothing.
  *
- * @param h  What to work on.
- * @return Number of sessions recorded; -1 with a pending error.
- * @exception HandoverError when a session does not become idle.
+ * @param h      What to work on.
+ * @param check  Only tell whether every session is idle: nothing is written.
+ * @return Number of sessions recorded, 0 for a check; -1 with a pending error.
+ * @exception HandoverActive when a session is not idle; nothing was written.
+ * @exception HandoverError when the bridge or the record cannot be used.
  * @exception WatchError, CheckpointError, OSError from the bridge, the
  *            checkpoint and the files.
  */
 
-int session_handover_suspend(const struct session_handover *h);
+int session_handover_suspend(const struct session_handover *h, bool check);
 
 /**
  * @brief Starts the recorded sessions again and sends back the cut requests.
@@ -70,8 +81,9 @@ int session_handover_resume(const struct session_handover *h, const char *commit
  * @brief Runs "spearka-chat bridge suspend".
  *
  * @param argc  Number of arguments, the program name included.
- * @param argv  --record FILE --store DIR [--state-dir DIR] [--url URL].
- * @return 0; 1 on failure; 2 on a usage error.
+ * @param argv  --record FILE --store DIR [--check] [--state-dir DIR] [--url URL].
+ * @return 0; 1 on failure; 2 on a usage error; HANDOVER_EXIT_ACTIVE when a
+ *         session is not idle, with a line "active ..." on standard output.
  */
 
 int session_handover_suspend_main(int argc, char **argv);

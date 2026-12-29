@@ -135,9 +135,16 @@ struct Journal {
     std::string previous;
     std::string state;
     std::string step;
+
+	// Set by execute() when it stopped for a running turn, to be run again
+	// later; not written in the file.
+
+	bool deferred = false;
 };
 
-// Journal states.
+// Journal states. A deferred run stopped nothing and starts over.
+
+inline constexpr const char *DEFERRED = "deferred";
 
 inline constexpr const char *RUNNING = "running";
 inline constexpr const char *REFUSED = "refused";
@@ -400,9 +407,38 @@ ProposalOutcome take_proposal(const std::string &state, const std::string &head,
 bool preflight(const Plan &plan, Runner &runner, std::string &previous, std::string &why);
 
 /**
+ * @brief Tells whether no turn runs, before the work of a deployment is begun.
+ *
+ * It only spares a build: execute() decides again, and keeps new turns out.
+ *
+ * @param plan      The plan.
+ * @param runner    Runs the commands.
+ * @param deferred  A run of this commit was deferred: the copy it built is
+ *                  asked about the sessions, for a bridge that takes no lock.
+ * @param why       Receives what runs, or why it cannot be told.
+ * @return true when nothing runs.
+ */
+
+bool turns_idle(const Plan &plan, Runner &runner, bool deferred, std::string &why);
+
+/**
+ * @brief Tells whether the containers of a plan take the lock of the turns.
+ *
+ * Those of a version before it work without a sign of it on the host.
+ *
+ * @param plan    The plan, with its containers and the commit deployed.
+ * @param runner  Runs git and docker.
+ * @return true when the version deployed and every container do.
+ */
+
+bool turns_gated(const Plan &plan, Runner &runner);
+
+/**
  * @brief Runs the plan of a journal from the step it names.
  *
- * A failure once the sessions are being suspended is rolled back before this
+ * No turn is interrupted: one that runs when something is to be stopped defers
+ * the run, and none can begin from then until the sessions are resumed. A
+ * failure once the sessions are being suspended is rolled back before this
  * returns.
  *
  * @param journal  The journal, kept up to date on disk.

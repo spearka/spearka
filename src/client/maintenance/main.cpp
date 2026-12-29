@@ -19,6 +19,10 @@
 
 using namespace sp_maintenance;
 
+// The exit status of a command that a running turn defers.
+
+static constexpr int deferred_status = 4;
+
 class HostRunner final : public Runner {
 public:
     /**
@@ -159,6 +163,7 @@ static int usage()
         "of a candidate worktree, to which main is then moved. --previous names the\n"
         "commit that is deployed, when no run of this program recorded it.\n"
         "Without --container, all affected containers must already be stopped.\n"
+        "A turn that runs is never interrupted: the deployment is deferred, with status 4.\n"
         "The journal, the authorizations and the copy that is built are kept under\n"
         "~/.local/state/spearka-maintenance, which no container may mount.\n", stderr);
     return 2;
@@ -280,7 +285,8 @@ static bool confirm(const std::string &word, const std::string &commit)
  * @brief Runs a journal to its end and reports.
  *
  * @param j  The journal.
- * @return 0; 1 on failure; 3 when only sessions were left behind.
+ * @return 0; 1 on failure; 3 when only sessions were left behind;
+ *         deferred_status when a turn runs.
  */
 
 static int finish(Journal &j)
@@ -295,7 +301,25 @@ static int finish(Journal &j)
     bool ok = execute(j, runner, why);
     std::fprintf(stderr, "%s%s%s\n  previous=%s\n  requested=%s\n", j.state.c_str(),
         why.empty() ? "" : ": ", why.c_str(), j.previous.c_str(), j.plan.request.commit.c_str());
+    if (j.deferred)
+        return deferred_status;
     return ok ? (why.empty() ? 0 : 3) : 1;
+}
+
+/**
+ * @brief Says that a deployment is not begun because something works.
+ *
+ * @param why        What works, or cannot be told to be idle.
+ * @param automatic  The timer runs this, and will again.
+ * @return The exit status: for the timer, this is no failure.
+ */
+
+static int defer(const std::string &why, bool automatic)
+{
+	std::fprintf(stderr, "Deferred: %s. Nothing was stopped or marked as deployed; %s.\n", why.c_str(),
+		automatic ? "the timer tries again" : "run this again later");
+
+	return automatic ? 0 : deferred_status;
 }
 
 /**
@@ -395,6 +419,10 @@ static std::string configured_image(Runner &runner)
  * a refused one stops the run and deploys nothing, and a rebuild is run
  * against the policy of the host, read again here.
  *
+ * A turn that runs defers it, before a build is begun or a request is taken,
+ * and again before anything stops. A request taken by a run that was deferred
+ * is in its journal, and is the one run next.
+ *
  * @param plan       Its parent, branch and program.
  * @param state      The state directory.
  * @param automatic  Nobody is there to answer.
@@ -412,7 +440,8 @@ static int deploy(Plan plan, const std::string &state, bool automatic, bool mail
         return 2;
     if (find_open_run(state, plan, journal)) {
         std::fputs("A run was cut short: it is finished first.\n", stderr);
-        return finish(journal);
+        const int status = finish(journal);
+        return automatic && journal.deferred ? 0 : status;
     }
     plan.work = state + "/head";
     plan.deployed = load_deployed(plan);
@@ -429,8 +458,11 @@ static int deploy(Plan plan, const std::string &state, bool automatic, bool mail
         std::fprintf(stderr, "%s is deployed already (%.12s).\n", plan.branch.c_str(), text.c_str());
         return 0;
     }
+	const bool journaled = load_journal(plan.work, journal);
+	const bool deferred = journaled && journal.state == DEFERRED;
+
 	if (automatic) {
-		if (load_journal(plan.work, journal) && journal.state != COMPLETE) {
+		if (journaled && !deferred && journal.state != COMPLETE) {
 			std::fprintf(stderr, "%.12s failed before (%s): it is not tried again.\n", text.c_str(),
 				journal.state.c_str());
 			return 0;
@@ -440,6 +472,36 @@ static int deploy(Plan plan, const std::string &state, bool automatic, bool mail
 						 text}, &date) || time(nullptr) - std::atoll(date.c_str()) < 120)
 			return 0;
 	}
+
+	if (!find_host_bridge(plan, runner, why) || !find_container(plan, runner, background, why)) {
+		std::fprintf(stderr, "Not deployed: %s.\n", why.c_str());
+		return refused;
+	}
+
+	if (!turns_idle(plan, runner, deferred, why))
+		return defer(why, automatic);
+
+	// The operator can look at a terminal of an earlier version; the timer
+	// cannot, and does not close what may be working.
+
+	const bool gated = plan.container.empty() || turns_gated(plan, runner);
+
+	if (automatic && !gated)
+		return defer("a container of an earlier version does not tell whether it works: once it is "
+			     "idle, run spearka-deploy by hand, or close it", true);
+
+	if (deferred) {
+		plan.request = journal.plan.request;
+
+		if (plan.request.operation == "rebuild_base" &&
+		    !load_base_policy(state + "/base-policy", plan.base, why)) {
+			std::fprintf(stderr, "The rebuild that was deferred is refused: %s.\n", why.c_str());
+			journal.state = REFUSED;
+			save_journal(journal);
+			return refused;
+		}
+	}
+
 	if (mailbox) {
 		// The unprivileged inbox is read before the mailbox: a proposal the
 		// chat left is never a permission, so a refused one stops the run and
@@ -477,8 +539,7 @@ static int deploy(Plan plan, const std::string &state, bool automatic, bool mail
             plan.image.empty() ? "none is configured, or it" : plan.image.c_str());
         plan.image.clear();
     }
-    if (!find_host_bridge(plan, runner, why) || !find_container(plan, runner, background, why) ||
-        !preflight(plan, runner, previous, why)) {
+    if (!preflight(plan, runner, previous, why)) {
         std::fprintf(stderr, "Not deployed: %s.\n", why.c_str());
         return refused;
     }
@@ -491,6 +552,9 @@ static int deploy(Plan plan, const std::string &state, bool automatic, bool mail
     if (!plan.others.empty())
         std::fprintf(stderr, "%zu SPEARKA containers are stopped, and one is started in the background.\n",
             plan.others.size() + 1);
+    if (!gated)
+        std::fputs("SPEARKA runs in a container of an earlier version, which does not tell whether it "
+            "works:\nlook at its terminals first, what runs there would be cut.\n", stderr);
     if (!automatic) {
         std::string answer;
         if (!isatty(STDIN_FILENO)) {
@@ -512,7 +576,7 @@ static int deploy(Plan plan, const std::string &state, bool automatic, bool mail
     const int status = finish(journal);
     if (automatic)
         runner.run({"/usr/bin/notify-send", "SPEARKA", text.substr(0, 12) + ": " + journal.state});
-    return status;
+    return automatic && journal.deferred ? 0 : status;
 }
 
 /**
@@ -950,6 +1014,16 @@ int main(int argc, char **argv)
             hours.c_str());
         return 0;
     }
+
+    // Before the authorization is spent, or the operator asked.
+
+    if (!turns_idle(plan, runner, journaled && journal.state == DEFERRED, why))
+        return defer(why, false);
+    Plan running = plan;
+    running.deployed = previous;
+    if (!plan.container.empty() && !turns_gated(running, runner))
+        std::fputs("The container is of an earlier version, which does not tell whether it works: "
+            "what runs in its terminals would be cut.\n", stderr);
     if (preauthorized) {
         if (!take_authorization(plan, previous, time(nullptr), why)) {
             std::fprintf(stderr, "Refused: %s.\n", why.c_str());

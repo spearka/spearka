@@ -28,6 +28,7 @@
 #include <client/bridge/bridge_host_session.h>
 #include <client/bridge/bridge_subscriptions.h>
 #include <client/bridge/bridge_webhooks.h>
+#include <client/maintenance/turn_gate.h>
 #include <client/models/thinking.h>
 #include <client/state/result_store.h>
 #include <client/supervisor/local_supervisor.h>
@@ -739,6 +740,34 @@ static void read_console(void *ctx);
 static char *observe_locked(SpearkaProcess *self);
 
 /**
+ * @brief Takes the lock that makes a deployment wait for some work.
+ *
+ * @param state_dir  SPEARKA's state directory.
+ * @return The lock, for turn_gate_release(); -1 with a pending error.
+ * @exception chatgpt_bridge_ToolError when a deployment has begun, or when it
+ *            could not be made to wait.
+ */
+
+static int admit(const char *state_dir)
+{
+	bool busy = false;
+	int gate = sp_maintenance::turn_gate_take(state_dir, false, busy);
+
+	if (gate >= 0)
+		return gate;
+
+	if (busy)
+		sp_raise(&chatgpt_bridge_ToolError,
+			 "SPEARKA is being redeployed: nothing was started or sent; try again in a "
+			 "few minutes, list_sessions then names the sessions");
+	else
+		sp_raise(&chatgpt_bridge_ToolError,
+			 "%s/turns.lock cannot be used: nothing was started or sent", state_dir);
+
+	return -1;
+}
+
+/**
  * @brief Starts a session and the thread that reads its console.
  *
  * The child runs in a process group of its own, so an interrupt reaches the
@@ -788,6 +817,8 @@ SpearkaProcess *SpearkaProcess::create(const char *session_id, const Strv *comma
 	self->sent = 0;
 	self->pending = NULL;
 	self->last_reason = NULL;
+	self->state_dir = NULL;
+	self->gate = -1;
 	self->lock = Cond::create();
 	self->tracker = TurnTracker::create(session_id, SP_TEMP(struct turn_tracker_opts, {
 		.sink = sink, .sink_ctx = sink_ctx, .group = group }));
@@ -979,6 +1010,9 @@ static char *observe_locked(SpearkaProcess *self)
 				    NULL, NULL, NULL);
 	}
 
+	if (!sp_streq(state, "running"))
+		sp_maintenance::turn_gate_release(self->gate);
+
 	return state;
 }
 
@@ -1010,7 +1044,8 @@ char *SpearkaProcess::observe()
  * @param message  The text; line ends are normalised.
  * @return True when a turn was running; false also on error, so test
  *         sp_err().
- * @exception chatgpt_bridge_ToolError when the session has exited.
+ * @exception chatgpt_bridge_ToolError when the session has exited, or when a
+ *            deployment keeps new turns out: nothing was sent.
  * @exception OSError when the record or the session's pipe cannot be written.
  */
 
@@ -1039,6 +1074,21 @@ bool SpearkaProcess::send(const char *message)
 
 	Cond::acquire(this->lock);
 	busy = sp_streq(observe_locked(this), "running");
+
+	/*
+	 * Held from before the message leaves until the prompt is back, so that no
+	 * deployment comes between the two. An answer goes to a turn that has it.
+	 */
+
+	if (!busy && this->state_dir) {
+		this->gate = admit(this->state_dir);
+
+		if (this->gate < 0) {
+			Cond::release(this->lock);
+
+			return false;
+		}
+	}
 
 	if (!busy) {
 		/*
@@ -2415,6 +2465,7 @@ sp_val *Bridge::start_session(Bridge *self, const sp_val *arguments)
 	const char *cwd;
 	char *session_id, *log_dir;
 	int64_t wait;
+	int gate;
 
 	if (group && (!spv_is_str(group) || !Set::has(self->groups, spv_as_str(group))))
 		return static_cast<sp_val*>(sp_raise(&chatgpt_bridge_ToolError,
@@ -2470,11 +2521,28 @@ sp_val *Bridge::start_session(Bridge *self, const sp_val *arguments)
 		spv_set(env, "SPEARKA_BRIDGE_GROUP", group);
 
 	thinking_env(self, env);
+
+	/* A session that starts is waited for as a turn is, until its prompt. */
+
+	gate = admit(self->state_dir);
+
+	if (gate < 0)
+		return NULL;
+
 	process = SpearkaProcess::create(session_id, command, cwd, env, log_dir, self->event_sink,
 				    self->event_sink_ctx, spv_as_str(group));
 
-	if (!process)
+	if (!process) {
+		sp_maintenance::turn_gate_release(gate);
+
 		return NULL;
+	}
+
+	Cond::acquire(process->lock);
+	process->state_dir = self->state_dir;
+	process->gate = gate;
+	observe_locked(process);
+	Cond::release(process->lock);
 
 	Lock::acquire(self->lock);
 	self->sessions->set(session_id, process);
@@ -3356,8 +3424,20 @@ sp_val *Bridge::call(const char *name, const sp_val *arguments)
 			return table[i].run(this, arguments);
 	}
 
-	if (this->host_session && sp_streq(name, HOST_SESSION_TOOL))
-		return this->host_session->command(arguments);
+	/* The command ends with the bridge: a deployment waits for it too. */
+
+	if (this->host_session && sp_streq(name, HOST_SESSION_TOOL)) {
+		int gate = admit(this->state_dir);
+		sp_val *out;
+
+		if (gate < 0)
+			return NULL;
+
+		out = this->host_session->command(arguments);
+		sp_maintenance::turn_gate_release(gate);
+
+		return out;
+	}
 
 	return static_cast<sp_val*>(sp_raise(&chatgpt_bridge_ToolError, "unknown tool: %s", name));
 }

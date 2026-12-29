@@ -100,6 +100,8 @@ protection, being the agent's too.
 On its own the controller waits until the commit is two minutes old and the
 checkout is clean, and does not try again a commit that failed. Each outcome is
 a desktop notification, and ``journalctl --user -u spearka-deploy`` has the log.
+While a turn runs it does nothing, and looks again a minute later
+(:ref:`running_turns`).
 
 Once the operator has turned it on, it also stops and replaces the SPEARKA
 container that is open in a terminal, without asking. It is one the checks of a
@@ -375,9 +377,10 @@ What it does
    failure here changes nothing.
 #. Lay the code on the content of the image that is configured
    (``build-tiered.sh code``), under a name of its own.
-#. Suspend the sessions the bridge drives: each running turn is interrupted,
-   so that its work is in the stored conversation, and the conversations are
-   put in a checkpoint (``CheckpointManager``).
+#. Check that no turn runs and keep new ones out, in one operation
+   (:ref:`running_turns`): a turn that runs defers the deployment. Then record
+   the sessions the bridge drives, all idle, and put the conversations in a
+   checkpoint (``CheckpointManager``).
 #. Stop the bridge, the tunnel and the container, and check that no container
    uses the directories. Just before the container stops, a notice is written
    to the standard output of its first process, which is the terminal it was
@@ -393,15 +396,79 @@ What it does
    tunnel (``spearka --attach spearka-connect start``), and check their status.
    The launcher used is the one of the commit, also for a rollback.
    ``spearka --attach`` joins that container, ``spearka --stop`` ends it.
-#. Resume the sessions: each is started again in its directory with its own
-   flags, and the interrupted request is sent back with a note to look at the
-   present state first.
+#. Admit turns again and resume the sessions: each is started again in its
+   directory with its own flags. Nothing is sent to it, since no request was cut.
 
-A session resumed gets a new identifier, printed beside the former one. An
-operator command (``!...``, ``/...``) is not run again, and a session is not
-continued when the bridge now gives other permission flags. A chat opened by
-hand in the container is not started again; its stored conversation is loaded
-the next time one is opened there.
+A session resumed gets a new identifier, printed beside the former one. A
+session is not continued when the bridge now gives other permission flags. A
+chat opened by hand in the container is not started again; its stored
+conversation is loaded the next time one is opened there.
+
+.. _running_turns:
+
+Turns that run
+--------------
+
+No deployment interrupts a turn. One lock decides, ``turns.lock`` in the state
+directory, a ``flock`` that the containers and the host share:
+
+* a turn holds it shared, with others: a request to the model with its tools, a
+  ``!`` command, ``/claude``, from a terminal, an editor or the bridge. The bridge
+  takes it before it writes a message and keeps it until the prompt is back, and
+  also while a session starts and during ``host_command``. ``claude`` typed in a
+  container holds it for as long as it is open, even at its prompt, as nothing
+  tells whether it works;
+* the controller takes it alone, without waiting, just before it suspends the
+  sessions, and keeps it until they are resumed or the run ends.
+
+The kernel grants one or the other, so that no turn begins between the check and
+the stop. It frees the lock of a process that dies: nothing is left to repair.
+The file itself stays, and is empty.
+
+**When a turn runs**, the deployment is deferred. Nothing is stopped, the commit
+is not recorded as deployed nor as failed, and turns are admitted at once. The
+journal says ``deferred``, and the log ``a turn is running`` or ``a session of the
+bridge is not idle``. The timer tries again every minute. The lock is looked at
+before the build too, so that a long turn does not cause a build each time; a
+turn that begins during the build defers the deployment after it, and the next
+attempt builds again. A request taken from the mailbox is kept by the journal.
+By hand, ``spearka-deploy``, ``apply`` and ``resume`` end with the exit status 4:
+run them again later. An authorization is not spent when the turn is seen before
+the build; after it, authorize again.
+
+**During a deployment**, a message or a new session is refused with ``SPEARKA is
+being redeployed``, and nothing of it is sent. The local supervisor counts that as
+a message it could not send, and parks.
+
+**When it cannot be told** whether a session is idle, nothing is stopped: the
+bridge does not answer, names another state, or the lock cannot be used.
+
+Versions before the lock
+~~~~~~~~~~~~~~~~~~~~~~~~
+
+Three parts take part: the installed controller, the version deployed, and the
+image of the containers. The controller recognizes the last two from the commit
+deployed and from the ``claude`` launcher of each container.
+
+* **New controller, former version running.** The bridge is asked for its
+  sessions, and one that is not idle defers the deployment. A former bridge does
+  not refuse a message that comes between this question and its stop, nor does it
+  tell of a ``host_command`` that runs: send none meanwhile. What runs in a terminal of a former container cannot be seen. The
+  timer therefore defers for as long as such a container is open; close it, or
+  run ``spearka-deploy`` by hand once it is idle, which says so before it asks.
+  An image that stays on a former version stays in this case.
+* **Former controller, new commit.** It does not know the lock. ``bridge suspend``
+  of the commit interrupts nothing and fails when a session is not idle: the
+  deployment is rolled back, and that commit is marked as failed. A turn in a
+  terminal is not seen, and is cut.
+
+For the transition: turn the timer off (``spearka-deploy --auto off``), install the
+controller from the commit (``scripts/install-maintenance.sh``), run
+``spearka-deploy`` once everything is idle, then turn the timer on again.
+
+A record written by a former version may hold a request that was cut. It is sent
+back once, with a note to look at the present state first, except an operator
+command (``!...``, ``/...``).
 
 A bridge that runs on the host
 ------------------------------
@@ -545,7 +612,9 @@ The journal names the step being run. After a crash or a power cut::
     spearka-maintenance resume --commit FULL_GIT_COMMIT
 
 ``resume`` continues on that step, or continues the rollback, without a new
-confirmation. Every step may be run twice. When a rollback cannot finish, the
+confirmation. Every step may be run twice. The lock of the turns is freed by the
+crash: a turn begun since makes ``resume``, and the rollback, wait for it with the
+exit status 4 and the journal as it is. When a rollback cannot finish, the
 controller says which part failed; repair it, then run ``resume``.
 
 Limits
@@ -553,7 +622,9 @@ Limits
 
 Only the code of the image is renewed, not its corpora, index or standards,
 and only on this machine: nothing is pushed to a registry. An image of another
-name, or a base of the same version, keeps its code. The tests simulate git, Docker and the launcher, with a
+name, or a base of the same version, keeps its code. Only turns are waited for: a
+shell, an evaluation or a training started by hand in a container ends with it.
+The tests simulate git, Docker and the launcher, with a
 failure and an interruption at each command; the first run on a machine is
 still to be watched. A local status says nothing of the access from ChatGPT
 nor of an SSH target: verify both afterwards. Nothing is changed in the SSH
