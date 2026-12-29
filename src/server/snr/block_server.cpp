@@ -5,6 +5,7 @@
 #include <common/snr/block.h>
 #include <common/snr/ffn.h>
 #include <common/sp_app.h>
+#include <server/snr/block_plan.h>
 #include <server/snr/full_attn.h>
 #include <server/snr/linear_attn.h>
 #include <server/snr/moe.h>
@@ -51,21 +52,22 @@ class BlockWorker final : public Stages
 	moe::Result scratch;
 
 	int create_mixer(BlockStages *block, ggml_backend_t backend,
-			 const std::vector<std::string> &paths, uint32_t layer, const Mode &mode);
+			 const std::vector<std::string> &paths, uint32_t layer, uint32_t context);
 
 public:
 	/**
 	 * @brief Loads the stages and starts the sequence. Call close() even on failure.
 	 *
-	 * @param mode  Blocks to load, from block 0, and the size of the attention cache.
+	 * @param plan     Blocks to load, from block 0, and the attention of each.
+	 * @param context  Size of the attention caches, in tokens.
 	 * @return 0, or -1 with pending error.
-	 * @exception ValueError if the model does not match the protocol, or if a block does
-	 *                       not have the attention of the mode or is not a main block.
+	 * @exception ValueError if the model does not match the protocol or the plan.
 	 * @exception OSError if a shard cannot be read.
-	 * @exception RuntimeError if GGML cannot allocate the weights or the cache.
+	 * @exception RuntimeError if GGML cannot allocate the weights or a cache.
 	 */
 
-	int create(ggml_backend_t backend, const std::vector<std::string> &paths, const Mode &mode);
+	int create(ggml_backend_t backend, const std::vector<std::string> &paths,
+		   const BlockPlan &plan, uint32_t context);
 
 	/** @brief Releases the states and the weights, not the backend. */
 
@@ -80,21 +82,21 @@ public:
 /**
  * @brief Loads the token mixer of a block and starts its state.
  *
- * Only version 3 has a full-attention block, because only it bounds the cache. Each
- * loader refuses a block of the other kind.
+ * The plan gives the kind of the block in cached. Each loader also refuses a block of the
+ * other kind.
  *
  * @return 0, or -1 with pending error. The errors are those of create().
  */
 
 int BlockWorker::create_mixer(BlockStages *block, ggml_backend_t backend,
-			      const std::vector<std::string> &paths, uint32_t layer, const Mode &mode)
+			      const std::vector<std::string> &paths, uint32_t layer,
+			      uint32_t context)
 {
-	block->cached = mode.version == prefix_version && layer == full_block;
 	if (block->cached) {
 		if (attention::Stage::create(&block->full, backend, paths, layer) < 0)
 			return -1;
 
-		return block->full.open(&block->cache, mode.context);
+		return block->full.open(&block->cache, context);
 	}
 
 	if (linear::RecurrentStage::create(&block->mixer, backend, paths, layer) < 0)
@@ -105,15 +107,16 @@ int BlockWorker::create_mixer(BlockStages *block, ggml_backend_t backend,
 }
 
 int BlockWorker::create(ggml_backend_t backend, const std::vector<std::string> &paths,
-			const Mode &mode)
+			const BlockPlan &plan, uint32_t context)
 {
 	uint32_t layer;
 	int64_t width;
 
-	for (layer = 0; layer < mode.blocks; layer++) {
+	for (layer = 0; layer < plan.full.size(); layer++) {
 		BlockStages &block = blocks.emplace_back();
 
-		if (create_mixer(&block, backend, paths, layer, mode) < 0 ||
+		block.cached = plan.full[layer];
+		if (create_mixer(&block, backend, paths, layer, context) < 0 ||
 		    moe::Stage::create(&block.mixture, backend, paths, layer) < 0)
 			return -1;
 
@@ -155,10 +158,15 @@ int BlockWorker::experts(uint32_t layer, const std::vector<float> &row,
 	return 0;
 }
 
-/** @brief Parsed worker options. */
+/* Largest value of --memory-limit, in MiB: 16 TiB. */
+
+constexpr unsigned max_memory_limit = 16 * 1024 * 1024;
+
+/** @brief Parsed worker options. The memory limit is in MiB, and 0 means none. */
 
 struct Options {
 	unsigned threads = 2;
+	unsigned memory_limit = 0;
 	unsigned device = 0;
 	bool cuda = false;
 	Mode mode;
@@ -192,6 +200,9 @@ static int block_options(int argc, char **argv, Options *opts)
 				return -1;
 		} else if (!strcmp(key, "--threads")) {
 			if (ffn::FfnProtocol::number(value, 1, 32, &opts->threads) < 0)
+				return -1;
+		} else if (!strcmp(key, "--memory-limit")) {
+			if (ffn::FfnProtocol::number(value, 1, max_memory_limit, &opts->memory_limit) < 0)
 				return -1;
 		} else if (!strcmp(key, "--device")) {
 			if (ffn::FfnProtocol::number(value, 0, 63, &opts->device) < 0)
@@ -258,19 +269,48 @@ static int block_output(void)
 	return out;
 }
 
+/**
+ * @brief Reads the plan of the blocks, prints it and checks its memory.
+ * @return 0, or -1 with pending error. The errors are those of BlockPlan.
+ */
+
+static int block_prepare(const Options &opts, BlockPlan *plan)
+{
+	size_t full = 0;
+
+	if (BlockPlan::create(plan, opts.paths, opts.mode) < 0)
+		return -1;
+
+	for (bool cached : plan->full)
+		full += cached;
+	fprintf(stderr, "SNBK plan blocks=%zu linear=%zu full=%zu weights_bytes=%llu "
+		"states_bytes=%llu total_bytes=%llu\n", plan->full.size(), plan->full.size() - full, full,
+		static_cast<unsigned long long>(plan->weights),
+		static_cast<unsigned long long>(plan->states),
+		static_cast<unsigned long long>(plan->total()));
+
+	return plan->check_memory(opts.memory_limit, !opts.cuda);
+}
+
 /** @brief Loads the model, then serves the connection. @return 0, or -1 with pending error. */
 
 static int block_run(const Options &opts, int out)
 {
 	ggml_backend_t backend;
+	BlockPlan plan;
 	BlockWorker worker;
 	int rc;
+
+	/* A run that cannot succeed must not take the memory of the host first. */
+
+	if (block_prepare(opts, &plan) < 0)
+		return -1;
 
 	backend = block_backend(opts);
 	if (!backend)
 		return -1;
 
-	rc = worker.create(backend, opts.paths, opts.mode);
+	rc = worker.create(backend, opts.paths, plan, opts.mode.context);
 	if (!rc) {
 		fprintf(stderr, "SNBK ready backend=%s version=%u blocks=%u context=%u\n",
 			opts.cuda ? "cuda" : "cpu", opts.mode.version, opts.mode.blocks,
@@ -297,7 +337,7 @@ SP_PROGRAM int main(int argc, char **argv)
 	sp_init();
 	if (argc == 2 && !strcmp(argv[1], "--help")) {
 		printf("snr-block-server --shard FILE ... [--blocks N [--context N]] [--backend cpu|cuda] "
-		       "[--device N] [--threads N]\n");
+		       "[--device N] [--threads N] [--memory-limit MIB]\n");
 		return 0;
 	}
 

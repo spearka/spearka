@@ -33,9 +33,12 @@ constexpr size_t max_rows = 4096;
 constexpr size_t streams = 4;
 constexpr size_t residual_values = hidden * streams;
 
-/* The worker reads about 1 GB of weights per block before it answers the hello. */
+/*
+ * The worker reads about 1 GB of weights per block before it answers the hello. If it
+ * stops, the stream ends and the client does not wait.
+ */
 
-constexpr unsigned setup_seconds = 600;
+constexpr unsigned setup_seconds = 1800;
 
 /* Without an explicit prefix, the chain is block 0, the PLE that starts block 1, then block 1. */
 
@@ -58,16 +61,24 @@ static const char *const step_names[STEP_COUNT] = {
 	"hc_attn_pre", "attention_cut", "hc_attn_post", "hc_ffn_pre", "moe_cut", "hc_ffn_post"
 };
 
-/** @brief The option of the HC package of each block. */
+/* The options that name the HC package of a block after block 0. */
 
-static const char *const package_options[prefix_blocks] = {
-	"--hc-package", "--block1-hc-package", "--block2-hc-package", "--block3-hc-package"
+constexpr size_t named_blocks = 3;
+
+static const char *const named_options[named_blocks] = {
+	"--block1-hc-package", "--block2-hc-package", "--block3-hc-package"
 };
 
-/** @brief Parsed client options. The mode has as many blocks as there are HC packages. */
+/**
+ * @brief Parsed client options.
+ *
+ * The packages are in block order, and the mode has as many blocks. The named ones join
+ * them at the end of the parsing.
+ */
 
 struct Options {
-	const char *packages[prefix_blocks] = {};
+	std::vector<const char *> packages;
+	const char *named[named_blocks] = {};
 	const char *input = NULL;
 	const char *output = NULL;
 	const char *ple_package = NULL;
@@ -240,7 +251,7 @@ void BlockRunner::report(const char *prefix)
 
 class ModelRunner
 {
-	BlockRunner blocks[prefix_blocks];
+	BlockRunner blocks[main_blocks];
 	uint32_t count = 0;
 	ple::PleStage memory = {};
 	ple::SequenceState history = {};
@@ -434,6 +445,36 @@ static int block_save(const char *path, const floats &rows)
 }
 
 /**
+ * @brief Adds the named HC packages to the list of the repeated option.
+ *
+ * The two forms do not mix: the block of a package would not be obvious.
+ *
+ * @return 0, or -1 with pending ValueError.
+ */
+
+static int block_packages(Options *opts)
+{
+	size_t i, count = 0;
+
+	for (const char *path : opts->named)
+		count += path != NULL;
+	if (!count)
+		return 0;
+	if (opts->packages.size() != 1)
+		return SP_RAISE_INT(&ValueError, "repeat --hc-package for every block, or give it once and "
+				    "name the packages of the next blocks");
+
+	for (i = 0; i < count; i++) {
+		if (!opts->named[i])
+			return SP_RAISE_INT(&ValueError, "%s is missing before a later block",
+					    named_options[i]);
+		opts->packages.push_back(opts->named[i]);
+	}
+
+	return 0;
+}
+
+/**
  * @brief Selects the protocol version, and checks that each block has its package.
  *
  * Without an explicit prefix, the packages select version 1 or 2, as they did before
@@ -446,40 +487,48 @@ static int block_save(const char *path, const floats &rows)
 
 static int block_mode(const char *blocks, const char *context, Options *opts)
 {
-	uint32_t layer;
-
-	if (!opts->packages[ple_layer] != !opts->ple_package)
-		return SP_RAISE_INT(&ValueError, "--block1-hc-package and --ple-package go together");
+	if (block_packages(opts) < 0)
+		return -1;
+	if ((opts->packages.size() > ple_layer) != (opts->ple_package != NULL))
+		return SP_RAISE_INT(&ValueError, "the HC package of block %u and --ple-package go together",
+				    ple_layer);
 	if (!blocks != !context)
 		return SP_RAISE_INT(&ValueError, "--blocks and --context go together");
 
 	if (blocks) {
 		opts->mode.version = prefix_version;
-		if (ffn::FfnProtocol::number(blocks, 1, prefix_blocks, &opts->mode.blocks) < 0 ||
+		if (ffn::FfnProtocol::number(blocks, 1, main_blocks, &opts->mode.blocks) < 0 ||
 		    ffn::FfnProtocol::number(context, 1, max_context, &opts->mode.context) < 0)
 			return -1;
 	} else if (opts->ple_package) {
 		opts->mode = {chain_version, chain_blocks};
 	}
 
-	for (layer = 0; layer < prefix_blocks; layer++)
-		if ((opts->packages[layer] != NULL) != (layer < opts->mode.blocks))
-			return SP_RAISE_INT(&ValueError, "%s does not match the %u blocks to run",
-					    package_options[layer], opts->mode.blocks);
+	/* The metadata of each package then tells whether it is at the right place. */
+
+	if (opts->packages.size() != opts->mode.blocks)
+		return SP_RAISE_INT(&ValueError, "the number of HC packages, %zu, does not match the %u "
+				    "blocks to run", opts->packages.size(), opts->mode.blocks);
 
 	return 0;
 }
 
-/** @brief Gives the place of the value of an option, or NULL if the option is unknown. */
+/**
+ * @brief Gives the place of the value of an option, or NULL if the option is unknown.
+ *
+ * Each --hc-package has a new place. The place is valid until the next call.
+ */
 
 static const char **block_value(const char *name, const char **blocks, const char **context,
 				Options *opts)
 {
-	uint32_t layer;
+	size_t i;
 
-	for (layer = 0; layer < prefix_blocks; layer++)
-		if (!strcmp(name, package_options[layer]))
-			return &opts->packages[layer];
+	if (!strcmp(name, "--hc-package"))
+		return &opts->packages.emplace_back(nullptr);
+	for (i = 0; i < named_blocks; i++)
+		if (!strcmp(name, named_options[i]))
+			return &opts->named[i];
 
 	if (!strcmp(name, "--input-f32"))
 		return &opts->input;
@@ -512,12 +561,14 @@ static int block_options(int argc, char **argv, Options *opts)
 		value = block_value(argv[i], &blocks, &context, opts);
 		if (!value)
 			return SP_RAISE_INT(&ValueError, "invalid client option");
+		if (*value)
+			return SP_RAISE_INT(&ValueError, "repeated client option: %s", argv[i]);
 
 		if (++i >= argc)
 			return SP_RAISE_INT(&ValueError, "missing client option value");
 		*value = argv[i];
 	}
-	if (!opts->stdio || !opts->packages[0] || !opts->input || !opts->output)
+	if (!opts->stdio || opts->packages.empty() || !opts->input || !opts->output)
 		return SP_RAISE_INT(&ValueError, "--stdio, --hc-package, --input-f32 and --output-f32 "
 				    "are required");
 
@@ -637,8 +688,9 @@ SP_PROGRAM int main(int argc, char **argv)
 		printf("snr-block-client --stdio --hc-package FILE --input-f32 FILE "
 		       "--output-f32 FILE [--block1-hc-package FILE --ple-package FILE]\n"
 		       "    [--blocks 1..%u --context 1..%u [--block2-hc-package FILE "
-		       "[--block3-hc-package FILE]]]\n", snr::block::prefix_blocks,
-		       snr::block::max_context);
+		       "[--block3-hc-package FILE]]]\n"
+		       "Instead of the --blockN-hc-package options, --hc-package may be repeated, once "
+		       "for each block, in order.\n", snr::block::main_blocks, snr::block::max_context);
 		return 0;
 	}
 

@@ -68,30 +68,19 @@ static int linear_dimension(const gguf_context *meta, const char *key, int64_t m
 
 /**
  * @brief Checks that the metadata lists the block as a linear-attention one.
- *
- * The reference derives an absent list from an interval. It is refused here: the
- * converter always writes the list of a model whose layer types it knows.
- *
  * @return 0 on success, -1 with pending error.
  * @exception ValueError if the block is out of range, or not listed as recurrent.
  */
 
 static int linear_block(const InputStage *self, const gguf_context *meta)
 {
-	const char *const layers = "qwen4exp.attention.recurrent_layers";
 	BlockRoster roster;
-	int64_t id;
+	bool linear;
 
-	if (BlockRoster::create(&roster, meta, self->layer) < 0)
+	if (BlockRoster::create(&roster, meta, self->layer) < 0 ||
+	    roster.attention(meta, &linear) < 0)
 		return -1;
-
-	id = gguf_find_key(meta, layers);
-	if (id < 0 || gguf_get_kv_type(meta, id) != GGUF_TYPE_ARRAY ||
-	    gguf_get_arr_type(meta, id) != GGUF_TYPE_BOOL)
-		return SP_RAISE_INT(&ValueError, "missing or mistyped metadata: %s", layers);
-	if (roster.check_array(meta, id) < 0)
-		return -1;
-	if (!static_cast<const int8_t *>(gguf_get_arr_data(meta, id))[self->layer])
+	if (!linear)
 		return SP_RAISE_INT(&ValueError, "block %u is a full-attention block, not a linear one",
 				    self->layer);
 

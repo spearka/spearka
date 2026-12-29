@@ -58,13 +58,14 @@ public:
 	 * @brief Loads the weights of one module from an HC weight package.
 	 *
 	 * @param self    Zeroed object; call close() even on failure.
-	 * @param path    GGUF package, read completely into memory.
+	 * @param path    GGUF package. Only the weights of the module are read into memory.
 	 * @param module  "attn" or "ffn".
 	 * @param layer   Block that the package must hold, from 0.
 	 * @return 0 on success, -1 with pending error.
 	 * @exception ValueError if the package holds another block, or if the metadata,
 	 *                       a shape or a type is not supported.
-	 * @exception OSError if the package cannot be opened.
+	 * @exception OSError if the package cannot be opened or read.
+	 * @exception RuntimeError if GGML cannot allocate the weights.
 	 */
 
 	static int create(HyperConnection *self, const char *path, const char *module,

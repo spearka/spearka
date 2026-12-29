@@ -28,16 +28,14 @@ constexpr uint32_t chain_version = 2;
 constexpr uint32_t chain_graph_id = 0x51424c31;
 
 /*
- * Version 3, graph "QBL2", runs the first 1 to prefix_blocks blocks: linear attention,
- * except in full_block, which has full attention. The cache of that block has a fixed
- * size, so the two sides must agree on the largest number of tokens. The header is that
- * of version 2.
+ * Version 3, graph "QBL2", runs the first 1 to main_blocks blocks, with linear or full
+ * attention: the model of the worker tells which. The cache of a full-attention block has
+ * a fixed size, so the two sides must agree on the largest number of tokens. The header
+ * is that of version 2.
  */
 
 constexpr uint32_t prefix_version = 3;
 constexpr uint32_t prefix_graph_id = 0x51424c32;
-constexpr uint32_t prefix_blocks = 4;
-constexpr uint32_t full_block = 3;
 constexpr uint32_t max_context = 4096;
 
 /* The reference model has 40 main blocks. The MTP blocks, after them, have no place here. */
@@ -178,8 +176,8 @@ public:
 	/**
 	 * @brief Checks a mode.
 	 *
-	 * Version 1 has one block, version 2 has 1 to main_blocks, and version 3 has 1 to
-	 * prefix_blocks with a context of 1 to max_context tokens.
+	 * Version 1 has one block. The others have 1 to main_blocks, and version 3 also has a
+	 * context of 1 to max_context tokens.
 	 *
 	 * @return 0, or -1 with pending error.
 	 * @exception ValueError if the mode is another one.

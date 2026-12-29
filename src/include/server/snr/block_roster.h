@@ -49,6 +49,19 @@ public:
 
 	int check_array(const gguf_context *meta, int64_t id) const;
 
+	/**
+	 * @brief Reads the kind of attention of the block from the list of the model.
+	 *
+	 * The reference derives an absent list from an interval. It is refused here: the
+	 * converter always writes the list of a model whose layer types it knows.
+	 *
+	 * @param linear  Receives true for linear attention, false for full attention.
+	 * @return 0 on success, -1 with pending error.
+	 * @exception ValueError if the list is missing, mistyped or of another length.
+	 */
+
+	int attention(const gguf_context *meta, bool *linear) const;
+
 	/** @brief Gives the full name of a tensor of a block, such as "blk.3.ssm_a". */
 
 	static std::string name(uint32_t layer, const char *suffix);

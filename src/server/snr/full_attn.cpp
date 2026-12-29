@@ -171,23 +171,16 @@ int Stage::read_rope(const gguf_context *meta)
 
 int Stage::read_ratio(const gguf_context *meta)
 {
-	const char *const recurrent = "qwen4exp.attention.recurrent_layers";
 	const char *const ratios = "qwen4exp.attention.compress_ratios";
 	BlockRoster roster;
 	int64_t id, common = 0;
 	int32_t entry;
 	size_t i;
+	bool linear;
 
-	if (BlockRoster::create(&roster, meta, layer) < 0)
+	if (BlockRoster::create(&roster, meta, layer) < 0 || roster.attention(meta, &linear) < 0)
 		return -1;
-
-	id = gguf_find_key(meta, recurrent);
-	if (id < 0 || gguf_get_kv_type(meta, id) != GGUF_TYPE_ARRAY ||
-	    gguf_get_arr_type(meta, id) != GGUF_TYPE_BOOL)
-		return SP_RAISE_INT(&ValueError, "missing or mistyped metadata: %s", recurrent);
-	if (roster.check_array(meta, id) < 0)
-		return -1;
-	if (static_cast<const int8_t *>(gguf_get_arr_data(meta, id))[layer])
+	if (linear)
 		return SP_RAISE_INT(&ValueError, "block %u is a linear-attention block, not a full one",
 				    layer);
 

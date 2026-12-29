@@ -83,6 +83,14 @@ public:
 
 	bool holds(const std::string &name) const;
 
+	/** @brief Gives the type and dimensions of a tensor, without data, or NULL if it is absent. */
+
+	const ggml_tensor *find(const std::string &name) const;
+
+	/** @brief Sums the sizes of the tensors whose name starts with a prefix, without padding. */
+
+	uint64_t bytes(const std::string &prefix) const;
+
 	/**
 	 * @brief Checks all the weights, then allocates them and reads their bytes.
 	 *

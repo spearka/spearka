@@ -1,13 +1,13 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: Apache-2.0
 # Copyright (c) 2026 REDS Institute (HEIG-VD), Author: daniel.rossier@heig-vd.ch
-"""Local check of snr-block-server on a synthetic model of four blocks.
+"""Local check of snr-block-server on synthetic models of 4 and 40 blocks.
 
-The model has three linear-attention blocks, then a full-attention one with QSA, with
-random FP32 weights and the hidden size of the protocol. The test covers the choice of
-the stage of each block, their states, the context and the refusals. It compares the
-worker with itself only: the tests of the stages check their formulas. No network, no
-GPU and no real weights.
+A model has three linear-attention blocks, then a full-attention one with QSA, and so
+on, with random FP32 weights and the hidden size of the protocol. The test covers the
+choice of the stage of each block, their states, the context, the memory check and the
+refusals. It compares the worker with itself only: the tests of the stages check their
+formulas. No network, no GPU and no real weights.
 """
 
 import math
@@ -21,6 +21,7 @@ import tempfile
 HIDDEN = 2048
 BLOCKS = 4
 FULL_BLOCK = 3
+ALL_BLOCKS = 40
 
 # Small dimensions, except for the hidden size.
 DIM = 4
@@ -103,10 +104,14 @@ def weights(generator, name, shape):
 	return struct.pack(f"<{count}f", *values)
 
 
-def write_model(path, full=FULL_BLOCK):
-	"""Write an unsplit GGUF v3 model in which only one block has full attention."""
+def write_model(path, blocks=BLOCKS, full=(FULL_BLOCK,), mtp=0):
+	"""Write an unsplit GGUF v3 model.
+
+	Only the blocks of full have full attention. The last mtp blocks are declared as
+	MTP ones, and are otherwise ordinary.
+	"""
 	integers = {
-		"block_count": BLOCKS, "embedding_length": HIDDEN, "context_length": MODEL_CONTEXT,
+		"block_count": blocks, "nextn_predict_layers": mtp, "embedding_length": HIDDEN, "context_length": MODEL_CONTEXT,
 		"ssm.state_size": DIM, "ssm.group_count": 1, "ssm.time_step_rank": 1,
 		"ssm.conv_kernel": KERNEL, "ssm.inner_size": DIM,
 		"attention.head_count": 1, "attention.head_count_kv": 1,
@@ -117,8 +122,8 @@ def write_model(path, full=FULL_BLOCK):
 		"expert_feed_forward_length": WIDTH, "expert_shared_feed_forward_length": WIDTH,
 	}
 	floats = {"attention.layer_norm_rms_epsilon": 1e-6, "rope.freq_base": 100.0}
-	recurrent = [layer != full for layer in range(BLOCKS)]
-	ratios = [RATIO if layer == full else 0 for layer in range(BLOCKS)]
+	recurrent = [layer not in full for layer in range(blocks)]
+	ratios = [RATIO if layer in full else 0 for layer in range(blocks)]
 
 	fields = [string("general.architecture") + struct.pack("<I", STRING) + string("qwen4exp")]
 	for key, value in integers.items():
@@ -133,10 +138,10 @@ def write_model(path, full=FULL_BLOCK):
 			      struct.pack(f"<IIQ{len(values)}{code}", ARRAY, kind, len(values), *values))
 
 	generator = random.Random(1)
-	infos, data = b"", b""
+	infos, data = bytearray(), bytearray()
 	count = 0
-	for layer in range(BLOCKS):
-		for name, shape in {**mixer_shapes(layer == full), **EXPERT_SHAPES}.items():
+	for layer in range(blocks):
+		for name, shape in {**mixer_shapes(layer in full), **EXPERT_SHAPES}.items():
 			infos += string(f"blk.{layer}.{name}")
 			infos += struct.pack(f"<I{len(shape)}QIQ", len(shape), *shape, F32, len(data))
 			data += padded(weights(generator, name, shape))
@@ -159,8 +164,8 @@ def input_row(token, layer, operation):
 class Worker:
 	"""One worker process and its connection."""
 
-	def __init__(self, program, model, blocks=None, context=None):
-		command = [program, "--shard", model]
+	def __init__(self, program, model, blocks=None, context=None, options=()):
+		command = [program, "--shard", model, *options]
 		if blocks is not None:
 			command += ["--blocks", str(blocks)]
 		if context is not None:
@@ -276,12 +281,16 @@ class Checker:
 		self.program = os.path.abspath(program)
 		self.model = os.path.join(directory, "model.gguf")
 		self.other = os.path.join(directory, "other.gguf")
+		self.mtp = os.path.join(directory, "mtp.gguf")
+		self.large = os.path.join(directory, "large.gguf")
 		write_model(self.model)
-		write_model(self.other, full=2)
+		write_model(self.other, full=(1, 2))
+		write_model(self.mtp, mtp=1)
+		write_model(self.large, ALL_BLOCKS, range(FULL_BLOCK, ALL_BLOCKS, 4))
 
-	def run(self, blocks=None, context=None, tokens=range(TOKENS)):
+	def run(self, blocks=None, context=None, tokens=range(TOKENS), model=None):
 		"""Run a whole sequence and return the answers of each token."""
-		with Worker(self.program, self.model, blocks, context) as worker:
+		with Worker(self.program, model or self.model, blocks, context) as worker:
 			worker.hello()
 			answers = [worker.run_token(position, token) for position, token in enumerate(tokens)]
 			worker.finish(0)
@@ -307,6 +316,45 @@ class Checker:
 				     if place[0] < (blocks or 1)} for token in answers]
 			require(self.run(blocks, context) == expected,
 				f"blocks={blocks} context={context}: other results")
+
+	def check_all_blocks(self):
+		"""Check the 40 blocks: their kinds, their own states, and a shorter prefix."""
+		with Worker(self.program, self.large, ALL_BLOCKS, 2) as worker:
+			worker.hello()
+			require("SNBK plan blocks=40 linear=30 full=10 " in worker.stderr(),
+				f"wrong plan: {worker.stderr()}")
+			answers = [worker.run_token(position) for position in range(2)]
+			worker.finish(0)
+
+		alone = self.run(ALL_BLOCKS, 2, [1], self.large)[0]
+		for layer in range(ALL_BLOCKS):
+			require(answers[1][layer, ATTENTION] != alone[layer, ATTENTION],
+				f"block {layer} of 40 ignores the previous token")
+			require(answers[1][layer, MOE] == alone[layer, MOE],
+				f"the MoE of block {layer} of 40 depends on the previous token")
+
+		expected = [{place: answer for place, answer in token.items() if place[0] < 9}
+			    for token in answers]
+		require(self.run(9, 2, range(2), self.large) == expected,
+			"9 blocks do not give the answers of the first 9 of 40")
+
+	def check_roster(self):
+		"""Check that the model alone decides which blocks have full attention."""
+		answers = self.run(BLOCKS, TOKENS, model=self.other)
+		alone = self.run(BLOCKS, TOKENS, [1], self.other)[0]
+		for layer in range(BLOCKS):
+			require(answers[1][layer, ATTENTION] != alone[layer, ATTENTION],
+				f"block {layer} of the other model ignores the previous token")
+
+	def check_memory(self):
+		"""Check that a limit stops the worker before it loads a weight."""
+		with Worker(self.program, self.model, BLOCKS, TOKENS, ("--memory-limit", "1")) as worker:
+			worker.finish(1, "over the limit of 1 MiB")
+			require("loaded " not in worker.stderr(), "weights were loaded over the limit")
+		with Worker(self.program, self.model, BLOCKS, TOKENS,
+			    ("--memory-limit", "4096")) as worker:
+			worker.hello()
+			worker.finish(0)
 
 	def check_context(self):
 		"""Check that the worker stops at a token over the context, without an answer."""
@@ -339,15 +387,17 @@ class Checker:
 	def check_startup(self):
 		"""Check the options and the models that the worker refuses before the hello."""
 		for model, blocks, context, reason in (
-				(self.model, 5, 16, "cannot run 5 blocks"),
+				(self.model, 5, 16, "the model has 4 main blocks"),
+				(self.mtp, 4, 16, "the model has 3 main blocks"),
+				(self.large, 41, 16, "outside permitted range"),
 				(self.model, 0, 16, "outside permitted range"),
 				(self.model, 4, 0, "outside permitted range"),
 				(self.model, 4, 4097, "outside permitted range"),
 				(self.model, None, 16, "--context needs --blocks"),
 				(self.model, 4, MODEL_CONTEXT + 1, "unsupported sequence capacity"),
 				(self.model, 4, None, "block 3 is a full-attention block"),
-				(self.other, 4, 16, "block 2 is a full-attention block"),
-				(self.other, 3, 16, "block 2 is a full-attention block")):
+				(self.large, 40, None, "block 3 is a full-attention block"),
+				(self.other, 2, None, "block 1 is a full-attention block")):
 			with Worker(self.program, model, blocks, context) as worker:
 				worker.finish(1, reason)
 
@@ -361,7 +411,9 @@ def main():
 	try:
 		with tempfile.TemporaryDirectory(prefix="snr-block-server-") as directory:
 			checker = Checker(sys.argv[1], directory)
-			for check in (checker.check_states, checker.check_versions, checker.check_context,
+			for check in (checker.check_states, checker.check_versions,
+				      checker.check_all_blocks, checker.check_roster,
+				      checker.check_memory, checker.check_context,
 				      checker.check_order, checker.check_startup):
 				check()
 				print(f"{check.__name__}: ok", flush=True)

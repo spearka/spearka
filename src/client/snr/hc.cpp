@@ -7,8 +7,11 @@
 #include <ggml-cpu.h>
 
 #include <sys/stat.h>
+#include <unistd.h>
+#include <cerrno>
 #include <cmath>
 #include <initializer_list>
+#include <string>
 
 namespace snr::hc {
 
@@ -116,14 +119,90 @@ static int hc_check_matrix(const ggml_tensor *tensor, const char *part, int64_t 
 	return 0;
 }
 
-/** @brief Checks the package identity and dimensions, then its opened tensors. */
+/**
+ * @brief Reads the bytes of one weight.
+ * @return 0 on success, -1 with pending error.
+ * @exception OSError if they cannot be read.
+ */
+
+static int hc_pread(FILE *file, uint64_t offset, ggml_tensor *tensor)
+{
+	const size_t size = ggml_nbytes(tensor);
+	size_t got = 0;
+	ssize_t rc;
+
+	while (got < size) {
+		rc = pread(fileno(file), static_cast<uint8_t *>(tensor->data) + got, size - got,
+			   static_cast<off_t>(offset + got));
+		if (rc < 0 && errno == EINTR)
+			continue;
+		if (rc <= 0)
+			return SP_RAISE_INT(&OSError, "cannot read HC weight: %s", tensor->name);
+
+		got += static_cast<size_t>(rc);
+	}
+
+	return 0;
+}
+
+/**
+ * @brief Loads the weights of one module, and no other part of the package.
+ *
+ * A client holds the packages of up to 40 blocks, and opens each of them twice.
+ *
+ * @param headers  Tensors of the package, without data.
+ * @param weights  Receives a new context, which the caller releases even on failure.
+ * @return 0 on success, -1 with pending error.
+ * @exception ValueError if a weight goes past the end of the file.
+ * @exception OSError if a weight cannot be read.
+ * @exception RuntimeError if GGML cannot allocate the weights.
+ */
+
+static int hc_read(FILE *file, uint64_t file_size, const gguf_context *meta, ggml_context *headers,
+		   const std::string &prefix, ggml_context **weights)
+{
+	const uint64_t data = gguf_get_data_offset(meta);
+	ggml_init_params params = {0, NULL, false};
+	std::vector<int64_t> selected;
+	uint64_t offset, bytes;
+	int64_t id;
+
+	for (id = 0; id < gguf_get_n_tensors(meta); id++) {
+		const char *name = gguf_get_tensor_name(meta, id);
+
+		if (strncmp(name, prefix.c_str(), prefix.size()))
+			continue;
+
+		offset = gguf_get_tensor_offset(meta, id);
+		bytes = gguf_get_tensor_size(meta, id);
+		if (data > file_size || offset > file_size - data || bytes > file_size - data - offset)
+			return SP_RAISE_INT(&ValueError, "truncated HC weight: %s", name);
+
+		selected.push_back(id);
+		params.mem_size += ggml_tensor_overhead() + GGML_PAD(bytes, GGML_MEM_ALIGN);
+	}
+
+	*weights = ggml_init(params);
+	if (!*weights)
+		return SP_RAISE_INT(&RuntimeError, "cannot allocate the HC weights");
+
+	for (int64_t index : selected) {
+		const char *name = gguf_get_tensor_name(meta, index);
+		ggml_tensor *tensor = ggml_dup_tensor(*weights, ggml_get_tensor(headers, name));
+
+		ggml_set_name(tensor, name);
+		if (hc_pread(file, data + gguf_get_tensor_offset(meta, index), tensor) < 0)
+			return -1;
+	}
+
+	return 0;
+}
+
+/** @brief Checks the package dimensions, then the loaded weights. */
 
 int HyperConnection::load(const char *module, uint32_t layer)
 {
 	int64_t field;
-
-	if (hc_check_identity(meta, layer) < 0)
-		return -1;
 
 	field = gguf_find_key(meta, "general.architecture");
 	if (field < 0 || gguf_get_kv_type(meta, field) != GGUF_TYPE_STRING ||
@@ -173,9 +252,12 @@ int HyperConnection::load(const char *module, uint32_t layer)
 int HyperConnection::create(HyperConnection *self, const char *path, const char *module,
 			    uint32_t layer)
 {
+	const std::string prefix = "blk." + std::to_string(layer) + ".hc_" + module + "_";
 	FILE *file;
 	struct stat st;
-	gguf_init_params params;
+	ggml_context *headers = NULL;
+	gguf_init_params params = {true, &headers};
+	int rc;
 
 	if (strcmp(module, "attn") && strcmp(module, "ffn"))
 		return SP_RAISE_INT(&ValueError, "the HC module is attn or ffn");
@@ -188,13 +270,20 @@ int HyperConnection::create(HyperConnection *self, const char *path, const char 
 		return SP_RAISE_INT(&ValueError, "HC weight package is not a bounded regular file");
 	}
 
-	params = {false, &self->weights};
 	self->meta = gguf_init_from_file_ptr(file, params);
-	fclose(file);
-	if (!self->meta || !self->weights)
-		return SP_RAISE_INT(&ValueError, "invalid or truncated HC weight package");
+	if (!self->meta || !headers)
+		rc = SP_RAISE_INT(&ValueError, "invalid or truncated HC weight package");
+	else
+		rc = hc_check_identity(self->meta, layer);
+	if (!rc)
+		rc = hc_read(file, static_cast<uint64_t>(st.st_size), self->meta, headers, prefix,
+			     &self->weights);
 
-	return self->load(module, layer);
+	if (headers)
+		ggml_free(headers);
+	fclose(file);
+
+	return rc < 0 ? -1 : self->load(module, layer);
 }
 
 void HyperConnection::close(void)

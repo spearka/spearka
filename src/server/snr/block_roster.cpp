@@ -8,6 +8,7 @@ namespace snr {
 
 constexpr const char *key_blocks = "qwen4exp.block_count";
 constexpr const char *key_nextn = "qwen4exp.nextn_predict_layers";
+constexpr const char *key_recurrent = "qwen4exp.attention.recurrent_layers";
 
 /** @brief Reads a uint32 field. @exception ValueError if it is missing or mistyped. */
 
@@ -55,6 +56,21 @@ int BlockRoster::check_array(const gguf_context *meta, int64_t id) const
 	if (!entries || (blocks && entries != blocks))
 		return SP_RAISE_INT(&ValueError, "%s has %zu entries for %u blocks",
 				    gguf_get_key(meta, id), entries, blocks);
+
+	return 0;
+}
+
+int BlockRoster::attention(const gguf_context *meta, bool *linear) const
+{
+	const int64_t id = gguf_find_key(meta, key_recurrent);
+
+	if (id < 0 || gguf_get_kv_type(meta, id) != GGUF_TYPE_ARRAY ||
+	    gguf_get_arr_type(meta, id) != GGUF_TYPE_BOOL)
+		return SP_RAISE_INT(&ValueError, "missing or mistyped metadata: %s", key_recurrent);
+	if (check_array(meta, id) < 0)
+		return -1;
+
+	*linear = static_cast<const int8_t *>(gguf_get_arr_data(meta, id))[layer] != 0;
 
 	return 0;
 }

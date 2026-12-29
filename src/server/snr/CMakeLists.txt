@@ -187,7 +187,7 @@ if(SNR_MOE OR SNR_BLOCK)
 endif()
 
 if(SNR_BLOCK)
-  add_executable(snr-block-server block_server.cpp)
+  add_executable(snr-block-server block_server.cpp block_plan.cpp)
   target_compile_features(snr-block-server PRIVATE cxx_std_20)
   set_target_properties(snr-block-server PROPERTIES CXX_EXTENSIONS OFF)
   target_compile_options(snr-block-server PRIVATE -Wall -Wextra -Wpedantic -Wconversion -Wshadow)

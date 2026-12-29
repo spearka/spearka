@@ -39,8 +39,10 @@ HEADERS = {VERSION: struct.Struct(">IIIIQ"), CHAIN_VERSION: struct.Struct(">IIII
 	   PREFIX_VERSION: struct.Struct(">IIIIQII")}
 WIRE_ROW = struct.Struct(f">{HIDDEN}f")
 
-# Version 3: the largest prefix, and a context of exactly the fixture tokens.
-MAX_BLOCKS = 4
+# Version 3: the blocks whose package has its own option, all the main blocks, and a
+# context of exactly the fixture tokens.
+NAMED_BLOCKS = 4
+ALL_BLOCKS = 40
 CONTEXT = 16
 
 # One magnitude per row, a power of two: the RMSNorm of such a row is exact.
@@ -519,13 +521,23 @@ class Checker:
 
 		# Version 3 reuses the rows, the PLE and the block 0 of the chain.
 
-		self.prefix_packages = [self.chain_files["hc0.gguf"]]
-		for layer in range(1, MAX_BLOCKS):
-			self.prefix_packages.append(os.path.join(directory, f"prefix{layer}.gguf"))
-			write_package(self.prefix_packages[layer], layer, (EQUAL_SCATTER, EQUAL_SCATTER))
+		self.all_packages = [self.chain_files["hc0.gguf"]]
+		for layer in range(1, ALL_BLOCKS):
+			self.all_packages.append(os.path.join(directory, f"prefix{layer}.gguf"))
+			write_package(self.all_packages[layer], layer, (EQUAL_SCATTER, EQUAL_SCATTER))
+		self.prefix_packages = self.all_packages[:NAMED_BLOCKS]
+
+	def list_options(self, blocks, packages=None):
+		"""Return the options of version 3 with one --hc-package for each block."""
+		options = ["--blocks", str(blocks), "--context", str(CONTEXT),
+			   "--input-f32", self.chain_files["chain.f32"],
+			   "--ple-package", self.chain_files["ple.gguf"]]
+		for path in self.all_packages[:blocks] if packages is None else packages:
+			options += ["--hc-package", path]
+		return options
 
 	def prefix_options(self, blocks, context=CONTEXT, packages=None):
-		"""Return the client options of version 3, by default with the right packages."""
+		"""Return the options of version 3 with the named packages, by default the right ones."""
 		packages = self.prefix_packages[:blocks] if packages is None else packages
 		options = ["--blocks", str(blocks), "--context", str(context),
 			   "--hc-package", packages[0], "--input-f32", self.chain_files["chain.f32"]]
@@ -670,7 +682,7 @@ class Checker:
 
 	def check_prefix(self):
 		"""Check the first 1 to 4 blocks over version 3."""
-		for blocks in range(1, MAX_BLOCKS + 1):
+		for blocks in range(1, NAMED_BLOCKS + 1):
 			scenario = prefix_scenario(blocks)
 			status, errors, requests = self.run_client(scenario=scenario,
 								   options=self.prefix_options(blocks))
@@ -678,15 +690,15 @@ class Checker:
 			self.check_requests(requests, scenario)
 			require(("SNBK step=ple " in errors) == (blocks > 1),
 				f"{blocks} blocks: wrong PLE report: {errors}")
-			for layer in range(1, MAX_BLOCKS):
+			for layer in range(1, NAMED_BLOCKS):
 				require((f"SNBK step=block{layer}_moe_cut " in errors) == (layer < blocks),
 					f"{blocks} blocks: wrong report of block {layer}: {errors}")
 			self.check_published(errors, scenario)
 
 	def check_prefix_refusals(self):
 		"""Check the wrong answers and the wrong local options of version 3."""
-		scenario = prefix_scenario(MAX_BLOCKS)
-		options = self.prefix_options(MAX_BLOCKS)
+		scenario = prefix_scenario(NAMED_BLOCKS)
+		options = self.prefix_options(NAMED_BLOCKS)
 
 		# Request 8 is the attention of block 3.
 
@@ -715,7 +727,9 @@ class Checker:
 				(self.prefix_options(1, packages=packages[:2]), unmatched),
 				(self.chain_options() + ["--block2-hc-package", packages[2]], unmatched),
 				(self.prefix_options(4, packages=swapped), "holds block 2, not 3"),
-				(self.prefix_options(5, packages=packages), "outside permitted range"),
+				(self.prefix_options(5, packages=packages), unmatched),
+				(self.prefix_options(41, packages=packages), "outside permitted range"),
+				([*options, "--block3-hc-package", packages[3]], "repeated client option"),
 				(self.prefix_options(4, context=0), "outside permitted range"),
 				(self.prefix_options(4, context=4097), "outside permitted range"),
 				(self.prefix_options(4, context=CONTEXT - 1), "exceed the context"),
@@ -725,6 +739,54 @@ class Checker:
 			status, errors, requests = self.run_client(scenario=scenario, options=wrong)
 			self.check_refused(f"prefix options: {reason}", status, errors, reason)
 			require(not requests, f"prefix options: {reason}: a request was sent")
+
+	def check_all_blocks(self):
+		"""Check the 40 main blocks, then a prefix that has no option names of its own."""
+		for blocks in (ALL_BLOCKS, 5):
+			scenario = prefix_scenario(blocks)
+			status, errors, requests = self.run_client(scenario=scenario,
+								   options=self.list_options(blocks))
+			require(status == 0, f"{blocks} listed blocks: status {status}: {errors}")
+			self.check_requests(requests, scenario)
+			require(errors.count("SNBK step=ple ") == 1, f"not one PLE report: {errors}")
+			require(f"SNBK step=block{blocks - 1}_moe_cut " in errors,
+				f"no report of the last block: {errors}")
+			self.check_published(errors, scenario)
+
+	def check_all_refusals(self):
+		"""Check the wrong answers at the last block, and the wrong lists of packages."""
+		scenario = prefix_scenario(ALL_BLOCKS)
+
+		# Requests 80 and 81 are those of block 39, and 82 starts the second token.
+
+		for fault, faulty, reason in (
+				("blocks", 1, "unexpected SNBK capabilities"),
+				("layer", 80, "answer to another request"),
+				("nan", 81, "non-finite"),
+				("disconnect", 81, "closed the connection"),
+				("position", 82, "answer to another request")):
+			status, errors, requests = self.run_client(fault, faulty, scenario=scenario,
+								   options=self.list_options(ALL_BLOCKS))
+			self.check_refused(f"all {fault}@{faulty}", status, errors, reason)
+			require(requests == scenario.requests[:faulty], f"all {fault}@{faulty}: wrong requests")
+
+		packages = self.all_packages
+		swapped = [*packages[:10], packages[11], packages[10], *packages[12:]]
+		unmatched = "does not match the"
+		for wrong, reason in (
+				(self.list_options(40, packages[:39]), unmatched),
+				(self.list_options(39, packages), unmatched),
+				(self.list_options(40, [*packages[:39], packages[38]]), "holds block 38, not 39"),
+				(self.list_options(40, [packages[0], *packages[:39]]), "holds block 0, not 1"),
+				(self.list_options(40, swapped), "holds block 11, not 10"),
+				(self.list_options(3, packages[:2]) + ["--block2-hc-package", packages[2]],
+				 "repeat --hc-package"),
+				(self.prefix_options(3, packages=packages[:1]) +
+				 ["--ple-package", self.chain_files["ple.gguf"],
+				  "--block2-hc-package", packages[2]], "--block1-hc-package is missing")):
+			status, errors, requests = self.run_client(scenario=scenario, options=wrong)
+			self.check_refused(f"package list: {reason}", status, errors, reason)
+			require(not requests, f"package list: {reason}: a request was sent")
 
 	def check_refusals(self):
 		"""Check that a bad answer stops the client without output or further request."""
@@ -804,8 +866,23 @@ class Checker:
 				   "--shard", SHARD])
 		self.check_published(result.stderr, prefix_scenario(4))
 
+		# The 40 local packages do not appear in the remote command.
+
+		result = self.run_wrapper(0, [*block, *self.list_options(ALL_BLOCKS),
+					      "--memory-limit", "50000"])
+		require(result.returncode == 0, f"wrapper of 40: {result.returncode}: {result.stderr}")
+		self.check_remote([WORKER, "--backend", "cpu", "--blocks", "40", "--context", "16",
+				   "--memory-limit", "50000", "--shard", SHARD])
+		self.check_published(result.stderr, prefix_scenario(ALL_BLOCKS))
+
 		for wrong in (self.prefix_options(4, packages=self.prefix_packages[:3]),
-			      self.prefix_options(5), self.prefix_options(4, context=4097)):
+			      self.prefix_options(5), self.prefix_options(4, context=4097),
+			      self.list_options(40, self.all_packages[:39]),
+			      self.list_options(39, self.all_packages),
+			      self.list_options(41, self.all_packages),
+			      self.list_options(3, self.all_packages[:2]) +
+			      ["--block2-hc-package", self.all_packages[2]],
+			      self.list_options(4) + ["--memory-limit", "0"]):
 			result = self.run_wrapper(0, [*block, *wrong])
 			require(result.returncode == 2, f"wrong prefix: {result.returncode}: {result.stderr}")
 			require(not os.path.exists(self.log), "wrong prefix: ssh was started")
@@ -857,6 +934,7 @@ def main():
 			for check in (checker.check_client, checker.check_refusals,
 				      checker.check_chain, checker.check_chain_refusals,
 				      checker.check_prefix, checker.check_prefix_refusals,
+				      checker.check_all_blocks, checker.check_all_refusals,
 				      checker.check_wrapper, checker.check_qff1):
 				check()
 				print(f"{check.__name__}: ok", flush=True)

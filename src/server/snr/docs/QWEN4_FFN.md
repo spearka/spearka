@@ -258,8 +258,8 @@ routed.
 
 - `RecurrentStage` and `InputStage` accept the 30 linear blocks and refuse the others.
 - `attention::Stage` accepts the 10 [full-attention blocks](#full-attention-and-qsa) and
-  refuses the others. The worker uses it for block 3, in
-  [version 3](#version-3-prefix-with-full-attention).
+  refuses the others. The worker uses it in
+  [version 3](#version-3-prefix-with-full-attention) only.
 - `moe::Stage` accepts any main block, since the FFN does not depend on the kind of
   attention. A model without experts is refused: its dense FFN is not implemented.
 - A layer out of range, an MTP block, an array without one entry per block, a missing
@@ -275,8 +275,9 @@ Loading the stages of a block is not running the block. Block 1 also needs its P
 which runs on the client: it was validated on the real weights on 2026-12-29, with exact
 agreement on [16 tokens](#observed-ple-result). The reference refuses a PLE block that is
 not a linear one, which agrees with the metadata of block 1. The names, dimensions and
-types of the attention and MoE weights of blocks 1 to 39 have not been checked on the real
-shards: the loaders check them, and refuse any difference.
+types of the attention and MoE weights of blocks 4 to 39 have not been checked on the real
+shards: the loaders check them, and refuse any difference. Those of blocks 0 to 3 were
+[loaded](#observed-laptopreds-blocks-0-to-3-2026-12-29).
 
 ## Linear attention
 
@@ -344,9 +345,10 @@ ctest --test-dir build-snr-linear -R '^snr_linear_attn$' --output-on-failure --n
 `489b7443`, for one [full-attention block](#main-blocks-of-the-model) and one sequence per
 call. The first one of the REDS model is block 3.
 
-**Status: tested on synthetic weights only.** CTest `snr_full_attn`, on the F32 fixtures
-described below: 1/1 passed, 0.10 s, on CPU. The stage has not run on the real weights, and
-the selection on the real model, beyond 2,051 tokens, has not been tested.
+**Status: exact on the real weights of block 3, on one
+[16-token CPU test](#observed-laptopreds-blocks-0-to-3-2026-12-29).** The selection on the
+real model, beyond 2,051 tokens, has not been tested. The CTest `snr_full_attn` covers it on
+the synthetic F32 fixtures described below.
 
 ```text
 both        = attn_q x                     query then gate, interleaved for each head
@@ -392,8 +394,10 @@ not test the selection.**
 | `indexer.k_proj` | 2048 x 128 | F32, BF16, Q8_0 |
 | `indexer.q_norm`, `indexer.k_norm` | 128 | F32 |
 
-The dimensions follow from the metadata. They have not been checked on the real shards,
-nor have the types: the loader refuses any difference.
+The dimensions follow from the metadata. On the real shards, the loader accepted those of
+block 3, whose types are in the
+[recorded result](#observed-laptopreds-blocks-0-to-3-2026-12-29). The other blocks have not
+been loaded: any difference is refused.
 
 `Stage::open()` allocates the cache of a `Sequence` for a fixed capacity, at most 32,768
 tokens and the context length of the model. The caller owns it, one per sequence and per
@@ -534,8 +538,9 @@ Rules of a connection:
 
 Only frames go to stdout: the worker redirects any other output to stderr. There is
 no network listener. The options are `--shard FILE`, once per shard and in order,
-`--backend cpu|cuda` (default `cpu`), `--threads N` (default 2), `--device N`, and
-`--blocks N`, which selects version 2, or version 3 with `--context N`.
+`--backend cpu|cuda` (default `cpu`), `--threads N` (default 2), `--device N`,
+[`--memory-limit MIB`](#memory-of-the-worker), and `--blocks N`, which selects version 2, or
+version 3 with `--context N`.
 
 ### Version 2: several blocks
 
@@ -568,39 +573,78 @@ The client side and the whole procedure are in the
 
 ### Version 3: prefix with full attention
 
-`--blocks N --context C` runs the first `N` blocks, 1 to 4, with full attention in block 3.
-Versions 1 and 2 are unchanged, and a process still accepts one version only.
+`--blocks N --context C` runs the first `N` main blocks, 1 to 40, with linear or full
+attention. Versions 1 and 2 are unchanged, and a process still accepts one version only.
 
-**Status: not compiled or run when this section was written.** Neither the tests below nor
-the chain of four blocks on the real weights have a recorded result.
+**Status: run on the real weights with four blocks, with exact agreement on one 16-token CPU
+test.** See the [recorded result](#observed-laptopreds-blocks-0-to-3-2026-12-29). The limit was
+then 4 blocks. **The extension to 40 blocks was not compiled or run when this section was
+written.**
 
 - The version field is 3. The 32-byte header, the operations and the order are those of
-  version 2. A block from 4 on, or a position from 4,096 on, is refused in the frame.
+  version 2. A block from 40 on, or a position from 4,096 on, is refused in the frame.
+- The frames did not change with the limit: up to 4 blocks, a peer of the first release of
+  version 3 still works with the present one. It refuses a longer prefix.
 - `C` is the largest number of tokens of the connection, 1 to 4,096 and at most the context
-  length of the model. The worker allocates the cache of block 3 for it before the hello
-  response: at most about 9.3 MiB for the REDS model.
+  length of the model. The worker allocates the cache of each full-attention block for it
+  before the hello response: at most about 9.3 MiB per block for the REDS model.
 - The hello response has six words: graph `0x51424c32`, the number of blocks, the same three
   words as version 1, then `C`. The client refuses another number of blocks or another `C`
   than its own.
 - A request at position `C` stops the worker before any computation. The client refuses it
   too, before it sends anything.
-- Blocks 0 to 2 must be linear blocks and block 3 a full-attention one: the loaders refuse a
-  model that differs. Version 2 has no context, so it still refuses block 3.
+- `attention.recurrent_layers` of the model decides the kind of each block, not the protocol:
+  see the [main blocks](#main-blocks-of-the-model). MTP blocks are refused. Version 2 has no
+  context, so it still refuses a full-attention block.
 - The state stays on the worker: a recurrent state for each linear block, and the keys,
-  values and index keys of block 3. A connection is one sequence, so the frames hold no
+  values and index keys of each full-attention one. A connection is one sequence, so the frames hold no
   sequence number: the ids and the positions detect a lost, repeated or foreign request.
 - **There is no rollback of a token across the blocks.** A failed stage leaves its own state
   unchanged, but the earlier blocks have already advanced. The worker therefore stops at the
   first error, which frees all the states, and the client publishes nothing. Start again with
   a new connection.
 
-`snr_block_server` starts the real worker on a synthetic model of four small F32 blocks. It
-checks the choice of the stages, the state of each block, the agreement with versions 1 and
-2, a full context, wrong requests and refused models. It compares the worker with itself, not
-with a reference.
+`snr_block_server` starts the real worker on synthetic models of 4 and 40 small F32 blocks. It
+checks the choice of the stages, the state of each block, the agreement with shorter prefixes
+and with versions 1 and 2, a full context, the memory limit, wrong requests and refused models.
+It compares the worker with itself, not with a reference.
 
-The client side is in the
-[client README](../../../client/snr/README.md#first-four-blocks).
+The client side is in the client README, for
+[four blocks](../../../client/snr/README.md#first-four-blocks) and for
+[all of them](../../../client/snr/README.md#all-main-blocks).
+
+### Memory of the worker
+
+Before it loads anything, in every version, the worker reads the headers of the shards. It
+checks that the blocks exist and that their kinds fit the version, then prints one line:
+
+```text
+SNBK plan blocks=N linear=N full=N weights_bytes=N states_bytes=N total_bytes=N
+```
+
+- `weights_bytes` is the exact size of the attention and MoE weights of these blocks.
+  `states_bytes` is an upper bound of the recurrent states and of the whole caches. The total
+  adds 256 MiB for the graphs and the copies made while loading.
+- The worker stops with status 1, without loading a weight, if the total exceeds
+  `--memory-limit MIB` or, on the CPU backend, `MemAvailable` of `/proc/meminfo`.
+- **For 40 blocks of the REDS model, expect about 33 GiB.** This is an estimate from the
+  dimensions, not a measurement. To read the exact total without loading, run the worker with
+  `--memory-limit 1`: it prints the line, then stops.
+- The weights are private copies in memory, not a mapping shared with another process that uses
+  the same files. Each block is loaded one matrix at a time for the experts, and one block at a
+  time for the attention, so there is never a second copy of the model.
+- **`MemAvailable` includes the page cache**, which holds the mapped weights of a running
+  inference service. The kernel may drop them to make room, which slows that service. On a shared
+  host, set `--memory-limit` to what can really be spared. The limits of a cgroup or container
+  are not read either.
+- The check is not a reservation: memory taken by another process during the load is not seen.
+
+```sh
+snr-block-server --blocks 40 --context 16 --memory-limit 1 \
+    --shard /absolute/model-00001-of-00003.gguf \
+    --shard /absolute/model-00002-of-00003.gguf \
+    --shard /absolute/model-00003-of-00003.gguf < /dev/null
+```
 
 ### Tests of the protocol and of the worker
 
@@ -740,9 +784,10 @@ build-snr-reference/snr-block-reference \
 - `--block1-f32 FILE` also writes `l_last-1`, the streams after the whole of block 1, from
   the same decodes. It needs the two PLE files: with embeddings, block 1 would have no
   meaning.
-- `--block2-f32 FILE` and `--block3-f32 FILE` write `l_last-2` and `l_last-3` in the same way.
-  Each of the three options can be given alone. The graph is not modified: the callback only
-  copies tensors that the graph already names. **These two options have not been run yet.**
+- `--blockN-f32 FILE` writes `l_last-N` in the same way, for any `N` from 1 to 39. Several of
+  these options can be given, for the same decodes. The graph is not modified: the callback only
+  copies tensors that the graph already names. A block that the model does not have stops the
+  program after the first decode. **Only `N` = 1 and 3 have a recorded run.**
 - Each output is 16 x 4 x 2048 FP32 values, 524,288 bytes, in the block-0 layout. The
   files are new, of mode 0600, and appear only after every decode succeeded.
 - As in the block-0 mode, everything runs on the CPU and the whole model is read.
@@ -954,6 +999,65 @@ Limits of this result:
 - **One cold run of one 16-token sequence, on CPU.** It is not a benchmark, and guarantees
   nothing for other inputs or CPUs. CUDA was not tested.
 - Only blocks 0 and 1 are covered: neither the other blocks nor the logits were validated.
+- Both sides share the weights and the GGML kernels, which are therefore not validated.
+- This is not cryptographic confidentiality: the worker receives the activations in
+  clear.
+
+## Observed laptop–REDS blocks 0 to 3, 2026-12-29
+
+Blocks 0 to 3, with the PLE of block 1 and the full attention (QSA) of block 3, split between
+the laptop and REDS, give exactly the streams of the original llama.cpp graph after block 3,
+for the 16 synthetic fixture tokens. The commands are in the
+[client README](../../../client/snr/README.md#first-four-blocks).
+
+| Side | Setup |
+|---|---|
+| Candidate | SPEARKA commit `ff24fc7e`: hyper-connections and PLE on the laptop, attention and MoE of the four blocks in the REDS worker, CPU backend, SNBK version 3 with 4 blocks and a context of 16, one SSH connection |
+| Worker | `snr-block-server`, SHA-256 `9975e20c23d0da8cd5d2b9a3a45aa0507610d270a21f32c62366e9c6d3a9ab64` |
+| Reference | `snr-block-reference --block3-f32`, SHA-256 `51954edbbb7232b7e4c1492c6dd11015202de8cb86b2addb2a89a6797ed445b1`, original llama.cpp pinned at revision `489b7443`, CPU, 2 threads: tensor `l_last-3`; unit invocation `c0554c5f98504e2a86058d02e1344da9`, exit status 0 |
+
+The hyper-connection packages of blocks 2 and 3 have 13,011,680 bytes each and mode 0600:
+
+| Package | SHA-256 |
+|---|---|
+| Block 2 | `4d0df1eed4fde621485981fd01daa055727229b611058ce3e3278a15f0728b41` |
+| Block 3 | `6b02b0670d57d2af972f7a1f141f8cbe16100e7bddd5cdbc15a694b7842d302f` |
+
+The loader read these types for the attention weights of block 3 on the real shards:
+
+| Weights | Type |
+|---|---|
+| `attn_q`, `attn_k`, `attn_v`, `attn_output` | Q8_0 |
+| `attn_q_norm`, `attn_k_norm` | F32 |
+| `indexer.q_proj`, `indexer.k_proj` | BF16 |
+| `indexer.q_norm`, `indexer.k_norm` | F32 |
+
+Numerical result:
+
+- Each output has 16 x 4 x 2048 FP32 values, 524,288 bytes, and mode 0600. Both have the
+  SHA-256 `1fac28ce8895b8aa6eeaf292101625140096014b9adc81b90ecbfe0bc9e5f200`.
+- `compare_block.py` and `cmp` exited with status 0: maximum absolute error 0, RMS 0,
+  normalized error 0, `differing=0`.
+- The targeted builds of `snr-block-server`, `snr-block-protocol-test`,
+  `snr-linear-attn-test`, `snr-full-attn-test`, `snr-moe-test`, `snr-block-client` and
+  `snr-block-reference` succeeded. CTest: 5/5 passed on the server side, 0.61 s, and 1/1 on
+  the client side, 3.19 s.
+
+Timing of the candidate, for one cold run of 16 tokens:
+
+| Step | p50 | p95 | Total |
+|---|---|---|---|
+| Row, four blocks and the PLE | 143.838 ms | 207.979 ms | 2345.07 ms |
+
+The SNBK hello took 2653.09 ms. Excluding it, 1,052,672 bytes went in each direction.
+
+Limits of this result:
+
+- **One cold run of one 16-token sequence, on CPU.** It is not a benchmark, and guarantees
+  nothing for other inputs or CPUs. CUDA was not tested.
+- **The QSA selection did not drop any token.** The first 2,051 tokens are all selected, so
+  the pruning remains untested on the real model.
+- Only blocks 0 to 3 are covered: neither the other blocks nor the logits were validated.
 - Both sides share the weights and the GGML kernels, which are therefore not validated.
 - This is not cryptographic confidentiality: the worker receives the activations in
   clear.

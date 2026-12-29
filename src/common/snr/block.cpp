@@ -129,7 +129,7 @@ int BlockProtocol::check_mode(const Mode &mode)
 		return 0;
 	if (mode.version == chain_version && mode.blocks && mode.blocks <= main_blocks && !mode.context)
 		return 0;
-	if (mode.version == prefix_version && mode.blocks && mode.blocks <= prefix_blocks &&
+	if (mode.version == prefix_version && mode.blocks && mode.blocks <= main_blocks &&
 	    mode.context && mode.context <= max_context)
 		return 0;
 
@@ -169,7 +169,7 @@ static int block_check(const Header &header)
 		return SP_RAISE_INT(&ValueError, "invalid SNBK id or body size");
 	if ((hello || !block_located(header.version)) && (header.layer || header.position))
 		return SP_RAISE_INT(&ValueError, "SNBK block or position in a frame that has none");
-	if (header.layer >= (prefix ? prefix_blocks : main_blocks) ||
+	if (header.layer >= main_blocks ||
 	    header.position > (prefix ? max_context - 1 : max_position))
 		return SP_RAISE_INT(&ValueError, "SNBK block %u or position %u out of range",
 				    header.layer, header.position);

@@ -122,6 +122,32 @@ bool WeightShards::holds(const std::string &name) const
 	return false;
 }
 
+const ggml_tensor *WeightShards::find(const std::string &name) const
+{
+	const ggml_tensor *tensor;
+
+	for (const Shard &shard : shards) {
+		tensor = ggml_get_tensor(shard.ctx, name.c_str());
+		if (tensor)
+			return tensor;
+	}
+
+	return NULL;
+}
+
+uint64_t WeightShards::bytes(const std::string &prefix) const
+{
+	uint64_t sum = 0;
+	int64_t id;
+
+	for (const Shard &shard : shards)
+		for (id = 0; id < gguf_get_n_tensors(shard.meta); id++)
+			if (!strncmp(gguf_get_tensor_name(shard.meta, id), prefix.c_str(), prefix.size()))
+				sum += gguf_get_tensor_size(shard.meta, id);
+
+	return sum;
+}
+
 /** @brief Finds the only occurrence of a weight and checks it. */
 
 int WeightShards::locate(const WeightSpec &spec, Place *place) const

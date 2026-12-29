@@ -1,6 +1,6 @@
 /* SPDX-License-Identifier: Apache-2.0 */
 /* Copyright (c) 2026 REDS Institute (HEIG-VD), Author: daniel.rossier@heig-vd.ch */
-/* Reference for blocks 0 to 3 and for the PLE of block 1, captured in the llama.cpp graph. */
+/* Reference for the main blocks and for the PLE of block 1, captured in the llama.cpp graph. */
 
 #include <common/sp_core.h>
 #include <common/sp_app.h>
@@ -14,6 +14,7 @@
 #include <sys/stat.h>
 #include <unistd.h>
 #include <cerrno>
+#include <charconv>
 #include <cmath>
 #include <string>
 #include <vector>
@@ -26,19 +27,14 @@ constexpr size_t residual_values = hidden * streams;
 constexpr size_t max_rows = 8;
 constexpr int max_threads = 8;
 
-/* Names given by the qwen4exp graph to the residual streams after each block. */
+/* The main blocks of the reference model. */
 
-constexpr size_t captured_blocks = 4;
+constexpr size_t captured_blocks = 40;
 
-static const char *const residual_names[captured_blocks] = {
-	"l_last-0", "l_last-1", "l_last-2", "l_last-3"
-};
+/* The qwen4exp graph names the residual streams after block N l_last-N. */
 
-/* The options of their files. Block 0 has none: it is --output-f32 or --ple-before-f32. */
-
-static const char *const residual_options[captured_blocks] = {
-	NULL, "--block1-f32", "--block2-f32", "--block3-f32"
-};
+static const char *const residual_prefix = "l_last-";
+static const char *const first_residual = "l_last-0";
 
 /* The two terms that build_ple() adds to these streams at the start of block 1. */
 
@@ -136,6 +132,38 @@ public:
 	int run_token(int32_t token, size_t position, floats *after, floats *residual);
 };
 
+/** @brief Gives the name of the residual streams after a block. */
+
+static std::string residual_name(size_t block)
+{
+	return residual_prefix + std::to_string(block);
+}
+
+/**
+ * @brief Reads the block in a text made of a prefix, its number and a suffix.
+ * @return The block, or captured_blocks if the text is anything else.
+ */
+
+static size_t parse_block(const char *text, const char *prefix, const char *suffix)
+{
+	const size_t length = strlen(prefix);
+	const char *digits = text + length;
+	std::from_chars_result result;
+	size_t block = 0;
+
+	if (strncmp(text, prefix, length))
+		return captured_blocks;
+
+	/* A leading zero would give a block two names. */
+
+	result = std::from_chars(digits, text + strlen(text), block);
+	if (result.ec != std::errc() || strcmp(result.ptr, suffix) || block >= captured_blocks ||
+	    (*digits == '0' && block))
+		return captured_blocks;
+
+	return block;
+}
+
 /** @brief Copies the captured tensor after checking its exact layout. */
 
 static void capture_tensor(const ggml_tensor *tensor, Capture *capture)
@@ -189,7 +217,7 @@ static bool is_ple_output(const ggml_tensor *tensor)
 {
 	const ggml_tensor *sum;
 
-	if (tensor->op != GGML_OP_ADD || strcmp(tensor->src[0]->name, residual_names[0]))
+	if (tensor->op != GGML_OP_ADD || strcmp(tensor->src[0]->name, first_residual))
 		return false;
 	sum = tensor->src[1];
 
@@ -201,11 +229,10 @@ static bool is_ple_output(const ggml_tensor *tensor)
 
 static Capture *capture_target(const ggml_tensor *tensor, Observer *observer)
 {
-	size_t i;
+	const size_t block = parse_block(tensor->name, residual_prefix, "");
 
-	for (i = 0; i < captured_blocks; i++)
-		if (observer->with_block[i] && !strcmp(tensor->name, residual_names[i]))
-			return &observer->blocks[i];
+	if (block < captured_blocks && observer->with_block[block])
+		return &observer->blocks[block];
 	if (observer->with_ple && is_ple_output(tensor))
 		return &observer->ple;
 
@@ -373,7 +400,7 @@ int ReferenceModel::decode(int32_t index, const llama_pos *positions, size_t pos
 
 	llama_synchronize(context);
 
-	return take_capture(observer.blocks[0], residual_names[0], position, residual);
+	return take_capture(observer.blocks[0], first_residual, position, residual);
 }
 
 int ReferenceModel::run(const float *row, size_t position, floats *residual)
@@ -408,7 +435,8 @@ int ReferenceModel::run_token(int32_t token, size_t position, floats *after, flo
 
 	for (i = 1; i < captured_blocks; i++)
 		if (observer.with_block[i] &&
-		    take_capture(observer.blocks[i], residual_names[i], position, &residual[i]) < 0)
+		    take_capture(observer.blocks[i], residual_name(i).c_str(), position,
+				 &residual[i]) < 0)
 			return -1;
 
 	return 0;
@@ -487,17 +515,17 @@ static int save_rows(const char *path, const floats &rows)
 	return rc;
 }
 
-/** @brief Gives the block, from 1, whose file an option names, or 0 for another option. */
+/**
+ * @brief Gives the block, from 1, of an option --blockN-f32, or 0 for another option.
+ *
+ * Block 0 has no such option: its file is --output-f32 or --ple-before-f32.
+ */
 
 static size_t block_option(const char *name)
 {
-	size_t i;
+	const size_t block = parse_block(name, "--block", "-f32");
 
-	for (i = 1; i < captured_blocks; i++)
-		if (!strcmp(name, residual_options[i]))
-			return i;
-
-	return 0;
+	return block < captured_blocks ? block : 0;
 }
 
 /** @brief Parses the arguments. @exception ValueError on invalid options. */
@@ -586,7 +614,7 @@ static int run_reference(const Options &opts, ReferenceModel *reference)
 		return -1;
 
 	fprintf(stderr, "SNR reference tensor=%s rows=%zu shape=%zux%zu threads=%d backend=cpu "
-		"llama=%s bytes=%zu\n", residual_names[0], count, hidden, streams, opts.threads,
+		"llama=%s bytes=%zu\n", first_residual, count, hidden, streams, opts.threads,
 		llama_version(), residual.size() * sizeof(float));
 
 	return 0;
@@ -638,7 +666,7 @@ static int run_ple_reference(const Options &opts, ReferenceModel *reference)
 		if (!opts.blocks[i])
 			continue;
 		outputs.push_back({opts.blocks[i], &residual[i]});
-		names += std::string(",") + residual_names[i];
+		names += "," + residual_name(i);
 	}
 
 	for (const Output &output : outputs)
@@ -661,7 +689,7 @@ static int run_ple_reference(const Options &opts, ReferenceModel *reference)
 	return 0;
 }
 
-/** @brief Writes the reference streams of block 0, or those around the PLE and after blocks 1 to 3. */
+/** @brief Writes the reference streams of block 0, or those around the PLE and after later blocks. */
 
 SP_PROGRAM int main(int argc, char **argv)
 {
@@ -674,9 +702,9 @@ SP_PROGRAM int main(int argc, char **argv)
 		printf("snr-block-reference --model FIRST_SHARD --input-f32 FILE --output-f32 FILE "
 		       "[--threads 1..%d]\n"
 		       "snr-block-reference --model FIRST_SHARD --ple-before-f32 FILE "
-		       "--ple-after-f32 FILE [--block1-f32 FILE] [--block2-f32 FILE] "
-		       "[--block3-f32 FILE] [--threads 1..%d]\n",
-		       max_threads, max_threads);
+		       "--ple-after-f32 FILE [--blockN-f32 FILE ...] [--threads 1..%d]\n"
+		       "N is a main block, 1 to %zu.\n",
+		       max_threads, max_threads, captured_blocks - 1);
 		return 0;
 	}
 

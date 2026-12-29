@@ -13,20 +13,33 @@ import tempfile
 
 ROW_BYTES = 2048 * 4
 MAX_ROWS = 4096
-MAX_BLOCKS = 4
+MAX_BLOCKS = 40
 MAX_CONTEXT = 4096
 
 
-def block_packages(options):
-	"""Return the HC package of each block, None for a missing one."""
-	return (options.hc_package, options.block1_hc_package, options.block2_hc_package,
-		options.block3_hc_package)
+def named_packages(options):
+	"""Return the HC packages of blocks 1 to 3 given by name, None for a missing one."""
+	return [options.block1_hc_package, options.block2_hc_package, options.block3_hc_package]
+
+
+def block_packages(parser, options):
+	"""Return the HC packages in block order, from the repeated option or from the names."""
+	named = named_packages(options)
+	count = sum(path is not None for path in named)
+	if count and (len(options.hc_package) != 1 or None in named[:count]):
+		parser.error("repeat --hc-package for every block, or give it once and name the packages "
+			     "of the next blocks, without a gap")
+	return options.hc_package + named[:count]
 
 
 def check_blocks(parser, options):
-	"""Check the blocks of block mode, and that the local packages are exactly theirs."""
-	if (options.block1_hc_package is None) != (options.ple_package is None):
-		parser.error("--block1-hc-package and --ple-package go together")
+	"""Check the blocks of block mode, and that the local packages are exactly theirs.
+
+	The client checks the metadata of each package, hence its place in the list.
+	"""
+	packages = block_packages(parser, options)
+	if (len(packages) > 1) != (options.ple_package is not None):
+		parser.error("the HC package of block 1 and --ple-package go together")
 	if (options.blocks is None) != (options.context is None):
 		parser.error("--blocks and --context go together")
 	if options.blocks is None:
@@ -36,12 +49,14 @@ def check_blocks(parser, options):
 		if not 1 <= blocks <= MAX_BLOCKS or not 1 <= options.context <= MAX_CONTEXT:
 			parser.error(f"the limits are {MAX_BLOCKS} blocks and a context of {MAX_CONTEXT}")
 
-	packages = block_packages(options)
-	if any((path is not None) != (layer < blocks) for layer, path in enumerate(packages)):
+	if len(packages) != blocks:
 		parser.error(f"give the HC packages of the {blocks} blocks to run, and no other")
 	for path in (*packages, options.ple_package):
 		if path is not None and not os.path.isfile(path):
 			parser.error("an HC or PLE package is not a regular file")
+	if options.memory_limit is not None and options.memory_limit < 1:
+		parser.error("--memory-limit is a positive number of MiB")
+	options.packages = packages
 
 
 def check_input(parser, options):
@@ -74,20 +89,24 @@ def parse_options():
 			    help="worker backend (default: cuda for ffn, cpu for block)")
 	parser.add_argument("--rounds", type=int, help="ffn: synthetic requests (default: 20)")
 	parser.add_argument("--verify", action="store_true", help="ffn only")
-	parser.add_argument("--hc-package", metavar="FILE",
-			    help="block: local hyper-connection weights, never sent")
+	parser.add_argument("--hc-package", metavar="FILE", action="append",
+			    help="block: local hyper-connection weights, never sent; repeat it for "
+			    "each block, in order")
 	parser.add_argument("--block1-hc-package", metavar="FILE",
-			    help="block: the same for block 1; the rows are then the PLE fixture")
+			    help="block: the package of block 1, if --hc-package is given once; the "
+			    "rows are then the PLE fixture")
 	parser.add_argument("--block2-hc-package", metavar="FILE",
-			    help="block: the same for block 2, with --blocks 3 or more")
+			    help="block: the same for block 2")
 	parser.add_argument("--block3-hc-package", metavar="FILE",
-			    help="block: the same for block 3, with --blocks 4")
+			    help="block: the same for block 3")
 	parser.add_argument("--blocks", type=int,
 			    help=f"block: run the first 1 to {MAX_BLOCKS} blocks over SNBK version 3")
 	parser.add_argument("--context", type=int,
 			    help="block: with --blocks, largest number of tokens on the worker")
+	parser.add_argument("--memory-limit", type=int, metavar="MIB",
+			    help="block: the worker refuses to load blocks that need more memory")
 	parser.add_argument("--ple-package", metavar="FILE",
-			    help="block: local PLE weights, with --block1-hc-package; never sent")
+			    help="block: local PLE weights, from two blocks on; never sent")
 	parser.add_argument("--input-f32", metavar="FILE", help="local native FP32 rows")
 	parser.add_argument("--output-f32", metavar="FILE", help="new local file for the results")
 	options = parser.parse_args()
@@ -102,9 +121,11 @@ def parse_options():
 		check_blocks(parser, options)
 		if not os.path.isdir(os.path.dirname(os.path.abspath(options.output_f32))):
 			parser.error("the directory of the FP32 output does not exist")
-	elif any(value is not None for value in (*block_packages(options), options.ple_package,
-						 options.blocks, options.context)):
-		parser.error("the HC and PLE packages, --blocks and --context need --mode block")
+	elif any(value is not None for value in (options.hc_package, *named_packages(options),
+						 options.ple_package, options.blocks,
+						 options.context, options.memory_limit)):
+		parser.error("the HC and PLE packages, --blocks, --context and --memory-limit need "
+			     "--mode block")
 
 	if options.backend is None:
 		options.backend = "cpu" if options.mode == "block" else "cuda"
@@ -180,17 +201,17 @@ def run_block(options):
 	are known. os.link() refuses an existing name.
 	"""
 	worker = [options.worker, "--backend", options.backend]
-	client = [options.client, "--stdio", "--hc-package", options.hc_package,
-		  "--input-f32", options.input_f32]
+	client = [options.client, "--stdio", "--input-f32", options.input_f32]
 	if options.blocks is not None:
 		prefix = ("--blocks", str(options.blocks), "--context", str(options.context))
 		worker.extend(prefix)
 		client.extend(prefix)
 	elif options.ple_package is not None:
 		worker.extend(("--blocks", "2"))
-	for layer, path in enumerate(block_packages(options)):
-		if layer and path is not None:
-			client.extend((f"--block{layer}-hc-package", path))
+	if options.memory_limit is not None:
+		worker.extend(("--memory-limit", str(options.memory_limit)))
+	for path in options.packages:
+		client.extend(("--hc-package", path))
 	if options.ple_package is not None:
 		client.extend(("--ple-package", options.ple_package))
 	for path in options.shard:

@@ -41,6 +41,10 @@ constexpr Mode two_blocks = {chain_version, 2};
 
 constexpr Mode four_blocks = {prefix_version, 4, 2};
 
+/* All the main blocks, for at most two tokens. */
+
+constexpr Mode all_blocks = {prefix_version, snr::block::main_blocks, 2};
+
 static int failures;
 
 /** @brief Counts and prints a failed condition. */
@@ -750,19 +754,20 @@ static void test_prefix_limits(void)
 	Header header = {};
 	uint32_t blocks;
 
-	for (blocks = 1; blocks <= 4; blocks++)
+	for (blocks = 1; blocks <= 40; blocks++)
 		check(!BlockProtocol::check_mode({prefix_version, blocks, 1}) &&
 		      !BlockProtocol::check_mode({prefix_version, blocks, max_context}),
 		      "valid modes of version 3");
-	for (Mode bad : {Mode{prefix_version, 0, 16}, Mode{prefix_version, 5, 16},
+	for (Mode bad : {Mode{prefix_version, 0, 16}, Mode{prefix_version, 41, 16},
+			 Mode{prefix_version, 40, 0}, Mode{prefix_version, 40, max_context + 1},
 			 Mode{prefix_version, 4, 0}, Mode{prefix_version, 4, max_context + 1},
 			 Mode{chain_version, 2, 16}, Mode{1, 1, 16}, Mode{4, 4, 16}})
 		check_rejected(BlockProtocol::check_mode(bad), &ValueError,
 			       "an invalid mode with a context is accepted");
 
-	BlockProtocol::pack({moe_op, 8192, 9, prefix_version, 3, max_context - 1}, raw);
+	BlockProtocol::pack({moe_op, 8192, 9, prefix_version, 39, max_context - 1}, raw);
 	check(!BlockProtocol::parse(raw, &header, prefix_version) && header.op == moe_op &&
-	      header.id == 9 && header.version == prefix_version && header.layer == 3 &&
+	      header.id == 9 && header.version == prefix_version && header.layer == 39 &&
 	      header.position == max_context - 1, "parse a header of version 3");
 	check_rejected(BlockProtocol::parse(raw, &header, chain_version), &ValueError,
 		       "version 2 accepts a header of version 3");
@@ -770,7 +775,7 @@ static void test_prefix_limits(void)
 	check_rejected(BlockProtocol::parse(raw, &header, prefix_version), &ValueError,
 		       "version 3 accepts a header of version 2");
 
-	for (Header bad : {Header{attention_op, 8192, 1, prefix_version, 4, 0},
+	for (Header bad : {Header{attention_op, 8192, 1, prefix_version, 40, 0},
 			   Header{attention_op, 8192, 1, prefix_version, 0, max_context},
 			   Header{attention_op, 8188, 1, prefix_version, 0, 0},
 			   Header{hello_op, 0, 1, prefix_version, 0, 1},
@@ -813,10 +818,9 @@ static bytes prefix_replies(const Mode &mode, uint32_t tokens)
 
 static void test_prefix_serve(void)
 {
-	uint32_t blocks;
 	bytes got;
 
-	for (blocks = 1; blocks <= 4; blocks++) {
+	for (uint32_t blocks : {1u, 2u, 3u, 4u, 5u, 40u}) {
 		const Mode mode = {prefix_version, blocks, 2};
 		const int calls = static_cast<int>(2 * blocks);
 		FakeStages stages;
@@ -876,42 +880,81 @@ static void test_prefix_refusals(void)
 	check(!stages.attention_calls && !stages.moe_calls, "a refused hello runs a stage");
 }
 
-/** @brief Checks the client of version 3, up to the token that its context refuses. */
+/** @brief Checks wrong requests at the last main block, and an end just before it. */
 
-static void test_prefix_client(void)
+static void test_last_block_refusals(void)
+{
+	const size_t row = chain_header_size + row_size;
+	const size_t replies = chain_header_size + snr::block::prefix_caps_size + 78 * row;
+	const bytes token = prefix_stream(all_blocks, 1);
+	const bytes start(token.begin(), token.end() - static_cast<ptrdiff_t>(2 * row));
+	FakeStages stages;
+	bytes stream, got;
+
+	/* The expected request has id 80, block 39 and position 0. */
+
+	for (Header bad : {Header{attention_op, 0, 80, prefix_version, 38, 0},
+			   Header{attention_op, 0, 80, prefix_version, 40, 0},
+			   Header{attention_op, 0, 80, prefix_version, 0, 1},
+			   Header{attention_op, 0, 80, prefix_version, 39, 1},
+			   Header{attention_op, 0, 81, prefix_version, 39, 0},
+			   Header{moe_op, 0, 80, prefix_version, 39, 0}}) {
+		stages = FakeStages();
+		stream = start;
+		add_header(&stream, bad, row_body(1));
+		check_rejected(serve(stream, &stages, &got, all_blocks), &ValueError,
+			       "serve accepts a wrong request for block 39");
+		check(got.size() == replies && stages.attention_calls == 39 && stages.moe_calls == 39,
+		      "a wrong request for block 39 runs a stage");
+	}
+
+	check_rejected(serve(start, &stages, &got, all_blocks), &OSError,
+		       "serve accepts an end before block 39");
+}
+
+/** @brief Checks the client of version 3, up to the token that its context of two refuses. */
+
+static void test_prefix_client(const Mode &mode)
 {
 	RecordedWorker worker;
 	uint32_t backend = 0, t, layer;
 	floats result;
 	int out;
 
-	if (!worker.create(prefix_replies(four_blocks, 2))) {
+	if (!worker.create(prefix_replies(mode, 2))) {
 		check(false, "prepare the recorded worker");
 		worker.close();
 		return;
 	}
 
 	out = worker.output();
-	BlockClient client(worker.input(), out, four_blocks);
+	BlockClient client(worker.input(), out, mode);
 
 	check(!client.hello(1, &backend) && backend == snr::block::backend_cpu, "client hello");
 	for (t = 0; t < 2; t++)
-		for (layer = 0; layer < 4; layer++)
+		for (layer = 0; layer < mode.blocks; layer++)
 			check(!client.exchange(attention_op, layer, t, floats(hidden, 1.5f), &result) &&
 			      !client.exchange(moe_op, layer, t, floats(hidden, -0.25f), &result) &&
 			      result == floats(hidden, -0.5f + static_cast<float>(layer)),
-			      "client of four blocks");
-	check(client.received == prefix_replies(four_blocks, 2).size(), "bytes received by the client");
+			      "client of a prefix");
+	check(client.received == prefix_replies(mode, 2).size(), "bytes received by the client");
 
 	/* The refused token is not sent, and the connection cannot end well after it. */
 
 	check_rejected(client.exchange(attention_op, 0, 2, floats(hidden, 1.5f), &result), &ValueError,
 		       "exchange goes over the context");
-	check(worker.requests() == prefix_stream(four_blocks, 2), "requests of the client");
+	check(worker.requests() == prefix_stream(mode, 2), "requests of the client");
 	check_rejected(client.finish(), &OSError, "clean end after a full context");
 	close(out);
 	worker.close();
+}
 
+/** @brief Checks that a client of version 3 refuses the workers of the other modes. */
+
+static void test_prefix_workers(void)
+{
+	check_refused_worker({prefix_version, 39, 2}, all_blocks, "a client accepts 39 blocks for 40");
+	check_refused_worker(four_blocks, all_blocks, "a client accepts 4 blocks for 40");
 	check_refused_worker({prefix_version, 4, 3}, four_blocks, "a client accepts another context");
 	check_refused_worker({prefix_version, 3, 2}, four_blocks, "a client accepts a shorter prefix");
 	check_refused_worker({chain_version, 4}, four_blocks,
@@ -936,7 +979,10 @@ SP_PROGRAM int main(void)
 	test_prefix_limits();
 	test_prefix_serve();
 	test_prefix_refusals();
-	test_prefix_client();
+	test_last_block_refusals();
+	test_prefix_client(four_blocks);
+	test_prefix_client(all_blocks);
+	test_prefix_workers();
 
 	fprintf(stderr, "SNR block protocol: %d failure(s)\n", failures);
 
