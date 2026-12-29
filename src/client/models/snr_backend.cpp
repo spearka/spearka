@@ -1,0 +1,755 @@
+/* SPDX-License-Identifier: Apache-2.0 */
+/* Copyright (c) 2026 REDS Institute (HEIG-VD), Author: daniel.rossier@heig-vd.ch */
+/*
+ * SNR model backend: runs one split generation per call, through the SSH
+ * transport, and reads its text from a private file.
+ */
+
+#include <client/models/snr_backend.h>
+
+#include <fcntl.h>
+#include <signal.h>
+#include <string.h>
+
+#include <common/sp_app.h>
+#include <common/sp_fs.h>
+#include <common/sp_proc.h>
+#include <common/sp_re.h>
+#include <common/sp_time.h>
+
+#define MIN_BLOCKS 2
+#define MAX_BLOCKS 40
+#define MAX_SHARDS 32
+#define MAX_MEMORY_MIB 16777216
+#define MAX_TIMEOUT 86400
+#define DEFAULT_TIMEOUT "3600"
+
+/*
+ * How often a running call looks at its stop function and its deadline, and
+ * how long its processes have to end after SIGTERM, in seconds.
+ */
+
+#define POLL_SECONDS 0.2
+#define GRACE_SECONDS 5.0
+
+/* Longest excerpt of the programs' error output in a message, in characters. */
+
+#define MAX_REASON 300
+
+#define HOST_PATTERN "[A-Za-z0-9_][A-Za-z0-9_.-]*@[A-Za-z0-9][A-Za-z0-9.-]*"
+#define REPORT_PATTERN                                                        \
+	"SNR generation prompt_tokens=([0-9]+) generated_tokens=([0-9]+) "    \
+	"stop=(eog|max_tokens|context) positions=[0-9]+ .*"
+
+/** What one run of the transport gave. */
+
+struct snr_result {
+	const char *text;
+	const char *stop;   /**< "eog", "max_tokens" or "context". */
+	int64_t prompt_tokens;
+	int64_t generated_tokens;
+	const char *error;  /**< Why there is no text, or NULL. */
+};
+
+/** What one call asks for, besides the configuration. */
+
+struct snr_request {
+	const char *prompt;
+	int64_t max_new_tokens;
+	model_backend_token_fn on_token;
+	void *on_token_ctx;
+	model_backend_stop_fn stop;
+	void *stop_ctx;
+};
+
+/**
+ * @brief Reads a mandatory setting.
+ *
+ * @param name   Name of the variable.
+ * @param value  Receives its value, without surrounding blanks.
+ * @return 0, or -1 with a pending error.
+ * @exception ModelBackendConfigurationError when it is not set.
+ */
+
+static int required(const char *name, const char **value)
+{
+	*value = sp_strip(sp_env_get(name, ""));
+
+	if (sp_empty(*value))
+		return SP_RAISE_INT(&ModelBackendConfigurationError,
+				    "--provider snr needs %s", name);
+
+	return 0;
+}
+
+/**
+ * @brief Checks that a setting is an integer within bounds.
+ *
+ * @param name   Name of the variable, for the message.
+ * @param text   Its value.
+ * @param min    Smallest accepted value.
+ * @param max    Largest accepted value.
+ * @param value  Receives the number.
+ * @return 0, or -1 with a pending error.
+ * @exception ModelBackendConfigurationError when it is not.
+ */
+
+static int bounded(const char *name, const char *text, int64_t min, int64_t max, int64_t *value)
+{
+	if (!sp_parse_int(text, value) || *value < min || *value > max)
+		return SP_RAISE_INT(&ModelBackendConfigurationError, "%s must be %lld to %lld", name,
+				    (long long)min, (long long)max);
+
+	return 0;
+}
+
+/**
+ * @brief Reads a mandatory integer setting.
+ *
+ * @param name   Name of the variable.
+ * @param min    Smallest accepted value.
+ * @param max    Largest accepted value.
+ * @param value  Receives the number.
+ * @return 0, or -1 with a pending error.
+ * @exception ModelBackendConfigurationError when it is missing or out of bounds.
+ */
+
+static int required_number(const char *name, int64_t min, int64_t max, int64_t *value)
+{
+	const char *text;
+
+	if (required(name, &text) < 0)
+		return -1;
+
+	return bounded(name, text, min, max, value);
+}
+
+/**
+ * @brief Adds an option and the local file it names to the command.
+ *
+ * An absolute path cannot be taken for an option, and does not depend on the
+ * directory the session was started in.
+ *
+ * @param command  The command to extend.
+ * @param option   The option.
+ * @param path     The file.
+ * @param name     Name of the setting it comes from, for the message.
+ * @return 0, or -1 with a pending error.
+ * @exception ModelBackendConfigurationError when it is not an absolute path to a file.
+ */
+
+static int add_file(Strv *command, const char *option, const char *path, const char *name)
+{
+	if (!sp_path_isabs(path) || !sp_fs_is_file(path))
+		return SP_RAISE_INT(&ModelBackendConfigurationError,
+				    "%s must give the absolute path of a file: %s", name, path);
+
+	command->push(option);
+	command->push(path);
+
+	return 0;
+}
+
+/**
+ * @brief Adds an option and the local file a mandatory setting names.
+ *
+ * @param command  The command to extend.
+ * @param option   The option.
+ * @param name     Name of the variable.
+ * @return 0, or -1 with a pending error.
+ * @exception ModelBackendConfigurationError as required() and add_file().
+ */
+
+static int add_file_setting(Strv *command, const char *option, const char *name)
+{
+	const char *path;
+
+	if (required(name, &path) < 0)
+		return -1;
+
+	return add_file(command, option, path, name);
+}
+
+/**
+ * @brief Adds the remote side: the host, the worker, its shards and its limits.
+ *
+ * @param command  The command to extend.
+ * @return 0, or -1 with a pending error.
+ * @exception ModelBackendConfigurationError on a missing or invalid setting.
+ */
+
+static int add_remote(Strv *command)
+{
+	const char *host;
+	const char *worker;
+	const char *list;
+	int64_t memory;
+	Strv *shards;
+	size_t i;
+
+	if (required("SPEARKA_SNR_HOST", &host) < 0 ||
+	    required("SPEARKA_SNR_WORKER", &worker) < 0 ||
+	    required("SPEARKA_SNR_SHARDS", &list) < 0 ||
+	    required_number("SPEARKA_SNR_MEMORY_LIMIT", 1, MAX_MEMORY_MIB, &memory) < 0)
+		return -1;
+
+	if (!Re::fullmatch_p(HOST_PATTERN, 0, host))
+		return SP_RAISE_INT(&ModelBackendConfigurationError,
+				    "SPEARKA_SNR_HOST must be USER@HOST");
+
+	if (!sp_path_isabs(worker))
+		return SP_RAISE_INT(&ModelBackendConfigurationError,
+				    "SPEARKA_SNR_WORKER must be an absolute remote path");
+
+	command->extend(Strv::of("--host", host, "--worker", worker, "--backend", "cpu",
+				 "--memory-limit", sp_fmt("%lld", (long long)memory), NULL));
+	shards = sp_split(list, ":");
+
+	if (shards->len > MAX_SHARDS)
+		return SP_RAISE_INT(&ModelBackendConfigurationError,
+				    "SPEARKA_SNR_SHARDS holds at most %d paths", MAX_SHARDS);
+
+	for (i = 0; i < shards->len; i++) {
+		if (!sp_path_isabs(shards->items[i]))
+			return SP_RAISE_INT(&ModelBackendConfigurationError,
+					    "SPEARKA_SNR_SHARDS must list absolute remote paths, "
+					    "separated by ':'");
+
+		command->push("--shard");
+		command->push(shards->items[i]);
+	}
+
+	return 0;
+}
+
+/**
+ * @brief Adds the local side: the client program and its weight packages.
+ *
+ * @param command  The command to extend.
+ * @return 0, or -1 with a pending error.
+ * @exception ModelBackendConfigurationError on a missing or invalid setting.
+ */
+
+static int add_local(Strv *command)
+{
+	const char *directory;
+	int64_t blocks;
+	int64_t i;
+
+	if (add_file_setting(command, "--client", "SPEARKA_SNR_CLIENT") < 0 ||
+	    add_file_setting(command, "--client-package", "SPEARKA_SNR_CLIENT_PACKAGE") < 0 ||
+	    add_file_setting(command, "--head-package", "SPEARKA_SNR_HEAD_PACKAGE") < 0 ||
+	    add_file_setting(command, "--ple-package", "SPEARKA_SNR_PLE_PACKAGE") < 0 ||
+	    required("SPEARKA_SNR_HC_DIR", &directory) < 0 ||
+	    required_number("SPEARKA_SNR_BLOCKS", MIN_BLOCKS, MAX_BLOCKS, &blocks) < 0)
+		return -1;
+
+	for (i = 0; i < blocks; i++) {
+		const char *path = sp_path_join(directory, sp_fmt("%lld.gguf", (long long)i), NULL);
+
+		if (add_file(command, "--hc-package", path, "SPEARKA_SNR_HC_DIR") < 0)
+			return -1;
+	}
+
+	return 0;
+}
+
+int snr_backend_context_from_env(int64_t *context)
+{
+	return required_number("SPEARKA_SNR_CONTEXT", 1, SNR_BACKEND_MAX_CONTEXT, context);
+}
+
+SnrBackend *SnrBackend::create()
+{
+	SnrBackend *backend = new SnrBackend();
+	const char *python = sp_fs_which("python3", NULL);
+	const char *transport;
+	const char *sampling;
+	int64_t seconds;
+
+	if (sp_empty(python))
+		return static_cast<SnrBackend *>(sp_raise(&ModelBackendConfigurationError,
+							  "--provider snr needs python3"));
+
+	transport = sp_strip(sp_env_get("SPEARKA_SNR_TRANSPORT", ""));
+
+	if (sp_empty(transport))
+		transport = sp_path_join(sp_app_root(), "src/client/snr/snr_ssh.py", NULL);
+
+	/* -I: neither the environment nor the current directory adds a module. */
+
+	backend->command = Strv::of(python, NULL);
+
+	if (add_file(backend->command, "-I", transport, "SPEARKA_SNR_TRANSPORT") < 0 ||
+	    required("SPEARKA_SNR_SAMPLING", &sampling) < 0)
+		return NULL;
+
+	if (!sp_streq(sampling, "greedy"))
+		return static_cast<SnrBackend *>(sp_raise(&ModelBackendConfigurationError,
+							  "SPEARKA_SNR_SAMPLING must be greedy, "
+							  "the only sampling of SNR"));
+
+	backend->command->extend(Strv::of("--mode", "generate", "--sampling", "greedy", NULL));
+
+	if (add_remote(backend->command) < 0 || add_local(backend->command) < 0 ||
+	    snr_backend_context_from_env(&backend->context) < 0 ||
+	    required_number("SPEARKA_SNR_MAX_NEW_TOKENS", 1, SNR_BACKEND_MAX_CONTEXT,
+			    &backend->max_new_tokens) < 0 ||
+	    bounded("SPEARKA_SNR_TIMEOUT",
+		    sp_strip(sp_env_get("SPEARKA_SNR_TIMEOUT", DEFAULT_TIMEOUT)), 1, MAX_TIMEOUT,
+		    &seconds) < 0)
+		return NULL;
+
+	backend->command->extend(Strv::of("--context",
+					  sp_fmt("%lld", (long long)backend->context), NULL));
+	backend->timeout = (double)seconds;
+
+	return backend;
+}
+
+/**
+ * @brief Ends the transport, its client and its ssh, and reaps the transport.
+ *
+ * The three share one process group and one error pipe, whose end tells that
+ * all of them are gone. The remote worker ends with its SSH session. A pending
+ * error is kept.
+ *
+ * @param proc  The transport.
+ */
+
+static void end_processes(Popen *proc)
+{
+	struct sp_err_state *saved = sp_err_fetch();
+	struct sp_proc_result *result;
+
+	proc->killpg(SIGTERM);
+	sp_err_clear();
+	result = Popen::communicate(proc, NULL, 0, GRACE_SECONDS);
+	sp_err_clear();
+
+	if (!result || result->timed_out) {
+		proc->killpg(SIGKILL);
+		sp_err_clear();
+		Popen::communicate(proc, NULL, 0, GRACE_SECONDS);
+		sp_err_clear();
+	}
+
+	sp_err_restore(saved);
+}
+
+/**
+ * @brief Chooses the line that explains a failure.
+ *
+ * The first message of the client or the worker is the cause: the other side
+ * then only reports a closed connection. These programs never quote the text
+ * of the prompt in a message.
+ *
+ * @param lines  Lines of the error output.
+ * @return The line, shortened; "no message" when there is none.
+ */
+
+static const char *failure_reason(const Strv *lines)
+{
+	const char *reason = "no message";
+	size_t i;
+
+	for (i = 0; i < lines->len; i++) {
+		const char *line = sp_strip(lines->items[i]);
+
+		if (sp_startswith(line, "SNR: "))
+			return sp_slice(line, 0, MAX_REASON);
+
+		if (!sp_empty(line))
+			reason = line;
+	}
+
+	return sp_slice(reason, 0, MAX_REASON);
+}
+
+/**
+ * @brief Reads the counts and the stop reason of the client's report.
+ *
+ * @param lines   Lines of the error output.
+ * @param result  Receives the fields.
+ * @return false when there is not exactly one report.
+ */
+
+static bool parse_report(const Strv *lines, struct snr_result *result)
+{
+	size_t found = 0;
+	size_t i;
+
+	for (i = 0; i < lines->len; i++) {
+		Match *match = Re::fullmatch_p(REPORT_PATTERN, 0, lines->items[i]);
+
+		if (!match)
+			continue;
+
+		found++;
+		result->stop = Match::group(match, 3);
+
+		if (!sp_parse_int(Match::group(match, 1), &result->prompt_tokens) ||
+		    !sp_parse_int(Match::group(match, 2), &result->generated_tokens))
+			return false;
+	}
+
+	return found == 1;
+}
+
+/**
+ * @brief Reads the generated text.
+ *
+ * The generation may stop inside a character: the incomplete one is replaced.
+ *
+ * @param path    The output file.
+ * @param result  Receives the text, or the error.
+ * @return 0, or -1 with a pending error.
+ * @exception OSError when the file cannot be read.
+ */
+
+static int read_text(const char *path, struct snr_result *result)
+{
+	struct sp_bytes *bytes = sp_fs_read_bytes(path);
+
+	if (!bytes)
+		return -1;
+
+	if (memchr(bytes->data, 0, bytes->len)) {
+		result->error = "SNR generated a NUL character, which a turn cannot hold";
+
+		return 0;
+	}
+
+	result->text = sp_utf8_replace((const char *)bytes->data, bytes->len);
+
+	return 0;
+}
+
+/**
+ * @brief Runs the transport to its end, unless it is stopped before.
+ *
+ * @param argv     The command.
+ * @param timeout  Seconds allowed.
+ * @param request  The call, for its stop function.
+ * @param result   Receives the error when the call did not succeed.
+ * @return The lines of the error output; NULL with result->error set or with a
+ *         pending error.
+ * @exception KeyboardInterrupt when interrupted.
+ */
+
+static const Strv *run_transport(const Strv *argv, double timeout,
+				 const struct snr_request *request, struct snr_result *result)
+{
+	struct sp_proc_opts opts = { 0 };
+	struct sp_proc_result *done;
+	const Strv *lines;
+	double deadline;
+	Popen *proc;
+
+	opts.stdin_mode = SP_PROC_DEVNULL;
+	opts.stdout_mode = SP_PROC_DEVNULL;
+	opts.stderr_mode = SP_PROC_PIPE;
+	opts.start_new_session = true;
+	proc = Popen::create(argv, &opts);
+
+	if (!proc) {
+		if (sp_err_is(&OSError)) {
+			result->error = sp_fmt("the SNR transport did not start: %s", sp_err_msg());
+			sp_err_clear();
+		}
+
+		return NULL;
+	}
+
+	deadline = sp_time_monotonic() + timeout;
+
+	for (;;) {
+		done = Popen::communicate(proc, NULL, 0, POLL_SECONDS);
+
+		if (!done) {
+			end_processes(proc);
+
+			return NULL;
+		}
+
+		if (!done->timed_out)
+			break;
+
+		if (request->stop && request->stop(request->stop_ctx)) {
+			end_processes(proc);
+			result->error = MODEL_BACKEND_CANCELLED_WHILE_STREAMING;
+
+			return NULL;
+		}
+
+		if (sp_time_monotonic() >= deadline) {
+			end_processes(proc);
+			result->error = sp_fmt("SNR did not finish within %.0f s "
+					       "(SPEARKA_SNR_TIMEOUT)", timeout);
+
+			return NULL;
+		}
+	}
+
+	lines = sp_splitlines(sp_utf8_replace(done->err, done->err_len), false);
+
+	if (done->returncode) {
+		result->error = sp_fmt("SNR failed with status %d: %s", done->returncode,
+				       failure_reason(lines));
+
+		return NULL;
+	}
+
+	return lines;
+}
+
+/**
+ * @brief Runs one generation with its files in a private directory.
+ *
+ * @param backend    The backend.
+ * @param directory  The directory, of mode 0700.
+ * @param request    The call.
+ * @param result     Receives the text, or the error.
+ * @return 0, or -1 with a pending error.
+ * @exception KeyboardInterrupt, OSError.
+ */
+
+static int generate_in(const SnrBackend *backend, const char *directory,
+		       const struct snr_request *request, struct snr_result *result)
+{
+	const char *prompt_path = sp_path_join(directory, "prompt", NULL);
+	const char *text_path = sp_path_join(directory, "text", NULL);
+	Strv *argv = backend->command->copy();
+	const Strv *lines;
+
+	if (sp_fs_write_file(prompt_path, request->prompt, strlen(request->prompt),
+			     O_WRONLY | O_CREAT | O_EXCL, 0600) < 0)
+		return -1;
+
+	argv->extend(Strv::of("--max-new-tokens", sp_fmt("%lld", (long long)request->max_new_tokens),
+			      "--prompt-file", prompt_path, "--output-text", text_path, NULL));
+	lines = run_transport(argv, backend->timeout, request, result);
+
+	if (!lines)
+		return result->error ? 0 : -1;
+
+	if (!parse_report(lines, result)) {
+		result->error = "SNR ended without a valid report";
+
+		return 0;
+	}
+
+	return read_text(text_path, result);
+}
+
+/**
+ * @brief Runs one generation, and removes its files whatever happens.
+ *
+ * @param backend  The backend.
+ * @param request  The call.
+ * @param result   Receives the text, or the error.
+ * @return 0, or -1 with a pending error.
+ * @exception KeyboardInterrupt, OSError, and what on_token raises.
+ */
+
+static int generate(const SnrBackend *backend, const struct snr_request *request,
+		    struct snr_result *result)
+{
+	size_t size = strlen(request->prompt);
+	struct sp_err_state *saved;
+	const char *directory;
+	int status;
+
+	if (!size || size > SNR_BACKEND_MAX_PROMPT || !sp_utf8_valid(request->prompt, size)) {
+		result->error = sp_fmt("an SNR prompt is 1 to %d bytes of UTF-8",
+				       SNR_BACKEND_MAX_PROMPT);
+
+		return 0;
+	}
+
+	directory = sp_fs_mkdtemp("spearka-snr-", NULL, NULL);
+
+	if (!directory)
+		return -1;
+
+	status = generate_in(backend, directory, request, result);
+	saved = sp_err_fetch();
+	sp_fs_rmtree(directory, true);
+	sp_err_clear();
+
+	if (sp_fs_exists(directory))
+		sp_eprint("SNR: could not remove the private files in %s", directory);
+
+	sp_err_restore(saved);
+
+	if (status < 0 || result->error)
+		return status;
+
+	if (request->on_token) {
+		request->on_token(request->on_token_ctx);
+		SP_PROPAGATE(-1);
+	}
+
+	return 0;
+}
+
+const char *SnrBackend::discover_model_name()
+{
+	return SNR_BACKEND_PROVIDER;
+}
+
+/**
+ * @brief Finds the prompt of a canonical conversation.
+ *
+ * @param system        The system text.
+ * @param conversation  Vector of ConversationMessage *.
+ * @param offered       Whether tools are offered.
+ * @param prompt        Receives the text.
+ * @return NULL, or why the backend cannot answer this conversation.
+ */
+
+static const char *conversation_prompt(const char *system, const Vec *conversation, bool offered,
+				       const char **prompt)
+{
+	const ConversationMessage *message;
+	const ContentBlock *block;
+
+	if (offered)
+		return "SNR does not support tools";
+
+	if (!sp_empty(system))
+		return "SNR applies no chat template: it takes no system text";
+
+	if (!conversation || conversation->len != 1)
+		return "SNR applies no chat template: it takes one message, without a history";
+
+	message = SP_VEC_AT(ConversationMessage, conversation, 0);
+
+	if (!sp_streq(message->role, "user") || message->content->len != 1)
+		return "SNR takes one user message with one text";
+
+	block = SP_VEC_AT(ContentBlock, message->content, 0);
+
+	if (block->kind != CONTENT_BLOCK_TEXT)
+		return "SNR takes one user message with one text";
+
+	*prompt = static_cast<const TextBlock *>(block)->text;
+
+	return NULL;
+}
+
+ModelTurn *SnrBackend::complete(const char *system, const Vec *conversation, const Vec *tools,
+				bool use_tools, model_backend_token_fn on_token, void *on_token_ctx)
+{
+	struct snr_request request = { 0 };
+	struct snr_result result = { 0 };
+
+	result.error = conversation_prompt(system, conversation, use_tools && tools && tools->len,
+					   &request.prompt);
+
+	if (!result.error) {
+		request.max_new_tokens = this->max_new_tokens;
+		request.on_token = on_token;
+		request.on_token_ctx = on_token_ctx;
+
+		if (generate(this, &request, &result) < 0)
+			return NULL;
+	}
+
+	if (result.error)
+		return ModelTurn::create(NULL, NULL, STOP_REASON_ERROR, NULL, result.error);
+
+	return ModelTurn::create(result.text, NULL,
+				 sp_streq(result.stop, "eog") ? STOP_REASON_END_TURN :
+								STOP_REASON_MAX_TOKENS,
+				 spv_dict_of("input_tokens", spv_int(result.prompt_tokens),
+					     "output_tokens", spv_int(result.generated_tokens), NULL),
+				 NULL);
+}
+
+/**
+ * @brief Finds the prompt of an OpenAI-format history.
+ *
+ * @param messages  List of message dicts.
+ * @param tools     List of tool declarations.
+ * @param prompt    Receives the text.
+ * @return NULL, or why the backend cannot answer this history.
+ */
+
+static const char *messages_prompt(const sp_val *messages, const sp_val *tools, const char **prompt)
+{
+	const sp_val *message;
+	const sp_val *content;
+
+	if (tools && spv_len(tools))
+		return "SNR does not support tools";
+
+	if (!messages || !spv_is_list(messages) || spv_len(messages) != 1)
+		return "SNR applies no chat template: it takes one message, without a history";
+
+	message = spv_at(messages, 0);
+	content = spv_get(message, "content");
+
+	if (!sp_streq(spv_str_or(spv_get(message, "role"), ""), "user") || !content ||
+	    !spv_is_str(content))
+		return "SNR takes one user message with one text";
+
+	*prompt = spv_as_str(content);
+
+	return NULL;
+}
+
+RawTurn *SnrBackend::complete_messages(const sp_val *messages, const sp_val *tools,
+				       int64_t max_tokens, model_backend_token_fn on_token,
+				       void *on_token_ctx, model_backend_stop_fn stop,
+				       void *stop_ctx)
+{
+	struct snr_request request = { 0 };
+	struct snr_result result = { 0 };
+
+	result.error = messages_prompt(messages, tools, &request.prompt);
+
+	if (!result.error && max_tokens < 1)
+		result.error = "the reply cap must be positive";
+
+	if (!result.error) {
+		request.max_new_tokens = max_tokens < this->max_new_tokens ? max_tokens :
+									     this->max_new_tokens;
+		request.on_token = on_token;
+		request.on_token_ctx = on_token_ctx;
+		request.stop = stop;
+		request.stop_ctx = stop_ctx;
+
+		if (generate(this, &request, &result) < 0)
+			return NULL;
+	}
+
+	if (result.error)
+		return RawTurn::create(NULL, NULL, NULL, NULL, NULL, result.error, NULL);
+
+	return RawTurn::create(result.text, NULL, sp_streq(result.stop, "eog") ? "stop" : "length",
+			       NULL,
+			       spv_dict_of("prompt_tokens", spv_int(result.prompt_tokens),
+					   "completion_tokens", spv_int(result.generated_tokens),
+					   NULL),
+			       NULL, NULL);
+}
+
+sp_val *SnrBackend::attr(const char *name)
+{
+	if (sp_streq(name, "model"))
+		return spv_str(SNR_BACKEND_PROVIDER);
+
+	if (sp_streq(name, "max_tokens"))
+		return spv_int(this->max_new_tokens);
+
+	if (sp_streq(name, "streams_cancellably"))
+		return spv_bool(true);
+
+	return NULL;
+}
+
+const char *SnrBackend::kind() const
+{
+	return "snr_backend";
+}

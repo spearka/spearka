@@ -20,10 +20,10 @@ class Spinner;
  * the last occurrence of each wins and everything else is ignored.
  *
  * @param argv      The arguments after the program name.
- * @param provider  Receives "openai-compatible" (the default) or "anthropic".
+ * @param provider  Receives "openai-compatible" (the default), "anthropic" or "snr".
  * @param model     Receives the model name, or NULL when none was given.
  * @return 0, or -1 with a pending error.
- * @exception ModelBackendConfigurationError when the provider is neither of the two.
+ * @exception ModelBackendConfigurationError when the provider is none of the three.
  */
 
 int model_io_model_provider_from_argv(const Strv *argv, const char **provider,
@@ -62,7 +62,8 @@ int model_io_offer_anthropic_login(void);
  * @param argv      The arguments after the program name.
  * @param provider  Receives the provider name, as model_io_model_provider_from_argv().
  * @return The backend; NULL with a pending error.
- * @exception ModelBackendConfigurationError on a bad provider or a failed sign-in.
+ * @exception ModelBackendConfigurationError on a bad provider, a failed sign-in,
+ *            an incomplete SNR configuration, or --model with the "snr" provider.
  * @exception ReplayConditionsError when a recording of the agent core states no conditions.
  */
 
@@ -165,13 +166,16 @@ typedef int64_t (*model_io_discover_fn)(void *ctx, const char *api_base, const c
  * @param env           The environment as a dict of strings; NULL for the process's own.
  * @param api_base      The server's base URL.
  * @param provider      Provider name; NULL for "openai-compatible". The
- *                      "anthropic" provider is not asked.
+ *                      "anthropic" provider is not asked. The window of "snr" is
+ *                      the process's SPEARKA_SNR_CONTEXT, whatever SPEARKA_CTX says.
  * @param discover      Asks the server; NULL for model_io_served_context_window()
  *                      with its usual timeout.
  * @param discover_ctx  Passed to @p discover.
- * @param source        Receives "SPEARKA_CTX", "server <endpoint>" or "default: <why>".
+ * @param source        Receives "SPEARKA_CTX", "SPEARKA_SNR_CONTEXT",
+ *                      "server <endpoint>" or "default: <why>".
  * @return The window in tokens; 0 with a pending error.
  * @exception ValueError when SPEARKA_CTX is set and is not an integer.
+ * @exception ModelBackendConfigurationError when the "snr" provider has no valid context.
  */
 
 int64_t model_io_resolve_context_window(const sp_val *env, const char *api_base,

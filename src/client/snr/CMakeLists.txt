@@ -156,6 +156,10 @@ if(SNR_TOKENIZER_ROOT)
       "${CMAKE_CURRENT_SOURCE_DIR}/snr_ssh.py"
       "${CMAKE_CURRENT_SOURCE_DIR}/../../server/snr/reference/compare_generation.py")
     set_tests_properties(snr_generate_client PROPERTIES TIMEOUT 300)
+    add_test(NAME snr_check_generation COMMAND "${Python3_EXECUTABLE}"
+      "${CMAKE_CURRENT_SOURCE_DIR}/tests/check_generation_test.py"
+      "${CMAKE_CURRENT_SOURCE_DIR}/check_generation.py")
+    set_tests_properties(snr_check_generation PROPERTIES TIMEOUT 120)
     add_executable(snr-hc-test EXCLUDE_FROM_ALL tests/hc_test.cpp)
     target_compile_options(snr-hc-test PRIVATE -Wall -Wextra)
     target_link_options(snr-hc-test PRIVATE -Wl,--disable-new-dtags)

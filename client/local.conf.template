@@ -77,6 +77,24 @@ export SPEARKA_STATE_DIR="${XDG_STATE_HOME:-$HOME/.local/state}/spearka"
 # serving, --remote copies it across and runs it; unset, it says so.
 #POD_SERVE_SCRIPT=$HOME/.local/bin/serve-pod.sh
 
+# ===================  Experimental: the SNR backend  ==================
+# Used only by `spearka-chat eval snr-turn`, never by a session. Every line is
+# needed, and none has a default; see doc/source/model/backends.rst. The worker
+# receives activations in clear: synthetic prompts only.
+#export SPEARKA_SNR_HOST=user@host
+#export SPEARKA_SNR_WORKER=/absolute/remote/snr-block-server
+#export SPEARKA_SNR_SHARDS=/remote/model-1.gguf:/remote/model-2.gguf
+#export SPEARKA_SNR_MEMORY_LIMIT=40000
+#export SPEARKA_SNR_CLIENT=/absolute/snr-generate-client
+#export SPEARKA_SNR_CLIENT_PACKAGE=/absolute/client.gguf
+#export SPEARKA_SNR_HEAD_PACKAGE=/absolute/head.gguf
+#export SPEARKA_SNR_PLE_PACKAGE=/absolute/ple.gguf
+#export SPEARKA_SNR_HC_DIR=/absolute/hc
+#export SPEARKA_SNR_BLOCKS=40
+#export SPEARKA_SNR_CONTEXT=64
+#export SPEARKA_SNR_MAX_NEW_TOKENS=12
+#export SPEARKA_SNR_SAMPLING=greedy
+
 # =================  Container: what a docker session may do  ================
 # SPEARKA confines nothing itself: Docker confines the session and every
 # command the model runs in it. The launchers drop every capability, forbid

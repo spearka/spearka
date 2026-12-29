@@ -32,8 +32,12 @@ static void test_provider_from_argv(void)
 							&provider, &model),
 		      -1);
 	SP_EXPECT(sp_err_is(&ModelBackendConfigurationError));
-	SP_EXPECT_STR(sp_err_msg(), "--provider must be openai-compatible or anthropic");
+	SP_EXPECT_STR(sp_err_msg(), "--provider must be openai-compatible, anthropic or snr");
 	sp_err_clear();
+	SP_EXPECT_INT(model_io_model_provider_from_argv(Strv::of("--provider", "snr", NULL),
+							&provider, &model),
+		      0);
+	SP_EXPECT_STR(provider, "snr");
 }
 
 /**

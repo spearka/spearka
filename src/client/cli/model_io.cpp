@@ -20,6 +20,7 @@
 #include <client/completion/verdict.h>
 #include <client/models/model_backend.h>
 #include <client/models/openai_client.h>
+#include <client/models/snr_backend.h>
 #include <client/state/session_replay.h>
 
 #define C_ACCENT TERMINAL_UI_C_ACCENT
@@ -43,7 +44,7 @@ static const char *tool_guide;
  * @param provider  Receives the provider name.
  * @param model     Receives the model name, or NULL.
  * @return 0, or -1 with a pending error.
- * @exception ModelBackendConfigurationError when the provider is neither of the two.
+ * @exception ModelBackendConfigurationError when the provider is unknown.
  */
 
 int model_io_model_provider_from_argv(const Strv *argv, const char **provider,
@@ -71,9 +72,10 @@ int model_io_model_provider_from_argv(const Strv *argv, const char **provider,
 		index++;
 	}
 
-	if (!sp_streq(chosen, "openai-compatible") && !sp_streq(chosen, "anthropic"))
+	if (!sp_streq(chosen, "openai-compatible") && !sp_streq(chosen, "anthropic") &&
+	    !sp_streq(chosen, SNR_BACKEND_PROVIDER))
 		return SP_RAISE_INT(&ModelBackendConfigurationError,
-				    "--provider must be openai-compatible or anthropic");
+				    "--provider must be openai-compatible, anthropic or snr");
 
 	*provider = chosen;
 	*model = named;
@@ -176,7 +178,8 @@ int model_io_offer_anthropic_login(void)
  * @param argv      The arguments after the program name.
  * @param provider  Receives the provider name.
  * @return The backend; NULL with a pending error.
- * @exception ModelBackendConfigurationError on a bad provider or a failed sign-in.
+ * @exception ModelBackendConfigurationError on a bad provider, a failed sign-in
+ *            or an incomplete SNR configuration.
  * @exception ReplayConditionsError when a recording of the agent core states no conditions.
  */
 
@@ -242,6 +245,24 @@ ModelBackend *model_io_create_model_backend(const Strv *argv,
 			return NULL;
 
 		return session_replay_wrap(anthropic, false);
+	}
+
+	/* No server is contacted here, nor used instead when SNR cannot run. */
+
+	if (sp_streq(*provider, SNR_BACKEND_PROVIDER)) {
+		SnrBackend *snr;
+
+		if (model)
+			return static_cast<ModelBackend *>(sp_raise(
+				&ModelBackendConfigurationError,
+				"--model does not apply to --provider snr: its packages are the model"));
+
+		snr = SnrBackend::create();
+
+		if (!snr)
+			return NULL;
+
+		return session_replay_wrap(snr, false);
 	}
 
 	client_opts.base_url = chat_settings_llama_server_url();
@@ -565,6 +586,7 @@ int64_t model_io_served_context_window(const char *api_base, double timeout, con
  * @param source        Receives where the window came from.
  * @return The window in tokens; 0 with a pending error.
  * @exception ValueError when SPEARKA_CTX is set and is not an integer.
+ * @exception ModelBackendConfigurationError when the "snr" provider has no valid context.
  */
 
 int64_t model_io_resolve_context_window(const sp_val *env, const char *api_base,
@@ -574,6 +596,17 @@ int64_t model_io_resolve_context_window(const sp_val *env, const char *api_base,
 	const char *explicit_;
 	const char *where = "";
 	int64_t value;
+
+	/* The worker allocates this context: SPEARKA_CTX cannot widen it. */
+
+	if (sp_streq(provider ? provider : "", SNR_BACKEND_PROVIDER)) {
+		if (snr_backend_context_from_env(&value) < 0)
+			return 0;
+
+		*source = "SPEARKA_SNR_CONTEXT";
+
+		return value;
+	}
 
 	if (env)
 		explicit_ = spv_str_or(spv_get(env, "SPEARKA_CTX"), "");

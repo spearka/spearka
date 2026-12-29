@@ -1,8 +1,9 @@
 # SNR client
 
-Client-side programs of the experimental SPEARKA Neural Runtime. They are not yet the SPEARKA agent
-inference adapter. One of them, `snr-generate-client`, generates text from a single local prompt; it
-has no recorded run on the real weights. Worker, tests and architecture:
+Client-side programs of the experimental SPEARKA Neural Runtime. One of them, `snr-generate-client`,
+generates text from a single local prompt. SPEARKA can select it as a
+[model provider](#use-from-spearka), for one raw prompt at a time: it does not serve the agent, which
+needs a chat template and tools. Worker, tests and architecture:
 [src/server/snr](../../server/snr/README.md).
 
 ## Targets
@@ -620,19 +621,23 @@ it looks up the embedding, runs the hyper-connections and the PLE locally, asks 
 attention and MoE of each block, then computes the logits with the local output head. The connection and
 the sequence are the same from the first prompt token to the last decoded one.
 
-**Status: neither compiled nor run when this section was written.** The exact results recorded so far
-are those of fixed tokens, not of a generation.
+**Status: run on two synthetic prompts with the real weights, without a comparison with the original
+model.** See the
+[recorded generation](../../server/snr/docs/QWEN4_FFN.md#observed-laptopreds-greedy-generation-2026-12-29).
+The exact results are those of fixed tokens.
 
 ```bash
 cmake -S src/client/snr -B build-snr-generate -DCMAKE_BUILD_TYPE=Release \
   -DSNR_TOKENIZER_ROOT=/path/to/compatible/llama.cpp
 cmake --build build-snr-generate --target snr-generate-client snr-generation-test \
   snr-block-client snr-token-client
-ctest --test-dir build-snr-generate -R '^snr_(generation|generate_client|block_client)$' \
+ctest --test-dir build-snr-generate \
+  -R '^snr_(generation|generate_client|block_client|check_generation)$' \
   --output-on-failure --no-tests=error
 ```
 
-Three tests must run. `snr_generation` checks the loop with a scripted model. `snr_generate_client` runs
+Four tests must run. `snr_check_generation` covers the [self-check](#self-check-of-a-generation).
+`snr_generation` checks the loop with a scripted model. `snr_generate_client` runs
 the client, `snr_ssh.py` and `compare_generation.py` with a synthetic model of 2 blocks and 16 tokens and
 a mock worker. They cover neither the real worker, SSH and weights, nor the quality of a text.
 
@@ -654,7 +659,8 @@ python3 src/client/snr/snr_ssh.py --mode generate --host USER@REDS_HOST \
     --prompt-file prompt.txt --sampling greedy --max-new-tokens 16 \
     --output-text client.txt --output-tokens client.tokens --output-logits client-logits.f32
 
-# 3. where the shards are: the reference on the same synthetic prompt; then copy its files
+# 3. where the shards are: the reference on the same synthetic prompt; then copy its files.
+#    This puts the prompt there: only where the rules of the deployment allow it
 build-snr-reference/snr-generate-reference --model /absolute/model-00001-of-00003.gguf \
     --prompt-file prompt.txt --sampling greedy --max-new-tokens 16 --context 64 \
     --output-text reference.txt --output-tokens reference.tokens \
@@ -691,6 +697,40 @@ The outputs are optional, but at least one is required:
 - No text, token ID or logit is sent or printed. The report gives counts and times only. **The worker
   still receives the activations in clear**, and could infer text from them: use synthetic prompts.
 - After an error, the sequence cannot go on: start again.
+
+### Self-check of a generation
+
+`check_generation.py` checks one run on the laptop, from its token and logits files. It needs neither the
+model nor the network:
+
+```bash
+python3 src/client/snr/check_generation.py client.tokens client-logits.f32
+```
+
+Status 0 means that each generated token is the largest logit of the row it was chosen from, the lowest
+index on a tie, that every value is finite, and that there is exactly one row per decoded token. It
+prints counts and the SHA-256 of the logits, but no token ID, logit or text, even in an error.
+
+**It is not an independent model oracle.** The logits come from the run under test: wrong logits with a
+consistent choice pass. Only step 4 above compares the run with the original model.
+
+Both recorded generations pass, with 12 generated tokens of 12 each and all values finite: see the
+[recorded generation](../../server/snr/docs/QWEN4_FFN.md#observed-laptopreds-greedy-generation-2026-12-29).
+
+### Use from SPEARKA
+
+`--provider snr` selects this generation in SPEARKA's model dispatch (`src/client/models/snr_backend.cpp`).
+SPEARKA starts `snr_ssh.py` as a separate program: its own build needs none of the libraries above, and
+no inference server is contacted, even after an error.
+
+Only one use is supported, one raw prompt per run:
+
+```bash
+spearka-chat eval snr-turn --prompt-file prompt.txt --output-text answer.txt
+```
+
+The settings, a full example and the limits are in
+[the model backends page](../../../doc/source/model/backends.rst), section "The SNR backend".
 
 ## Reproducing the tests
 
@@ -769,8 +809,13 @@ Still missing:
 - **Logits beyond one CPU test.** The local output head gives exactly the llama.cpp logits, on the 16
   synthetic fixture tokens: see the
   [logits result](../../server/snr/docs/QWEN4_FFN.md#observed-local-output-head-and-logits-2026-12-29).
-- **Text generation on the real weights.** The [greedy generation](#greedy-generation-snr-generate-client)
-  exists in the code, but has no recorded run. There is no other sampling, chat template or
-  integration with the SPEARKA agent.
+- **The generated tokens.** Two synthetic prompts ran with the real weights and pass the
+  [self-check](#self-check-of-a-generation), but the original model did not run on
+  them, since prompts must not be sent to REDS: see the
+  [generation result](../../server/snr/docs/QWEN4_FFN.md#observed-laptopreds-greedy-generation-2026-12-29).
+- **The provider of SPEARKA on the real worker.** [`--provider snr`](#use-from-spearka) has no recorded run.
+  Its test uses the real `snr_ssh.py` with a mock `ssh` and a mock client.
+- **The SPEARKA agent.** There is no chat template, tool call, streaming or sampling other than greedy, so
+  interactive sessions refuse this provider.
 - **Confidentiality.** Keeping text and token IDs local does not stop a worker from inferring them
   from activations, and this has not been evaluated. Send only synthetic data.

@@ -929,8 +929,9 @@ means that no limit was given. With a limit, every row must also have the same i
 `snr-generate-reference` generates text with the original model in libllama. It gives the expected
 output of [`snr-generate-client`](../../../client/snr/README.md#greedy-generation-snr-generate-client).
 
-**Status: neither compiled nor run when this section was written.** No generated token has been
-compared on the real weights.
+**Status: compiled, and its synthetic CTest passed. Not run on the real weights**: no generated token has
+been compared with the original model. See the
+[recorded generation](#observed-laptopreds-greedy-generation-2026-12-29) for the reason.
 
 ```sh
 cmake -S src/server/snr/reference -B build-snr-reference \
@@ -1298,3 +1299,77 @@ Limits of this result:
 - Both sides share the weights and the GGML kernels, which are therefore not validated.
 - This is not cryptographic confidentiality: the worker receives the activations in
   clear.
+
+## Observed laptop–REDS greedy generation, 2026-12-29
+
+`snr-generate-client` generated text from two synthetic prompts, with the 40 main blocks split between
+the laptop and REDS. **The runs completed; their tokens were not compared with the original model.**
+
+| Item | Value |
+|---|---|
+| Code | SPEARKA commit `afcbf903`, targets `snr-generate-client`, `snr-generation-test`, `snr-block-client`, `snr-token-client` and `snr-generate-reference` |
+| Setup | Worker on the REDS CPU, SNBK version 3, one connection and one sequence per prompt, context 64, greedy, 12 new tokens at most |
+| Unit | `spearka-snr-gen-afcbf903`, invocation `01a529c9931d45b490bfffad0d59dd31`: result success, inactive, `ExecMainStatus` 0 |
+| Artifacts | `build/snr-phase4-489b7443/gen-afcbf903`, on the laptop only |
+
+| | Prompt A | Prompt B |
+|---|---|---|
+| Exit status | 0 | 0 |
+| Prompt tokens | 5 | 6 |
+| Generated tokens | 12 | 12 |
+| Decoded positions | 16 | 17 |
+| Stop | `max_tokens` | `max_tokens` |
+| Prefill | 8539.08 ms | 8185.96 ms |
+| Decode | 15579.6 ms | 14080.4 ms |
+| Row, p50 | 1505.88 ms | 1331.92 ms |
+| Row, p95 | 2245.52 ms | 1623.75 ms |
+| Rows, total | 23654.8 ms | 21713.7 ms |
+| Bytes sent | 10,526,752 | 11,184,672 |
+| Bytes received | 10,526,776 | 11,184,696 |
+| Text file | 56 bytes | 62 bytes |
+| Token file | 246 bytes | 274 bytes |
+| Logits file, mode 0600 | 15,892,480 bytes | 16,885,760 bytes |
+
+SHA-256 of the logits:
+
+- A: `83a00ac8396a95654beec22cfcce2c3dcfabd99081be83ac9bc011bdd263552d`
+- B: `9600d26fc5ae66c0a2e4f20ac22b18052d303cfec78a0313fa641766987bfa5d`
+
+Tests on the same code: 3/3 passed on the client side, 14.52 s, and 1/1 for the reference, 0.08 s.
+`token_integration.py` on the real client package: the ASCII, Unicode and space texts give exactly the
+values of its scalar Q8_0 reader, and an empty text is refused.
+
+[`check_generation.py`](../../../client/snr/README.md#self-check-of-a-generation) on these artifacts, on the
+laptop:
+
+| | Prompt A | Prompt B |
+|---|---|---|
+| Verdict | PASS | PASS |
+| Generated tokens that are the argmax of their recorded row | 12 of 12 | 12 of 12 |
+| Finite logits | all 3,973,120 | all 4,221,440 |
+
+The test of the checker itself passed, 6 of 6.
+
+What this shows:
+
+- Each generated token is the greedy choice from the logits that the run recorded.
+- The local tokenizer, embedding, hyper-connections, PLE and head, and the remote attention and MoE, run
+  together for a whole generation. The state on the worker is kept from one token to the next.
+- The sizes are consistent: the last generated token is not decoded, so there are
+  prompt + generated − 1 rows of 993,280 bytes.
+
+Limits of this result:
+
+- **The autoregressive reference was not run on REDS.** `snr-generate-reference` needs the prompt where the
+  shards are. An automatic safety review denied sending the text of the synthetic prompts, because
+  prompts and token IDs must not leave the laptop. This rule was not worked around: neither was sent in
+  another form.
+- The exact results that remain valid are those of fixed tokens: the
+  [40 blocks](#observed-laptopreds-all-40-main-blocks-2026-12-29) and the
+  [logits](#observed-local-output-head-and-logits-2026-12-29). They support this run, but do not prove its
+  tokens.
+- `check_generation.py` checks a generation against its own logits. **It is not an independent oracle**:
+  wrong logits with a consistent choice would pass.
+- Two short prompts, on CPU: this is not a benchmark, and says nothing about the quality of the text.
+  CUDA, a stop on an end-of-generation token, a full context and the QSA selection were not exercised.
+- This is not cryptographic confidentiality: the worker receives the activations in clear.

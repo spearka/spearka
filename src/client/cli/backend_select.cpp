@@ -368,6 +368,14 @@ backend_select_choose(const Strv *argv, const struct backend_select_choose_opts 
 
 		if (sp_streq(provider, "anthropic"))
 			return choice("anthropic", model_from_argv(argv), false);
+
+		/*
+		 * Never the last choice instead. This one is neither in the menu
+		 * nor remembered: it does not serve interactive sessions.
+		 */
+
+		if (sp_streq(provider, "snr"))
+			return choice("snr", "", false);
 	}
 
 	if (argv->contains("--reds"))

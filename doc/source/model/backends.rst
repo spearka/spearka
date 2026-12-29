@@ -9,7 +9,7 @@ no provider and behaves identically whichever backend is selected. This page
 is the client side: which endpoint the client talks to, on which port, and
 what it sends. The server behind the endpoint is :ref:`model_serving`.
 
-Two providers are supported:
+Two providers serve sessions; a third is experimental:
 
 .. list-table::
    :header-rows: 1
@@ -21,6 +21,9 @@ Two providers are supported:
      - any OpenAI-compatible chat-completions endpoint (the default)
    * - ``anthropic``
      - the Anthropic API
+   * - ``snr``
+     - a remote SNR block worker, over SSH; one raw prompt at a time, not
+       interactive (:ref:`snr_backend`)
 
 The OpenAI-compatible path covers a locally served model, a model served on
 another machine, and hosted endpoints that speak the same protocol. What
@@ -305,7 +308,12 @@ so the chat never branches on which model is answering.
    core needs an OpenAI-compatible endpoint.  See `Authenticating against
    Anthropic`_ below.
 
-For the normative and general runtime, both produce a ``ModelTurn``
+``SnrBackend``
+   Experimental, selected with ``--provider snr``, in
+   ``src/client/models/snr_backend.cpp``.  It serves neither runtime: see
+   :ref:`snr_backend`.
+
+For the normative and general runtime, the first two produce a ``ModelTurn``
 (the coding core reads the OpenAI-compatible reply directly, with its
 ``finish_reason``, as a raw turn from ``complete_messages``):
 
@@ -411,6 +419,146 @@ https://github.com/anthropics/anthropic-cli/releases and put the binary on
 ``PATH``.  ``ant auth status`` shows which source is active — worth checking
 first when a profile appears to be ignored, since a stale exported
 ``ANTHROPIC_API_KEY`` silently outranks it.
+
+.. _snr_backend:
+
+The SNR backend
+***************
+
+``--provider snr`` generates text with the experimental SPEARKA Neural Runtime.
+The tokenizer, the embedding, the hyper-connections, the PLE and the output head
+run on this machine. The attention and the MoE run on a remote worker, reached
+over SSH. No inference server is involved: SPEARKA contacts none in this mode,
+and never uses one instead when SNR fails.
+
+It answers one raw prompt per run, through one command:
+
+.. code-block:: console
+
+   $ spearka-chat eval snr-turn --prompt-file prompt.txt --output-text answer.txt
+   SNR turn backend=snr_backend input_tokens=5 output_tokens=12 stop=max_tokens
+
+The answer goes to a new file of mode 0600. An existing file is never
+overwritten. The command prints counts and the stop reason, but no text.
+
+Configuration
+=============
+
+There is no default for a machine, a path or a limit. Set these variables in
+``~/.config/spearka/local.conf``, with ``export``. A missing or invalid one stops
+the command with its name, before any connection.
+
+.. list-table::
+   :header-rows: 1
+   :widths: 38 62
+
+   * - Variable
+     - Meaning
+   * - ``SPEARKA_SNR_HOST``
+     - ``USER@HOST`` of the worker; SSH uses your own keys and known hosts
+   * - ``SPEARKA_SNR_WORKER``
+     - absolute remote path of ``snr-block-server``
+   * - ``SPEARKA_SNR_SHARDS``
+     - absolute remote paths of the model shards, in order, separated by ``:``
+   * - ``SPEARKA_SNR_MEMORY_LIMIT``
+     - MiB the worker may use; it refuses to load more
+   * - ``SPEARKA_SNR_CLIENT``
+     - local ``snr-generate-client``
+   * - ``SPEARKA_SNR_CLIENT_PACKAGE``
+     - local package of the tokenizer and the embedding
+   * - ``SPEARKA_SNR_HEAD_PACKAGE``
+     - local package of the output head
+   * - ``SPEARKA_SNR_PLE_PACKAGE``
+     - local package of the PLE
+   * - ``SPEARKA_SNR_HC_DIR``
+     - local directory of the hyper-connection packages, ``0.gguf`` for block 0,
+       ``1.gguf`` for block 1, and so on
+   * - ``SPEARKA_SNR_BLOCKS``
+     - number of main blocks of the model, 2 to 40
+   * - ``SPEARKA_SNR_CONTEXT``
+     - tokens the worker can hold, prompt included, 1 to 4096; ``SPEARKA_CTX``
+       does not apply
+   * - ``SPEARKA_SNR_MAX_NEW_TOKENS``
+     - largest number of generated tokens, 1 to 4096
+   * - ``SPEARKA_SNR_SAMPLING``
+     - ``greedy``, the only value
+   * - ``SPEARKA_SNR_TIMEOUT``
+     - seconds allowed for one run (default 3600)
+   * - ``SPEARKA_SNR_TRANSPORT``
+     - another ``snr_ssh.py`` than the one of this checkout
+
+Local paths are absolute. The backend also needs ``python3`` and ``ssh``.
+
+A complete run
+==============
+
+``src/client/snr/README.md`` explains how to build ``snr-generate-client`` and to
+prepare the packages. With the worker and the shards in place on the remote
+host:
+
+.. code-block:: bash
+
+   # ~/.config/spearka/local.conf
+   export SPEARKA_SNR_HOST=user@worker.example
+   export SPEARKA_SNR_WORKER=/absolute/remote/snr-block-server
+   export SPEARKA_SNR_SHARDS=/models/m-00001-of-00002.gguf:/models/m-00002-of-00002.gguf
+   export SPEARKA_SNR_MEMORY_LIMIT=40000
+   export SPEARKA_SNR_CLIENT=/absolute/snr-generate-client
+   export SPEARKA_SNR_CLIENT_PACKAGE=/absolute/client.gguf
+   export SPEARKA_SNR_HEAD_PACKAGE=/absolute/head.gguf
+   export SPEARKA_SNR_PLE_PACKAGE=/absolute/ple.gguf
+   export SPEARKA_SNR_HC_DIR=/absolute/hc
+   export SPEARKA_SNR_BLOCKS=40
+   export SPEARKA_SNR_CONTEXT=64
+   export SPEARKA_SNR_MAX_NEW_TOKENS=12
+   export SPEARKA_SNR_SAMPLING=greedy
+
+.. code-block:: console
+
+   $ printf '%s' 'The capital of France is' > prompt.txt
+   $ client/spearka-chat.sh eval snr-turn --prompt-file prompt.txt --output-text answer.txt
+
+The launcher reads ``local.conf``. ``spearka-chat`` started directly takes the
+variables from the environment only.
+
+The same path without a remote host, on a mock ``ssh`` and a mock client, is the
+test of the backend:
+
+.. code-block:: console
+
+   $ ctest --test-dir build -R '^(client_test_(snr_backend|model_io)|shell_snr_launcher)$' \
+       --output-on-failure --no-tests=error
+
+What is not supported
+=====================
+
+A request the backend cannot honour is refused with the reason:
+
+- **Interactive sessions.** Their turns carry a system text and tools, so
+  ``spearka-chat --provider snr`` stops with status 1, before it opens a corpus
+  or starts a server. The backend picker does not list ``snr``.
+- **Chat template, system text, history and tools.** The prompt is used as it is:
+  one user text, of 1 to 65536 bytes.
+- **Streaming.** The text arrives in one piece, at the end.
+- **Other sampling.** ``SPEARKA_TEMP`` and ``SPEARKA_THINKING`` have no effect.
+- **``--model``.** The packages decide which model runs.
+- **CUDA.** The worker always runs on its CPU.
+
+A run cut by ``SPEARKA_SNR_MAX_NEW_TOKENS`` or by the context ends as
+``max_tokens``. Nothing is retried. Each run loads the weights on the worker again.
+
+.. warning::
+
+   The prompt, the token IDs and the logits stay on this machine, but the worker
+   receives the activations in clear, and could infer the text from them. Use
+   synthetic prompts only.
+
+The prompt and the answer pass through a private temporary directory (mode 0700,
+files of mode 0600), which is removed after a success, an error, a timeout,
+Ctrl-C, ``SIGTERM`` or a closed terminal (``SIGHUP``). If it cannot be removed,
+its path is printed on the error output. Killing SPEARKA with ``SIGKILL`` leaves
+it, as ``spearka-snr-*`` in the temporary directory, and does not stop the
+transport.
 
 Delegating a task to Claude Code
 ********************************

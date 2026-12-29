@@ -80,6 +80,20 @@ while [ $# -gt 0 ]; do
     shift
 done
 
+# ── SNR ──
+# Not an inference server: nothing below may be started for it, nor used in its
+# place. The program itself says what this provider can do.
+PROVIDER=""
+for ((i = 0; i < ${#ARGS[@]}; i++)); do
+    case "${ARGS[i]}" in
+        --provider)   PROVIDER="${ARGS[i+1]:-}" ;;
+        --provider=*) PROVIDER="${ARGS[i]#--provider=}" ;;
+    esac
+done
+if [ "$PROVIDER" = snr ]; then
+    exec "$CHAT" "${ARGS[@]}"
+fi
+
 # ── embedding endpoint ──
 # Retrieval and indexing compute their vectors on an OpenAI-compatible
 # /v1/embeddings endpoint. One named by SPEARKA_EMBED_URL or active-embed-url.conf

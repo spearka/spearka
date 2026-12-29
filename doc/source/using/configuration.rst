@@ -103,7 +103,10 @@ Endpoint and model
    * - ``--api-base`` · ``SPEARKA_API_BASE``
      - OpenAI-compatible endpoint URL
    * - ``--provider``
-     - ``openai-compatible`` (default) or ``anthropic``
+     - ``openai-compatible`` (default) or ``anthropic``; ``snr`` is experimental
+       and not interactive
+   * - ``SPEARKA_SNR_*``
+     - the worker, packages and limits of ``snr`` (:ref:`snr_backend`)
    * - ``--model``
      - model id
    * - ``--ctx`` · ``SPEARKA_CTX``
