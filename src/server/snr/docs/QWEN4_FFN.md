@@ -220,7 +220,9 @@ tensors, their types and the metadata.
 - The output has mode 0600, appears only when complete, and never replaces an existing
   file. An error leaves nothing. A killed export can leave `OUTPUT.tmp.*`: delete it.
 
-**Status: not yet run on the real shards.** The test uses synthetic shards of at most
+**Status: exported from the real shards** at commit `f490fb0f`: 11,542,705,600 bytes,
+SHA-256 `fa3e8d76109c60980b0e41bf8532cea73b588c61dd3dc182d757cc13e6450a42`, identical
+after the transfer to the laptop. This proves the copy, not the PLE computation. The test uses synthetic shards of at most
 about 1 MB. It compares the bytes and the metadata, loads and runs the package with the
 client code, and checks the refusals. `LLAMA` is a llama.cpp tree that implements
 `qwen4exp`, with its shared libraries in `build/bin`:
@@ -511,7 +513,9 @@ It prints the SHA-256 of both files, then the maximum absolute error, RMS,
 normalized error (L2 of the error over L2 of the reference) and reference peak, for
 the file, each row and each stream. Without a limit, it gives no verdict and exits
 with status 3. `--max-abs` and `--max-normalized` set limits, and need a `--reason`,
-which is printed. The normalized limit applies to each stream of each row.
+which is printed. The normalized limit applies to each stream of each row. It accepts
+1 to 16 rows. `--base REFERENCE_INPUT CANDIDATE_INPUT` also compares what a module added
+to its input streams, with its own limit, `--max-change`.
 
 There is no default limit. The recorded run met a limit of 0, but this does not
 justify a limit for other inputs, CPUs or backends:
@@ -529,6 +533,85 @@ justify a limit for other inputs, CPUs or backends:
 The reference and SNR share the GGUF weights and, at the same revision, the GGML
 kernels. Agreement shows that SNR builds the same graph and keeps the same state; it
 does not validate the kernels. It covers neither CUDA nor the other blocks.
+
+## PLE reference from the llama.cpp graph
+
+`snr-block-reference` has a second mode, for the n-gram memory (PLE) at the start of
+block 1. It captures the residual streams just before and just after `build_ple()`.
+
+**Status: run once, with exact agreement on the 16-token CPU test.** See the
+[recorded result](#observed-ple-result).
+
+```sh
+build-snr-reference/snr-block-reference \
+    --model /absolute/model-00001-of-00003.gguf \
+    --ple-before-f32 ple-before.f32 --ple-after-f32 ple-after.f32 --threads 4
+```
+
+- The input is the 16 synthetic tokens of `src/include/common/snr/ple_fixture.h`,
+  compiled into this program and into the client's `snr-ple-verify`. No token ID is
+  sent or read from a file. A model with another PLE EOS token is refused.
+- **The entries are real tokens, not embeddings.** libllama stores their IDs in its
+  cells, from which the graph hashes each n-gram. With embeddings, as in the block-0
+  mode, it would hash a placeholder.
+- The tokens are decoded one by one in one context, which keeps the token and the
+  convolution history. The sequence repeats a trigram, has isolated and doubled EOS, and
+  is longer than the 9 past positions that the convolution reads.
+- The input of the module is `l_last-0`. **Its output has no stable name in the
+  graph**: it is recognized by its operands,
+  `l_last-0 + (ple_gated_value-1 + ple_conv_out-1)`. Each tensor must appear exactly
+  once per decode, with the checks of the block-0 mode.
+- Each output is 16 x 4 x 2048 FP32 values, 524,288 bytes, in the block-0 layout. The
+  files are new, of mode 0600, and appear only after every decode succeeded.
+- As in the block-0 mode, everything runs on the CPU and the whole model is read.
+
+The [client README](../../../client/snr/README.md#real-weight-validation-snr-ple-verify)
+gives the whole procedure and the comparison.
+
+### Observed PLE result
+
+Distributed block 0, then the PLE stage on the laptop, give exactly the streams of the
+original llama.cpp graph before and after the module, for the 16 fixture tokens.
+
+| Side | Setup |
+|---|---|
+| Candidate | Block 0 split between the laptop CPU and the REDS worker, CPU backend, over one SSH connection; then `snr-ple-verify` on the laptop CPU, with the private package exported at `f490fb0f` (11,542,705,600 bytes) |
+| Reference | `snr-block-reference` on REDS, llama.cpp revision `489b7443`, CPU, 4 threads, real token inputs; invocation `131031a6493440b1a191bc9967288ad0`, result `success`, exit status 0 |
+
+The model is Qwen4-35B-A3B in Q8_0, with its real weights. The token IDs are compiled
+into the program on each side; none is sent over SNBK.
+
+| Streams, 16 x 4 x 2048 FP32, 524,288 bytes | SHA-256, reference and candidate |
+|---|---|
+| Before the PLE | `6f6e51bed56711156d8b069e32a8c7ca7bae44a867c3d9a2f6289da2e435bab2` |
+| After the PLE | `a27526fc5830ba7c87e5416386c1be623aef4a7099614513d89789e78e287584` |
+
+- `cmp` exited with status 0 for both pairs.
+- `compare_block.py`, with `--max-abs 0` and `--max-change 0`, gave `WITHIN_LIMITS`:
+  maximum absolute error 0, RMS 0, no differing value, `worst_change_normalized` 0.
+- The targeted builds of `snr-ple-verify`, `snr-ple-test` and `snr-block-reference`
+  succeeded. CTest `snr_ple`: 1/1 passed, 0.02 s.
+
+Timing of the candidate, for one cold run of 16 tokens:
+
+| Step | Time |
+|---|---|
+| Block 0, per token | p50 21.3744 ms, p95 23.9587 ms |
+| Block 0, 16 tokens | 345.401 ms |
+| SNBK hello, separate | 576.914 ms |
+| PLE on the laptop, 16 tokens, 9-position history | 51.061 ms |
+
+Block 0 sent 262,912 bytes and received as many, SNBK framing included.
+
+Limits of this result:
+
+- **One cold run of one 16-token sequence, on CPU.** It is not a general benchmark, and
+  guarantees nothing for other inputs or CPUs. CUDA was not tested.
+- Only block 0 and the PLE at the start of block 1 are covered: neither the rest of
+  block 1 nor the logits were validated.
+- Both sides share the weights and the GGML kernels, which are therefore not validated.
+- This is no guarantee of confidentiality: the token IDs are not sent, but the worker
+  receives activations, from which text might be inferred.
 
 ## Observed laptop–REDS dataflow, 2026-12-28
 

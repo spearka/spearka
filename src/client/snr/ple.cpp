@@ -372,6 +372,11 @@ int64_t PleStage::history(void) const
 	return (kernel - 1) * ngram;
 }
 
+int32_t PleStage::eos_token(void) const
+{
+	return eos;
+}
+
 void PleStage::reset(SequenceState *state) const
 {
 	state->previous.assign(static_cast<size_t>(ngram - 1), -1);

@@ -124,6 +124,10 @@ public:
 
 	int64_t history(void) const;
 
+	/** @brief Gives the token that hides the ones before it from the hash. */
+
+	int32_t eos_token(void) const;
+
 	/** @brief Starts a new sequence at position 0. */
 
 	void reset(SequenceState *state) const;

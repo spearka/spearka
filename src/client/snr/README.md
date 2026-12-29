@@ -14,6 +14,7 @@ inference adapter: no program here generates text. Worker, tests and architectur
 | `snrhc`, `snr-hc-test` | [Hyper-connections](#hyper-connections-snrhc) of one block: library and its test | Synthetic | On request, with `SNR_TOKENIZER_ROOT`; the test only in a standalone client build |
 | `snr-hc-verify` | [Checks `snrhc` on real weights](#real-weight-verification-snr-hc-verify) | Private weight package and local FP32 rows | On request, with `SNR_TOKENIZER_ROOT` |
 | `snr_ple`, `snr-ple-test` | [N-gram hash embedding](#n-gram-hash-embedding-snr_ple) of block 1: library and its test | Synthetic | On request, with `SNR_TOKENIZER_ROOT`; the test only in a standalone client build |
+| `snr-ple-verify` | [Runs `snr_ple` on real weights](#real-weight-validation-snr-ple-verify), for a comparison with the llama.cpp graph | Private packages and the output of `snr-block-client` | On request, with `SNR_TOKENIZER_ROOT` |
 | `snr-block-client` | [Block 0](#block-0-client-snr-block-client): local hyper-connections, remote attention and MoE | Private weight package and local FP32 rows | On request, with `SNR_TOKENIZER_ROOT` |
 
 `snr_ssh.py` connects a client to its remote worker over one SSH session: `snr-ffn-client` and
@@ -196,7 +197,7 @@ or below 1, it is not. `library_ms` is one call without warm-up, graph construct
 
 ## N-gram hash embedding (snr_ple)
 
-`snr_ple` is a static library; no program uses it yet. `src/include/client/snr/ple.h` gives the PLE
+`snr_ple` is a static library, used by `snr-ple-verify` only. `src/include/client/snr/ple.h` gives the PLE
 module, which the reference applies to the residual streams before the hyper-connections of block 1.
 It follows `set_input()`, `build_inp_ple()` and `build_ple()` of `qwen4exp.cpp`, on the local CPU and
 with the GGML of `SNR_TOKENIZER_ROOT`.
@@ -249,6 +250,57 @@ within 2e-5 plus the effect of an uncertain BF16 rounding. It uses F32 weights, 
 BF16 ones, in one run, in chunks and token by token. It also checks the refusal of invalid metadata,
 tensors, truncated files, inputs and states. It covers neither the real weights nor a comparison with
 a run of the original graph.
+
+### Real-weight validation (snr-ple-verify)
+
+**Status: run once on real weights, with exact agreement on 16 tokens, on CPU.** Both comparisons of
+step 5 met a limit of 0. Figures and limits are in the
+[recorded result](../../server/snr/docs/QWEN4_FFN.md#observed-ple-result).
+
+The program runs `PleStage` on the real package, with the 16 synthetic tokens of
+`src/include/common/snr/ple_fixture.h`. It opens no connection. The expected streams come from the
+unmodified llama.cpp graph, which decodes the same tokens: see the
+[PLE reference](../../server/snr/docs/QWEN4_FFN.md#ple-reference-from-the-llamacpp-graph).
+
+```bash
+cmake --build build-snr-ple --target snr-ple-verify
+
+# 1. laptop: embeddings of the fixture tokens, from the client package
+build-snr-ple/snr-ple-verify embed client.gguf ple-rows.f32
+
+# 2. operator: distributed block 0 on these rows, over SSH; other options as for snr-block-client
+python3 src/client/snr/snr_ssh.py --mode block ... --hc-package hc.gguf \
+    --input-f32 ple-rows.f32 --output-f32 block0.f32
+
+# 3. laptop: the PLE stage on the real package
+build-snr-ple/snr-ple-verify run ple.gguf block0.f32 ple-out.f32
+
+# 4. where the shards are: the reference, then copy its two files back
+build-snr-reference/snr-block-reference --model /absolute/model-00001-of-00003.gguf \
+    --ple-before-f32 ple-before.f32 --ple-after-f32 ple-after.f32 --threads 4
+
+# 5. laptop: the streams before the module, then after it
+python3 src/server/snr/reference/compare_block.py --max-abs 0 \
+    --reason 'same GGML revision and kernels' ple-before.f32 block0.f32
+python3 src/server/snr/reference/compare_block.py --max-abs 0 --max-change 0 \
+    --reason 'same GGML revision and kernels' --base ple-before.f32 block0.f32 \
+    ple-after.f32 ple-out.f32
+```
+
+- `run` maps the package and reads 16 table rows per token, never the whole table. It processes one
+  token at a time, as the reference does, because GGML can use other kernels for several tokens.
+- The input must hold exactly the 16 fixture tokens, 524,288 bytes. A package with another EOS token
+  is refused. The outputs are new files of mode 0600.
+- Step 5 needs both comparisons. The first covers the embeddings and block 0, the second the PLE.
+  `--max-change` applies to what the module adds, which a large residual could otherwise hide.
+- If the first comparison is not exact, run step 3 on `ple-before.f32` instead of `block0.f32`, and
+  give `--base ple-before.f32 ple-before.f32`: the PLE is then tested alone, on the reference input.
+- The limit is 0 because both sides run the same GGML CPU kernels. The recorded run met it. Two different
+  CPUs may differ: explain a failure, and derive any other limit as described for
+  [the comparison](../../server/snr/docs/QWEN4_FFN.md#comparison), not from the observed error.
+- Agreement shows that the hash, the histories and the graph are the same for these tokens. It does
+  not validate the GGML kernels, other tokens, image positions, runs of several tokens, the rest of
+  block 1, the logits or CUDA.
 
 ## Block-0 client (snr-block-client)
 

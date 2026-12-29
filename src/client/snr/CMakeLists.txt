@@ -82,6 +82,14 @@ if(SNR_TOKENIZER_ROOT)
   target_link_libraries(snr_ple PUBLIC snrffnprotocol ${SNR_TOKENIZER_GGML_CPU_LIBRARY}
     ${SNR_TOKENIZER_GGML_LIBRARY})
 
+  # It needs private packages, so it is not registered as a test.
+  add_executable(snr-ple-verify EXCLUDE_FROM_ALL ple_verify.cpp)
+  target_compile_options(snr-ple-verify PRIVATE -Wall -Wextra)
+  target_link_options(snr-ple-verify PRIVATE -Wl,--disable-new-dtags)
+  set_target_properties(snr-ple-verify PROPERTIES
+    BUILD_RPATH "${SNR_TOKENIZER_ROOT}/build/bin")
+  target_link_libraries(snr-ple-verify PRIVATE snr_ple)
+
   # Built on request only, like the block-0 worker it talks to.
   add_executable(snr-block-client EXCLUDE_FROM_ALL block_client.cpp)
   target_compile_options(snr-block-client PRIVATE -Wall -Wextra)
