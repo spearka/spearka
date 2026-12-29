@@ -36,3 +36,23 @@ set_target_properties(snr-block-reference PROPERTIES
   BUILD_RPATH "${SNR_TOKENIZER_ROOT}/build/bin")
 target_link_libraries(snr-block-reference PRIVATE snrffnprotocol
   ${SNR_REFERENCE_LLAMA} ${SNR_REFERENCE_GGML_BASE})
+
+# Greedy generation with the original model. It shares only the generation loop with the client.
+add_executable(snr-generate-reference EXCLUDE_FROM_ALL generate_reference.cpp)
+target_compile_features(snr-generate-reference PRIVATE cxx_std_20)
+target_compile_options(snr-generate-reference PRIVATE -Wall -Wextra)
+target_include_directories(snr-generate-reference SYSTEM PRIVATE
+  "${SNR_TOKENIZER_ROOT}/include" "${SNR_TOKENIZER_ROOT}/ggml/include")
+target_link_options(snr-generate-reference PRIVATE -Wl,--disable-new-dtags)
+set_target_properties(snr-generate-reference PROPERTIES
+  BUILD_RPATH "${SNR_TOKENIZER_ROOT}/build/bin")
+target_link_libraries(snr-generate-reference PRIVATE snrgeneration
+  ${SNR_REFERENCE_LLAMA} ${SNR_REFERENCE_GGML_BASE})
+
+# The refused options only: a real run needs the model.
+enable_testing()
+find_package(Python3 COMPONENTS Interpreter REQUIRED)
+add_test(NAME snr_generate_reference COMMAND "${Python3_EXECUTABLE}"
+  "${CMAKE_CURRENT_SOURCE_DIR}/tests/generate_reference_test.py"
+  "$<TARGET_FILE:snr-generate-reference>")
+set_tests_properties(snr_generate_reference PROPERTIES TIMEOUT 60)

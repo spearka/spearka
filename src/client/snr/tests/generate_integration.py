@@ -1,0 +1,566 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: Apache-2.0
+# Copyright (c) 2026 REDS Institute (HEIG-VD), Author: daniel.rossier@heig-vd.ch
+"""Local check of snr-generate-client, snr_ssh.py and compare_generation.py with a mock worker.
+
+The model is synthetic: two blocks and 16 tokens. The mock worker reads each token back from the
+first request, so it checks that a chosen token is really decoded next, and it decides which logit
+is the largest. No network, no GPU, no real worker or weights: this says nothing about the text
+that the real model gives.
+"""
+
+import array
+import json
+import math
+import os
+import shlex
+import shutil
+import socket
+import stat
+import struct
+import subprocess
+import sys
+import tempfile
+
+import block_integration as block
+from block_integration import (ATTENTION, F32, HELLO, HIDDEN, HOST, INT32, MAGIC, MOE,
+			       PREFIX_VERSION, Q8_0, RANK, RESPONSE, SHARD, STRING, TIMEOUT,
+			       WIDTH, WIRE_ROW, WORKER, require)
+
+BLOCKS = 2
+LETTERS = "abcdefghijklmn"
+PLE_EOS, EOS = 14, 15
+VOCABULARY = [*LETTERS, "<|endoftext|>", "<|im_end|>"]
+NORMAL, CONTROL = 1, 3
+
+# The other GGUF value types are in block_integration.
+
+BOOL, ARRAY = 7, 9
+
+# A logit is half of the normalized residual value of its column.
+
+PEAK = 1000.0
+PROMPT = b"abca"
+PROMPT_TOKENS = [0, 1, 2, 0]
+
+# The choice of a prefill row must be ignored: no expected text holds this token.
+
+IGNORED = [9]
+PREFILL = [IGNORED] * (len(PROMPT_TOKENS) - 1)
+
+
+# Packages
+
+def text_field(key, text):
+	"""Encode a string field."""
+	return block.string(key) + struct.pack("<I", STRING) + block.string(text)
+
+
+def texts_field(key, texts):
+	"""Encode an array of strings."""
+	return block.string(key) + struct.pack("<IIQ", ARRAY, STRING, len(texts)) + \
+	       b"".join(map(block.string, texts))
+
+
+def write_client(path):
+	"""Write a client package. The embedding of token t is 1 everywhere, but -1 in column t."""
+	rows = bytearray()
+	for token in range(len(VOCABULARY)):
+		values = [64] * HIDDEN
+		values[token] = -64
+
+		# A Q8_0 block is an FP16 scale, here 1/64, and 32 integers.
+
+		for start in range(0, HIDDEN, 32):
+			rows += struct.pack("<e32b", 1 / 64, *values[start:start + 32])
+
+	kinds = [NORMAL] * len(LETTERS) + [CONTROL] * 2
+	block.write_gguf(path, [
+		("snr.client_package.version", 1), ("qwen4exp.block_count", BLOCKS),
+		("qwen4exp.ple.eos_token_id", PLE_EOS), ("tokenizer.ggml.eos_token_id", EOS),
+	], [("tokenizer.ggml.token_type", INT32, kinds)],
+		[("token_embd.weight", (HIDDEN, len(VOCABULARY)), Q8_0, bytes(rows))],
+		[text_field("tokenizer.ggml.model", "gpt2"), text_field("tokenizer.ggml.pre", "qwen35"),
+		 texts_field("tokenizer.ggml.tokens", VOCABULARY),
+		 texts_field("tokenizer.ggml.merges", ["x y"])])
+
+
+def write_head(path, vocabulary=len(VOCABULARY)):
+	"""Write a head package: gates of 0.5, and logit t read from column t."""
+	projection = [0.0] * (HIDDEN * vocabulary)
+	for token in range(vocabulary):
+		projection[token * HIDDEN + token] = 1.0
+	zeros = block.packed([0.0] * (WIDTH * RANK))
+	block.write_gguf(path, [
+		("snr.head_package.version", 1), ("snr.head_package.vocabulary", vocabulary),
+		("qwen4exp.hyper_connection.low_rank", RANK),
+	], [], [
+		("output_hc_norm.weight", (WIDTH,), F32, block.packed([1.0] * WIDTH)),
+		("output_hc_down.weight", (WIDTH, RANK), F32, zeros),
+		("output_hc_up.weight", (RANK, WIDTH), F32, zeros),
+		("output.weight", (HIDDEN, vocabulary), F32, block.packed(projection)),
+	], [block.string("snr.head_package.tied") + struct.pack("<I?", BOOL, False)])
+
+
+# Mock worker
+
+class Worker:
+	"""A worker of two blocks that makes the logits of a plan.
+
+	The plan gives, for each position, the columns that share the largest logit.
+	"""
+
+	def __init__(self, plan, context, fault=None, faulty=0):
+		self.plan = plan
+		self.context = context
+		self.fault = fault
+		self.faulty = faulty
+		self.requests = 0
+		self.tokens = []
+		self.streams = []
+
+	def expected_place(self):
+		"""Return the operation, the layer and the position of the next request."""
+		if not self.requests:
+			return HELLO, 0, 0
+		position, step = divmod(self.requests - 1, 2 * BLOCKS)
+		return (ATTENTION, MOE)[step % 2], step // 2, position
+
+	def read_token(self, row):
+		"""Find the token in the first request of its position, and derive its next streams."""
+		values = [value / (1.25 * (1 + h % 3)) for h, value in enumerate(row)]
+		token = values.index(min(values))
+		wanted = [-1.0 if h == token else 1.0 for h in range(HIDDEN)]
+		require(token < len(VOCABULARY) and
+			all(abs(a - b) < 1e-5 for a, b in zip(values, wanted)), "not an embedding")
+		self.tokens.append(token)
+
+		# The PLE adds this before block 1. It depends on the previous token too.
+
+		added = block.ple_rows(PLE_EOS, self.tokens)[-1] + 1
+		self.streams = [value + added * block.sign(h) for h, value in enumerate(wanted)]
+
+	def check_mixed(self, row, gain, period):
+		"""Check a request of block 1 against the streams, all equal."""
+		rms = math.sqrt(math.fsum(value * value for value in self.streams) / HIDDEN)
+		require(all(abs(got - gain * (1 + h % period) * value / rms) < 1e-4
+			    for h, (got, value) in enumerate(zip(row, self.streams))),
+			f"wrong request of block 1 at position {len(self.tokens) - 1}")
+
+	def answer(self, operation, layer, position, body):
+		"""Check the body of a request and return that of its answer."""
+		if operation == HELLO:
+			return block.capabilities(PREFIX_VERSION, BLOCKS, self.context)
+		row = WIRE_ROW.unpack(body)
+		result = [0.0] * HIDDEN
+		if layer == 0 and operation == ATTENTION:
+			self.read_token(row)
+		elif layer == 1 and operation == ATTENTION:
+			self.check_mixed(row, 1.25, 3)
+		elif layer == 1:
+			self.check_mixed(row, 1.875, 5)
+			require(position < len(self.plan), "a token was decoded after the stop")
+			result = [(PEAK if h in self.plan[position] else 0.0) - value
+				  for h, value in enumerate(self.streams)]
+		return WIRE_ROW.pack(*result)
+
+	def serve(self, peer):
+		"""Answer on the only connection until the client ends it, or until the fault."""
+		header = block.HEADERS[PREFIX_VERSION]
+		while True:
+			data = block.receive(peer, header.size, allow_eof=True)
+			if data is None:
+				return
+			operation, layer, position = self.expected_place()
+			size = 0 if operation == HELLO else WIRE_ROW.size
+			require(header.unpack(data) == (MAGIC, PREFIX_VERSION, operation, size,
+							self.requests + 1, layer, position),
+				f"wrong header of request {self.requests + 1}")
+			body = block.receive(peer, size)
+			self.requests += 1
+			result = self.answer(operation, layer, position, body)
+			if self.requests == self.faulty:
+				if self.fault == "disconnect":
+					return
+				result = struct.pack(">f", math.nan) + result[4:]
+			peer.sendall(header.pack(MAGIC, PREFIX_VERSION, operation | RESPONSE, len(result),
+						 self.requests, layer, position) + result)
+
+
+def fake_ssh(log, status, plan, arguments):
+	"""Stand in for ssh: record the arguments, serve the socket, exit with the status."""
+	with open(log, "w", encoding="utf-8") as file:
+		json.dump(arguments, file)
+	command = shlex.split(arguments[-1])
+	worker = Worker(json.loads(plan), int(command[command.index("--context") + 1]))
+	with socket.socket(fileno=os.dup(0)) as peer:
+		peer.settimeout(TIMEOUT)
+		worker.serve(peer)
+	return int(status)
+
+
+# Checks
+
+class Case:
+	"""A prompt, the limits, the plan of the worker and the result to expect."""
+
+	def __init__(self, plan, chosen, stop, **limits):
+		self.plan = plan
+		self.chosen = chosen
+		self.stop = stop
+		self.context = limits.get("context", 16)
+		self.maximum = limits.get("maximum", 3)
+		self.prompt = limits.get("prompt", PROMPT)
+		self.tokens = limits.get("tokens", PROMPT_TOKENS)
+		self.special = limits.get("special", False)
+
+	def text(self):
+		"""Return the generated text, without the control tokens."""
+		return "".join(LETTERS[token] for token in self.chosen if token < len(LETTERS))
+
+	def token_file(self):
+		"""Return the content of the token file."""
+		return "".join([*(f"prompt {token}\n" for token in self.tokens),
+				*(f"generated {token}\n" for token in self.chosen),
+				f"stop {self.stop}\n"])
+
+
+# Three tokens after the prompt. The last one is not decoded.
+
+SIMPLE = Case([*PREFILL, [3], [4], [5]], [3, 4, 5], "max_tokens")
+
+
+class Checker:
+	"""The synthetic model and the checks that use it."""
+
+	def __init__(self, client, wrapper, comparator, directory):
+		self.client = os.path.abspath(client)
+		self.wrapper = os.path.abspath(wrapper)
+		self.comparator = os.path.abspath(comparator)
+		self.directory = directory
+		self.prompt = os.path.join(directory, "prompt.txt")
+		self.log = os.path.join(directory, "ssh.json")
+		self.bin = os.path.join(directory, "bin")
+		self.results = os.path.join(directory, "results")
+		self.outputs = {name: os.path.join(self.results, name)
+				for name in ("text", "tokens", "logits")}
+		self.files = {name: os.path.join(directory, name + ".gguf")
+			      for name in ("client", "head", "ple", "hc0", "hc1", "hc2")}
+		os.mkdir(self.bin)
+		os.mkdir(self.results)
+
+		write_client(self.files["client"])
+		write_head(self.files["head"])
+		block.write_ple(self.files["ple"], PLE_EOS)
+		for layer in range(BLOCKS + 1):
+			block.write_package(self.files[f"hc{layer}"], layer,
+					    (block.EQUAL_SCATTER, block.EQUAL_SCATTER))
+
+	def write_prompt(self, data):
+		"""Replace the prompt file."""
+		with open(self.prompt, "wb") as file:
+			file.write(data)
+
+	def model_options(self, packages=BLOCKS, **replaced):
+		"""Return the options of the local packages, with other files for some of them."""
+		files = {**self.files, **replaced}
+		options = ["--client-package", files["client"], "--ple-package", files["ple"],
+			   "--head-package", files["head"]]
+		for layer in range(packages):
+			options += ["--hc-package", files[f"hc{layer}"]]
+		return options
+
+	def run_options(self, case, sampling=("--sampling", "greedy")):
+		"""Write the prompt and return the options of a generation."""
+		self.write_prompt(case.prompt)
+		options = ["--prompt-file", self.prompt, *sampling, "--context", str(case.context),
+			   "--max-new-tokens", str(case.maximum)]
+		for name, path in self.outputs.items():
+			options += ["--output-" + name, path]
+		return options + ["--parse-special"] * case.special
+
+	def run_client(self, worker, options):
+		"""Run the client with a worker; return its status and its stderr."""
+		ours, theirs = socket.socketpair()
+		with ours, theirs, tempfile.TemporaryFile() as errors:
+			process = subprocess.Popen([self.client, "--stdio", *options],
+						   stdin=theirs, stdout=theirs, stderr=errors)
+			try:
+				theirs.close()
+				ours.settimeout(TIMEOUT)
+				worker.serve(ours)
+				ours.close()
+				status = process.wait(timeout=TIMEOUT)
+			finally:
+				if process.poll() is None:
+					process.kill()
+					process.wait()
+			errors.seek(0)
+			return status, errors.read().decode("utf-8", "replace")
+
+	def clear(self):
+		"""Remove the outputs."""
+		for path in self.outputs.values():
+			os.unlink(path)
+
+	def read(self, name):
+		"""Return the content of an output."""
+		with open(self.outputs[name], "rb") as file:
+			return file.read()
+
+	def check_logits(self, case):
+		"""Check one row for each decoded position, prompt included."""
+		values = array.array("f")
+		values.frombytes(self.read("logits"))
+		require(len(values) == len(case.plan) * len(VOCABULARY), f"{len(values)} logits")
+		for position, columns in enumerate(case.plan):
+			row = values[position * len(VOCABULARY):(position + 1) * len(VOCABULARY)]
+			peak = 0.5 * math.sqrt(HIDDEN / len(columns))
+			require(all(abs(value - (peak if token in columns else 0.0)) < 1e-3
+				    for token, value in enumerate(row)), f"wrong logits at {position}")
+
+	def check_published(self, case, errors):
+		"""Check the three outputs and the report, which holds no prompt."""
+		require(sorted(os.listdir(self.results)) == sorted(self.outputs),
+			f"wrong output files: {os.listdir(self.results)}")
+		for path in self.outputs.values():
+			mode = stat.S_IMODE(os.stat(path).st_mode)
+			require(mode == 0o600, f"output mode {mode:o}")
+		require(self.read("text").decode("ascii") == case.text(), "wrong text")
+		require(self.read("tokens").decode("ascii") == case.token_file(), "wrong token file")
+		self.check_logits(case)
+
+		report = (f"SNR generation prompt_tokens={len(case.tokens)} "
+			  f"generated_tokens={len(case.chosen)} stop={case.stop} "
+			  f"positions={len(case.plan)} vocabulary={len(VOCABULARY)} ")
+		require(report in errors, f"missing report: {errors}")
+		require(case.prompt.decode("ascii") not in errors, "the prompt is in the log")
+
+	def check_generation(self):
+		"""Check the stop conditions, the tie and the control tokens of the prompt."""
+		special = b"a<|im_end|>b"
+		for name, case in (
+				("max_tokens", SIMPLE),
+				("eos", Case([*PREFILL, [3], [EOS]], [3, EOS], "eog")),
+				("other eog", Case([*PREFILL, [PLE_EOS]], [PLE_EOS], "eog")),
+				("eog first", Case([*PREFILL, [EOS]], [EOS], "eog", maximum=1)),
+				("context", Case([*PREFILL, [3], [4]], [3, 4], "context", context=5,
+						 maximum=10)),
+				("full prompt", Case([*PREFILL, [3]], [3], "context", context=4)),
+				("tie", Case([*PREFILL, [3, 6]], [3], "max_tokens", maximum=1)),
+				("plain text", Case([IGNORED] * 6 + [[2]], [2], "max_tokens", maximum=1,
+						    prompt=special, tokens=[0, 8, 12, 4, 13, 3, 1])),
+				("special", Case([IGNORED] * 2 + [[2]], [2], "max_tokens", maximum=1,
+						 prompt=special, tokens=[0, EOS, 1], special=True))):
+			worker = Worker(case.plan, case.context)
+			status, errors = self.run_client(worker, [*self.model_options(),
+								  *self.run_options(case)])
+			require(status == 0, f"{name}: client exited with {status}: {errors}")
+			require(worker.tokens == [*case.tokens, *case.chosen[:-1]],
+				f"{name}: wrong decoded tokens")
+			require(worker.requests == 1 + 2 * BLOCKS * len(case.plan),
+				f"{name}: {worker.requests} requests")
+			self.check_published(case, errors)
+			self.clear()
+
+	def check_refused(self, name, result, reason):
+		"""Check an ordinary error exit, for the right reason and without any file."""
+		status, errors = result
+		require(status == 1, f"{name}: status {status}: {errors}")
+		require("SNR: " in errors and reason in errors, f"{name}: wrong reason: {errors}")
+		require(not os.listdir(self.results), f"{name}: a file was left")
+
+	def check_faults(self):
+		"""Check that a failed worker leaves no output, in the prefill or later."""
+		options = [*self.model_options(), *self.run_options(SIMPLE)]
+		for fault, faulty, reason in (("disconnect", 1, "closed the connection"),
+					      ("disconnect", 6, "closed the connection"),
+					      ("nan", 9, "non-finite"),
+					      ("disconnect", 20, "closed the connection"),
+					      ("nan", 25, "non-finite")):
+			worker = Worker(SIMPLE.plan, SIMPLE.context, fault, faulty)
+			self.check_refused(f"{fault}@{faulty}", self.run_client(worker, options), reason)
+			require(worker.requests == faulty, f"{fault}@{faulty}: another request was sent")
+
+	def check_refusals(self):
+		"""Check that a wrong local input is refused before the first frame."""
+		other_ple = os.path.join(self.directory, "other-ple.gguf")
+		other_head = os.path.join(self.directory, "other-head.gguf")
+		block.write_ple(other_ple, PLE_EOS - 1)
+		write_head(other_head, len(VOCABULARY) - 1)
+
+		def prompt(data, context=16):
+			return Case([], [], "", prompt=data, context=context)
+
+		model = self.model_options()
+		for name, packages, case, sampling, reason in (
+				("empty prompt", model, prompt(b""), None, "the prompt must be a file"),
+				("NUL", model, prompt(b"ab\0c"), None, "NUL byte"),
+				("not UTF-8", model, prompt(b"ab\xff"), None, ""),
+				("long prompt", model, prompt(PROMPT, 3), None, "the prompt has 4 tokens"),
+				("context", model, prompt(PROMPT, 4097), None, "outside permitted range"),
+				("no sampling", model, prompt(PROMPT), (), "are required"),
+				("random sampling", model, prompt(PROMPT), ("--sampling", "random"),
+				 "the only sampling mode is greedy"),
+				("missing package", self.model_options(1), prompt(PROMPT), None,
+				 "HC packages"),
+				("extra package", self.model_options(3), prompt(PROMPT), None,
+				 "not all the main blocks"),
+				("PLE of another model", self.model_options(ple=other_ple), prompt(PROMPT),
+				 None, "different EOS tokens"),
+				("head of another model", self.model_options(head=other_head),
+				 prompt(PROMPT), None, "different dimensions"),
+				("not a client package", self.model_options(client=self.files["head"]),
+				 prompt(PROMPT), None, "client")):
+			options = self.run_options(case) if sampling is None else \
+				  self.run_options(case, sampling)
+			worker = Worker([], case.context)
+			self.check_refused(name, self.run_client(worker, [*packages, *options]), reason)
+			require(not worker.requests, f"{name}: a request was sent")
+
+		# One existing output is enough to refuse the three of them.
+
+		with open(self.outputs["logits"], "xb") as file:
+			file.write(b"keep")
+		worker = Worker([], SIMPLE.context)
+		status, errors = self.run_client(worker, [*model, *self.run_options(SIMPLE)])
+		require(status == 1 and not worker.requests and "an output exists" in errors,
+			f"existing output: {status}: {errors}")
+		require(os.listdir(self.results) == ["logits"] and self.read("logits") == b"keep",
+			"existing output: the directory changed")
+		os.unlink(self.outputs["logits"])
+
+	def run_wrapper(self, ssh_status, arguments):
+		"""Run snr_ssh.py with the fake ssh first in PATH."""
+		if os.path.exists(self.log):
+			os.unlink(self.log)
+		command = [sys.executable, os.path.abspath(__file__), "--fake-ssh", self.log,
+			   str(ssh_status), json.dumps(SIMPLE.plan)]
+		path = os.path.join(self.bin, "ssh")
+		with open(path, "w", encoding="utf-8") as file:
+			file.write(f"#!/bin/sh\nexec {shlex.join(command)} \"$@\"\n")
+		os.chmod(path, 0o700)
+		return subprocess.run(
+			[sys.executable, self.wrapper, "--host", HOST, "--worker", WORKER,
+			 "--shard", SHARD, "--client", self.client, *arguments],
+			stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=TIMEOUT,
+			env={**os.environ, "PATH": self.bin + os.pathsep + os.environ.get("PATH", os.defpath)})
+
+	def check_wrapper(self):
+		"""Check that generate mode publishes only if both processes succeed."""
+		arguments = ["--mode", "generate", *self.model_options(), *self.run_options(SIMPLE)]
+		result = self.run_wrapper(0, arguments)
+		require(result.returncode == 0, f"wrapper: {result.returncode}: {result.stderr}")
+		self.check_published(SIMPLE, result.stderr)
+		self.clear()
+
+		# The remote command holds neither a local path nor a limit on the generated tokens.
+
+		with open(self.log, encoding="utf-8") as file:
+			ssh = json.load(file)
+		require(ssh[-2] == HOST and shlex.split(ssh[-1]) ==
+			[WORKER, "--backend", "cpu", "--blocks", str(BLOCKS), "--context", "16",
+			 "--shard", SHARD], f"wrong ssh command: {ssh}")
+
+		# The report proves that the client itself succeeded.
+
+		result = self.run_wrapper(3, arguments)
+		require(result.returncode == 3, f"failed worker: {result.returncode}: {result.stderr}")
+		require("SNR generation " in result.stderr, f"the client failed: {result.stderr}")
+		require(not os.listdir(self.results), "failed worker: a file was published or left")
+
+		for name, wrong in (
+				("blocks", [*arguments, "--blocks", "3"]),
+				("rounds", [*arguments, "--rounds", "1"]),
+				("sampling", ["--mode", "generate", *self.model_options(),
+					      *self.run_options(SIMPLE, ())]),
+				("other mode", arguments[2:]),
+				("same outputs", [*arguments, "--output-text", self.outputs["tokens"]])):
+			result = self.run_wrapper(0, wrong)
+			require(result.returncode == 2, f"{name}: {result.returncode}: {result.stderr}")
+			require(not os.path.exists(self.log), f"{name}: ssh was started")
+
+		with open(self.outputs["text"], "xb") as file:
+			file.write(b"keep")
+		result = self.run_wrapper(0, arguments)
+		require(result.returncode == 2 and not os.path.exists(self.log),
+			f"existing output: {result.returncode}: {result.stderr}")
+		require(os.listdir(self.results) == ["text"] and self.read("text") == b"keep",
+			"existing output: the directory changed")
+		os.unlink(self.outputs["text"])
+
+	def compare(self, name, wanted, *arguments):
+		"""Run the comparator and check its exit status."""
+		result = subprocess.run([sys.executable, self.comparator, *arguments],
+					stdin=subprocess.DEVNULL, capture_output=True, text=True,
+					timeout=TIMEOUT)
+		require(result.returncode == wanted, f"comparator, {name}: {result.returncode}: "
+			f"{result.stdout}{result.stderr}")
+
+	def check_comparator(self):
+		"""Compare the files of one run with exact and altered copies of them."""
+		status, errors = self.run_client(Worker(SIMPLE.plan, SIMPLE.context),
+						 [*self.model_options(), *self.run_options(SIMPLE)])
+		require(status == 0, f"client exited with {status}: {errors}")
+		tokens, logits = self.outputs["tokens"], self.outputs["logits"]
+		copies = {name: os.path.join(self.directory, "copy-" + name)
+			  for name in ("tokens", "logits", "other-tokens", "other-logits", "short-logits")}
+		shutil.copyfile(tokens, copies["tokens"])
+		shutil.copyfile(logits, copies["logits"])
+		with open(copies["other-tokens"], "w", encoding="ascii") as file:
+			file.write(SIMPLE.token_file().replace("generated 5", "generated 6"))
+		data = self.read("logits")
+		with open(copies["other-logits"], "wb") as file:
+			file.write(struct.pack("=f", 0.5) + data[4:])
+		with open(copies["short-logits"], "wb") as file:
+			file.write(data[:-4])
+
+		vocabulary = ("--vocabulary", str(len(VOCABULARY)))
+		limit = ("--max-abs", "0", "--reason", "same files")
+		self.compare("same tokens", 0, tokens, copies["tokens"])
+		self.compare("other token", 1, tokens, copies["other-tokens"])
+		self.compare("same file", 2, tokens, tokens)
+		self.compare("not a token file", 2, tokens, self.outputs["text"])
+		self.compare("same logits", 0, tokens, copies["tokens"],
+			     "--logits", logits, copies["logits"], *vocabulary, *limit)
+		self.compare("no limit", 3, tokens, copies["tokens"],
+			     "--logits", logits, copies["logits"], *vocabulary)
+		self.compare("other logits", 1, tokens, copies["tokens"],
+			     "--logits", logits, copies["other-logits"], *vocabulary, *limit)
+		self.compare("short logits", 2, tokens, copies["tokens"],
+			     "--logits", logits, copies["short-logits"], *vocabulary, *limit)
+		self.compare("tokens of other logits", 2, tokens, copies["other-tokens"],
+			     "--logits", logits, copies["logits"], *vocabulary, *limit)
+		self.clear()
+
+
+def main():
+	"""Run all checks; return 0 only if every one passes."""
+	if len(sys.argv) >= 5 and sys.argv[1] == "--fake-ssh":
+		return fake_ssh(*sys.argv[2:5], sys.argv[5:])
+	if len(sys.argv) != 4:
+		print(f"usage: {sys.argv[0]} SNR_GENERATE_CLIENT SNR_SSH_PY COMPARE_GENERATION_PY",
+		      file=sys.stderr)
+		return 2
+
+	# A permissive umask must not make the outputs readable by others.
+
+	os.umask(0)
+	try:
+		with tempfile.TemporaryDirectory(prefix="snr-generate-test-") as directory:
+			checker = Checker(*sys.argv[1:], directory)
+			for check in (checker.check_generation, checker.check_faults,
+				      checker.check_refusals, checker.check_wrapper,
+				      checker.check_comparator):
+				check()
+				print(f"{check.__name__}: ok", flush=True)
+	except (OSError, ValueError, subprocess.SubprocessError) as error:
+		print(f"FAIL: {error}", file=sys.stderr)
+		return 1
+
+	print("PASS: synthetic weights and mock worker only")
+	return 0
+
+
+if __name__ == "__main__":
+	sys.exit(main())

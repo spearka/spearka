@@ -847,7 +847,8 @@ Limits of this result:
 The head turns the residual streams after block 39 into logits. It runs on the client only: SNBK
 does not change, and no logit, token ID or text is sent.
 
-**Status: not compiled or run when this section was written.**
+**Status: run on the real weights at commit `ffcc7f1e`, with exact agreement of the logits on one
+16-token CPU test.** See the [recorded result](#observed-local-output-head-and-logits-2026-12-29).
 
 It follows the end of the graph in `qwen4exp.cpp`, revision `489b7443`. For the 4 streams `x` of one
 token:
@@ -922,6 +923,57 @@ means that no limit was given. With a limit, every row must also have the same i
   If it is not, the graph or the setup differs: do not raise the limit.
 - **An error below half the margin cannot change the index** of that row. This is what greedy
   decoding needs, but it is not a proof that the graph is right.
+
+## Greedy generation reference
+
+`snr-generate-reference` generates text with the original model in libllama. It gives the expected
+output of [`snr-generate-client`](../../../client/snr/README.md#greedy-generation-snr-generate-client).
+
+**Status: neither compiled nor run when this section was written.** No generated token has been
+compared on the real weights.
+
+```sh
+cmake -S src/server/snr/reference -B build-snr-reference \
+    -DSNR_TOKENIZER_ROOT=/path/to/pinned/llama.cpp
+cmake --build build-snr-reference --target snr-generate-reference
+ctest --test-dir build-snr-reference -R '^snr_generate_reference$' --output-on-failure --no-tests=error
+
+build-snr-reference/snr-generate-reference --model /absolute/model-00001-of-00003.gguf \
+    --prompt-file prompt.txt --sampling greedy --max-new-tokens 16 --context 64 \
+    --output-text reference.txt --output-tokens reference.tokens \
+    --output-logits reference-logits.f32 --threads 2
+```
+
+- The tokenizer, the graph and the logits are those of libllama, without a callback. The program
+  decodes one token at a time, prompt included, as the client does. It uses `llama_process()` with the
+  type `DECODE`: in the pinned revision, `llama_decode()` is deprecated.
+- **It shares the generation loop with the client**: options, choice of the largest logit, stop
+  conditions and file formats. An error there would not show in a comparison. `snr_generation` tests
+  that code alone.
+- Use synthetic prompts only: this program needs the prompt where the shards are.
+- The CTest covers refused command lines only. A real run needs the model.
+
+### Comparison of two generations
+
+```sh
+python3 src/server/snr/reference/compare_generation.py reference.tokens client.tokens \
+    --logits reference-logits.f32 client-logits.f32 \
+    --max-abs 0 --reason 'same GGML revision, kernels, threads and row shape'
+```
+
+It compares the prompt tokens, the generated tokens and the stop reasons, then the logits of each
+position that decoded the same tokens on both sides. It also checks that each row of logits gives the
+token chosen from it. No token ID is printed.
+
+| Status | Meaning |
+|---|---|
+| 0 | Same tokens and stop reason; logits, if given, within the limit |
+| 1 | Another token or stop reason, or logits outside the limit |
+| 2 | Invalid file or option |
+| 3 | Same tokens, but logits given without a limit |
+
+If the tokens differ, the last row compared is the one that made the first different choice. Its margin
+and its error tell whether a small numerical difference can explain it.
 
 ## Observed laptop–REDS dataflow, 2026-12-28
 
@@ -1198,7 +1250,51 @@ Limits of this result:
 - **The QSA selection did not drop any token**, as for four blocks: pruning needs more than
   2,051 tokens, and remains untested on the real model.
 - The streams after block 39 are not logits: this run covers neither the
-  [output head](#output-head) nor the generation of text.
+  [output head](#output-head) nor the generation of text. The head was
+  [run later](#observed-local-output-head-and-logits-2026-12-29).
+- Both sides share the weights and the GGML kernels, which are therefore not validated.
+- This is not cryptographic confidentiality: the worker receives the activations in
+  clear.
+
+## Observed local output head and logits, 2026-12-29
+
+The 40 main blocks split between the laptop and REDS, then the output head on the laptop, give
+exactly the logits of the original llama.cpp for the 16 synthetic fixture tokens. The commands are in
+the [client README](../../../client/snr/README.md#real-weight-validation-snr-head-verify).
+
+| Side | Setup |
+|---|---|
+| Candidate | SPEARKA commit `ffcc7f1e`: streams after block 39 of the split chain, CPU backend, then `snr-head-verify` on the laptop CPU, 2 threads |
+| Reference | `snr-block-reference --logits-f32`, original llama.cpp, CPU, 2 threads; unit invocation `08b7b712d9b74caaaf060aae65b9d103`, exit status 0 |
+
+The head package, `Qwen4-head-ffcc7f1e.gguf`, stays on the laptop:
+
+| Field | Value |
+|---|---|
+| Projection | `output.weight`, Q8_0, 248,320 rows: the output is **not tied** |
+| Tensors | 4 |
+| Size and mode | 548,766,336 bytes, 0600 |
+| SHA-256 | `dd7dc9806acebfb01dffa9c456030713bf1f8422903ea781ed22e0b4929978b0` |
+
+Numerical result:
+
+- The streams after block 39 are identical on both sides: `cmp` exited with status 0.
+- Each logit file has 16 x 248,320 = 3,973,120 FP32 values, 15,892,480 bytes, and mode 0600. Both
+  have the SHA-256 `2dd93c62a17a3f15c4a3cdc880f3a83299ed9403e87bd76f6ff2c95fff974c63`, and `cmp`
+  exited with status 0.
+- `compare_logits.py` exited with status 0: maximum absolute error 0, RMS 0, normalized error 0, no
+  differing value, same largest logit in 16 rows of 16. The smallest margin between the two largest
+  logits is 0.0531044006.
+- CTest: `snr_head` 1/1 passed, 0.04 s; `snr_hc_export` 1/1 passed, 0.20 s.
+
+The head took 492.728 ms for the 16 rows, on the laptop CPU with 2 threads.
+
+Limits of this result:
+
+- **One 16-token sequence, on CPU.** It is not a benchmark, and guarantees nothing for other inputs
+  or CPUs. CUDA was not tested.
+- The tokens are fixed: none was chosen from the logits. This run is not a generation of text.
+- **The QSA selection did not drop any token**: that needs more than 2,051 tokens.
 - Both sides share the weights and the GGML kernels, which are therefore not validated.
 - This is not cryptographic confidentiality: the worker receives the activations in
   clear.

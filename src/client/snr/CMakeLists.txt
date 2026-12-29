@@ -35,6 +35,15 @@ set(SNR_TOKENIZER_ROOT "" CACHE PATH "Optional compatible qwen4exp llama.cpp bui
 if(SNR_TOKENIZER_ROOT)
   find_library(SNR_TOKENIZER_LIBRARY NAMES llama PATHS "${SNR_TOKENIZER_ROOT}/build/bin" NO_DEFAULT_PATH REQUIRED)
   find_library(SNR_TOKENIZER_GGML_LIBRARY NAMES ggml-base PATHS "${SNR_TOKENIZER_ROOT}/build/bin" NO_DEFAULT_PATH REQUIRED)
+  add_library(snrtext STATIC EXCLUDE_FROM_ALL text.cpp)
+  target_compile_features(snrtext PUBLIC cxx_std_20)
+  target_compile_options(snrtext PRIVATE -Wall -Wextra -Wno-unused-parameter)
+  target_include_directories(snrtext PUBLIC
+    "${CMAKE_CURRENT_LIST_DIR}/../../include" "${SNR_TOKENIZER_ROOT}/include"
+    "${SNR_TOKENIZER_ROOT}/ggml/include")
+  target_link_libraries(snrtext PUBLIC snrffnprotocol ${SNR_TOKENIZER_LIBRARY}
+    ${SNR_TOKENIZER_GGML_LIBRARY})
+
   add_executable(snr-token-client token_client.cpp)
   target_compile_features(snr-token-client PRIVATE cxx_std_20)
   target_compile_options(snr-token-client PRIVATE -Wall -Wextra -Wno-unused-parameter)
@@ -43,11 +52,7 @@ if(SNR_TOKENIZER_ROOT)
   target_link_options(snr-token-client PRIVATE -Wl,--disable-new-dtags)
   set_target_properties(snr-token-client PROPERTIES
     BUILD_RPATH "${SNR_TOKENIZER_ROOT}/build/bin")
-  target_include_directories(snr-token-client PRIVATE
-    "${CMAKE_CURRENT_LIST_DIR}/../../include" "${SNR_TOKENIZER_ROOT}/include"
-    "${SNR_TOKENIZER_ROOT}/ggml/include")
-  target_link_libraries(snr-token-client PRIVATE snrffnprotocol ${SNR_TOKENIZER_LIBRARY}
-    ${SNR_TOKENIZER_GGML_LIBRARY})
+  target_link_libraries(snr-token-client PRIVATE snrtext)
   if(DEFINED SPEARKA_BIN_DIR)
     set_target_properties(snr-token-client PROPERTIES RUNTIME_OUTPUT_DIRECTORY "${SPEARKA_BIN_DIR}")
   elseif(DEFINED SNR_STANDALONE_BIN_DIR)
@@ -106,13 +111,31 @@ if(SNR_TOKENIZER_ROOT)
     BUILD_RPATH "${SNR_TOKENIZER_ROOT}/build/bin")
   target_link_libraries(snr-head-verify PRIVATE snrhead)
 
+  # The local half of the blocks, common to the two clients of the block worker.
+  add_library(snrmodel STATIC EXCLUDE_FROM_ALL model.cpp)
+  target_compile_options(snrmodel PRIVATE -Wall -Wextra)
+  target_link_libraries(snrmodel PUBLIC snrhc snr_ple snrblockprotocol)
+
+  # Text generation: tokenizer, all the main blocks and output head.
+  add_executable(snr-generate-client EXCLUDE_FROM_ALL generate_client.cpp)
+  target_compile_options(snr-generate-client PRIVATE -Wall -Wextra)
+  target_link_options(snr-generate-client PRIVATE -Wl,--disable-new-dtags)
+  set_target_properties(snr-generate-client PROPERTIES
+    BUILD_RPATH "${SNR_TOKENIZER_ROOT}/build/bin")
+  target_link_libraries(snr-generate-client PRIVATE snrmodel snrhead snrtext snrgeneration)
+  if(DEFINED SPEARKA_BIN_DIR)
+    set_target_properties(snr-generate-client PROPERTIES RUNTIME_OUTPUT_DIRECTORY "${SPEARKA_BIN_DIR}")
+  elseif(DEFINED SNR_STANDALONE_BIN_DIR)
+    set_target_properties(snr-generate-client PROPERTIES RUNTIME_OUTPUT_DIRECTORY "${SNR_STANDALONE_BIN_DIR}")
+  endif()
+
   # Built on request only, like the block worker it talks to.
   add_executable(snr-block-client EXCLUDE_FROM_ALL block_client.cpp)
   target_compile_options(snr-block-client PRIVATE -Wall -Wextra)
   target_link_options(snr-block-client PRIVATE -Wl,--disable-new-dtags)
   set_target_properties(snr-block-client PROPERTIES
     BUILD_RPATH "${SNR_TOKENIZER_ROOT}/build/bin")
-  target_link_libraries(snr-block-client PRIVATE snrhc snr_ple snrblockprotocol)
+  target_link_libraries(snr-block-client PRIVATE snrmodel)
   if(DEFINED SPEARKA_BIN_DIR)
     set_target_properties(snr-block-client PROPERTIES RUNTIME_OUTPUT_DIRECTORY "${SPEARKA_BIN_DIR}")
   elseif(DEFINED SNR_STANDALONE_BIN_DIR)
@@ -126,6 +149,13 @@ if(SNR_TOKENIZER_ROOT)
       "${CMAKE_CURRENT_SOURCE_DIR}/tests/block_integration.py" "$<TARGET_FILE:snr-block-client>"
       "${CMAKE_CURRENT_SOURCE_DIR}/snr_ssh.py")
     set_tests_properties(snr_block_client PROPERTIES TIMEOUT 300)
+    add_test(NAME snr_generation COMMAND snr-generation-test)
+    set_tests_properties(snr_generation PROPERTIES TIMEOUT 30)
+    add_test(NAME snr_generate_client COMMAND "${Python3_EXECUTABLE}"
+      "${CMAKE_CURRENT_SOURCE_DIR}/tests/generate_integration.py" "$<TARGET_FILE:snr-generate-client>"
+      "${CMAKE_CURRENT_SOURCE_DIR}/snr_ssh.py"
+      "${CMAKE_CURRENT_SOURCE_DIR}/../../server/snr/reference/compare_generation.py")
+    set_tests_properties(snr_generate_client PROPERTIES TIMEOUT 300)
     add_executable(snr-hc-test EXCLUDE_FROM_ALL tests/hc_test.cpp)
     target_compile_options(snr-hc-test PRIVATE -Wall -Wextra)
     target_link_options(snr-hc-test PRIVATE -Wl,--disable-new-dtags)

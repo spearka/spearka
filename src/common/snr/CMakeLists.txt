@@ -33,3 +33,11 @@ target_link_libraries(snrblockprotocol PUBLIC snrffnprotocol)
 add_executable(snr-block-protocol-test EXCLUDE_FROM_ALL tests/block_test.cpp)
 target_compile_options(snr-block-protocol-test PRIVATE -Wall -Wextra)
 target_link_libraries(snr-block-protocol-test PRIVATE snrblockprotocol)
+
+# The generation loop, common to the client and to the llama.cpp reference. It needs no model.
+add_library(snrgeneration STATIC EXCLUDE_FROM_ALL generation.cpp)
+target_compile_options(snrgeneration PRIVATE -Wall -Wextra)
+target_link_libraries(snrgeneration PUBLIC snrffnprotocol)
+add_executable(snr-generation-test EXCLUDE_FROM_ALL tests/generation_test.cpp)
+target_compile_options(snr-generation-test PRIVATE -Wall -Wextra)
+target_link_libraries(snr-generation-test PRIVATE snrgeneration)

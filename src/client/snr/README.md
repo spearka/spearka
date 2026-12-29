@@ -1,7 +1,8 @@
 # SNR client
 
 Client-side programs of the experimental SPEARKA Neural Runtime. They are not yet the SPEARKA agent
-inference adapter: no program here generates text. Worker, tests and architecture:
+inference adapter. One of them, `snr-generate-client`, generates text from a single local prompt; it
+has no recorded run on the real weights. Worker, tests and architecture:
 [src/server/snr](../../server/snr/README.md).
 
 ## Targets
@@ -18,9 +19,12 @@ inference adapter: no program here generates text. Worker, tests and architectur
 | `snr-block-client` | [Block 0](#block-0-client-snr-block-client), [blocks 0 and 1 with the PLE](#blocks-0-and-1-with-the-ple), the [first four blocks](#first-four-blocks), or up to [all 40 main blocks](#all-main-blocks): local hyper-connections and PLE, remote attention and MoE | Private weight packages and local FP32 rows | On request, with `SNR_TOKENIZER_ROOT` |
 | `snrhead`, `snr-head-test` | [Output head](#output-head-snrhead): library and its test | Synthetic | On request, with `SNR_TOKENIZER_ROOT`; the test only in a standalone client build |
 | `snr-head-verify` | [Computes logits](#real-weight-validation-snr-head-verify) from the streams after the last block; no network code | Private packages and the output of `snr-block-client` | On request, with `SNR_TOKENIZER_ROOT` |
+| `snr-generate-client` | [Greedy generation](#greedy-generation-snr-generate-client): local tokenizer, embedding, hyper-connections, PLE and head, remote attention and MoE | Private packages and a local prompt | On request, with `SNR_TOKENIZER_ROOT` |
+| `snrgeneration`, `snr-generation-test` | Generation loop, stop conditions and output files: library, shared with the reference, and its test | Synthetic | On request |
 
 `snr_ssh.py` connects a client to its remote worker over one SSH session: `snr-ffn-client` and
-`snr-ffn-server` by default, `snr-block-client` and `snr-block-server` with `--mode block`. Shared
+`snr-ffn-server` by default, `snr-block-client` and `snr-block-server` with `--mode block`,
+`snr-generate-client` and `snr-block-server` with `--mode generate`. Shared
 contracts: `src/include/common/snr/wire.hpp` (V0), `ffn.h` (QFF1) and `block.h` (SNBK).
 
 ## Build
@@ -489,8 +493,8 @@ The same command runs up to the 40 main blocks. Instead of the `--blockN-hc-pack
 - Each package is about 13 MB, so 40 of them take about 520 MB of memory. The PLE package is mapped
   and used once per token, before block 1.
 - The result holds the streams after block 39. **They are not logits**: the
-  [output head](#output-head-snrhead) is a separate local step, and the generation does not exist
-  yet. MTP blocks are not supported.
+  [output head](#output-head-snrhead) is a separate local step. For text, use the
+  [generation client](#greedy-generation-snr-generate-client). MTP blocks are not supported.
 - `--memory-limit MIB` of `snr_ssh.py` goes to the worker, which then refuses to load blocks that
   need more. See the [memory of the worker](../../server/snr/docs/QWEN4_FFN.md#memory-of-the-worker)
   **before a run on a shared host**.
@@ -537,7 +541,8 @@ local CPU: from the 4 residual streams after block 39 to one logit per vocabular
 end of the `qwen4exp.cpp` graph, with the GGML of `SNR_TOKENIZER_ROOT`. The
 [operations](../../server/snr/docs/QWEN4_FFN.md#output-head) are in the server documentation.
 
-**Status: not compiled or run when this section was written.**
+**Status: run on the real weights at commit `ffcc7f1e`, with exact logits on one 16-token CPU test.**
+See the [recorded result](../../server/snr/docs/QWEN4_FFN.md#observed-local-output-head-and-logits-2026-12-29).
 
 `OutputHead::create` maps a GGUF v3 package written by
 [`snr-hc-export --head`](../../server/snr/docs/QWEN4_FFN.md#output-head-package) (server build). It holds
@@ -572,8 +577,9 @@ uses no real weights.
 
 ### Real-weight validation (snr-head-verify)
 
-**Status: not run on the real weights when this section was written.** The type of each head tensor, and
-whether the output is tied, are not recorded here yet: the exporter prints them.
+The [recorded run](../../server/snr/docs/QWEN4_FFN.md#observed-local-output-head-and-logits-2026-12-29)
+met the limit of 0 in step 4. The output of the REDS model is not tied: its `output.weight` is Q8_0, so
+step 2 takes no client package.
 
 ```bash
 # 1. where the shards are: the head package, then copy it to the laptop and compare the digests
@@ -606,6 +612,85 @@ python3 src/server/snr/reference/compare_logits.py --max-abs 0 \
   reference file comes from REDS only because its tokens are synthetic.
 - If step 4 is not exact, see the [limits](../../server/snr/docs/QWEN4_FFN.md#comparison-of-the-logits)
   before giving another one.
+
+## Greedy generation (snr-generate-client)
+
+The client generates text from one prompt, with all the main blocks. For each token, prompt included,
+it looks up the embedding, runs the hyper-connections and the PLE locally, asks the worker for the
+attention and MoE of each block, then computes the logits with the local output head. The connection and
+the sequence are the same from the first prompt token to the last decoded one.
+
+**Status: neither compiled nor run when this section was written.** The exact results recorded so far
+are those of fixed tokens, not of a generation.
+
+```bash
+cmake -S src/client/snr -B build-snr-generate -DCMAKE_BUILD_TYPE=Release \
+  -DSNR_TOKENIZER_ROOT=/path/to/compatible/llama.cpp
+cmake --build build-snr-generate --target snr-generate-client snr-generation-test \
+  snr-block-client snr-token-client
+ctest --test-dir build-snr-generate -R '^snr_(generation|generate_client|block_client)$' \
+  --output-on-failure --no-tests=error
+```
+
+Three tests must run. `snr_generation` checks the loop with a scripted model. `snr_generate_client` runs
+the client, `snr_ssh.py` and `compare_generation.py` with a synthetic model of 2 blocks and 16 tokens and
+a mock worker. They cover neither the real worker, SSH and weights, nor the quality of a text.
+
+```bash
+# 1. laptop: a synthetic prompt; without a newline at the end, unless it is wanted
+printf '%s' 'The capital of France is' > prompt.txt
+
+# 2. laptop: the generation, with the packages of the 40 blocks
+packages=(); for n in $(seq 0 39); do packages+=(--hc-package "hc/$n.gguf"); done
+python3 src/client/snr/snr_ssh.py --mode generate --host USER@REDS_HOST \
+    --client ./build-snr-generate/snr-generate-client \
+    --worker /absolute/remote/snr-block-server \
+    --shard /absolute/model-00001-of-00003.gguf \
+    --shard /absolute/model-00002-of-00003.gguf \
+    --shard /absolute/model-00003-of-00003.gguf \
+    --memory-limit 40000 --context 64 \
+    --client-package client.gguf --head-package head.gguf \
+    "${packages[@]}" --ple-package ple.gguf \
+    --prompt-file prompt.txt --sampling greedy --max-new-tokens 16 \
+    --output-text client.txt --output-tokens client.tokens --output-logits client-logits.f32
+
+# 3. where the shards are: the reference on the same synthetic prompt; then copy its files
+build-snr-reference/snr-generate-reference --model /absolute/model-00001-of-00003.gguf \
+    --prompt-file prompt.txt --sampling greedy --max-new-tokens 16 --context 64 \
+    --output-text reference.txt --output-tokens reference.tokens \
+    --output-logits reference-logits.f32 --threads 2
+
+# 4. laptop
+python3 src/server/snr/reference/compare_generation.py reference.tokens client.tokens \
+    --logits reference-logits.f32 client-logits.f32 \
+    --max-abs 0 --reason 'same GGML revision, kernels, threads and row shape'
+```
+
+- **Prompt**: 1 to 65536 bytes of UTF-8 without a NUL. No chat template is applied. The model metadata
+  decide whether BOS or EOS is added. The text of a control token is plain text, unless
+  `--parse-special` is given.
+- **Sampling**: `greedy` is the only mode, and must be given. The largest logit wins, the lowest token
+  on a tie. Nothing is random.
+- **Stop**, in this order: an end-of-generation token of the model metadata, `--max-new-tokens`, then a
+  full `--context`. The prompt must fit in the context.
+- **Packages**: one `--hc-package` for each main block, in order. A shorter prefix is refused, as are
+  packages whose PLE EOS or dimensions differ from those of the client package, and a tied head.
+- **Worker**: the block worker, unchanged, over SNBK version 3. `snr_ssh.py` starts it with the number
+  of HC packages and the same context. `--backend` is `cpu` by default.
+
+The outputs are optional, but at least one is required:
+
+| Option | Content |
+|---|---|
+| `--output-text` | The generated text, without the prompt or the control tokens. The last character may be incomplete |
+| `--output-tokens` | One line `prompt ID` or `generated ID` for each token, then `stop eog`, `stop max_tokens` or `stop context` |
+| `--output-logits` | One row of FP32 logits for each decoded token, prompt included: 993,280 bytes per row. The last generated token is not decoded |
+
+- They are new files of mode 0600, which appear together, only after the client and the worker both
+  succeed. An existing file is never overwritten.
+- No text, token ID or logit is sent or printed. The report gives counts and times only. **The worker
+  still receives the activations in clear**, and could infer text from them: use synthetic prompts.
+- After an error, the sequence cannot go on: start again.
 
 ## Reproducing the tests
 
@@ -681,9 +766,11 @@ Still missing:
   block 39, on the 16 synthetic fixture tokens: see the
   [40 blocks result](../../server/snr/docs/QWEN4_FFN.md#observed-laptopreds-all-40-main-blocks-2026-12-29).
   Other inputs, longer sequences, the QSA selection and CUDA have not been compared.
-- **Logits on the real weights.** The [output head](#output-head-snrhead) exists in the code, but has no
-  recorded run.
-- **Text generation.** There is no sampling, feedback of a token or detokenization after the output
-  head.
+- **Logits beyond one CPU test.** The local output head gives exactly the llama.cpp logits, on the 16
+  synthetic fixture tokens: see the
+  [logits result](../../server/snr/docs/QWEN4_FFN.md#observed-local-output-head-and-logits-2026-12-29).
+- **Text generation on the real weights.** The [greedy generation](#greedy-generation-snr-generate-client)
+  exists in the code, but has no recorded run. There is no other sampling, chat template or
+  integration with the SPEARKA agent.
 - **Confidentiality.** Keeping text and token IDs local does not stop a worker from inferring them
   from activations, and this has not been evaluated. Send only synthetic data.

@@ -1,0 +1,280 @@
+/* SPDX-License-Identifier: Apache-2.0 */
+/* Copyright (c) 2026 REDS Institute (HEIG-VD), Author: daniel.rossier@heig-vd.ch */
+/*
+ * Greedy text generation with all the main blocks: tokenizer, embedding, hyper-connections, PLE and
+ * output head here, attention and MoE on the worker. The frames hold activations, never a text, a
+ * token id or a logit.
+ */
+
+#include <client/snr/head.h>
+#include <client/snr/model.h>
+#include <client/snr/text.h>
+#include <common/snr/generation.h>
+#include <common/sp_app.h>
+
+#include <unistd.h>
+#include <cinttypes>
+#include <optional>
+#include <string>
+#include <vector>
+
+namespace snr {
+
+typedef std::vector<float> floats;
+
+/* As the reference and the worker, so that all split the work in the same way. */
+
+constexpr int head_threads = 2;
+
+/** @brief Parsed client options. */
+
+struct ClientOptions {
+	generation::Options run;
+	block::Packages packages;
+	const char *client = NULL;
+	const char *head = NULL;
+	bool stdio = false;
+};
+
+/** @brief The split model. Its state is here and on the worker, for one sequence. */
+
+class SplitEngine final : public generation::Engine
+{
+	text::TextModel vocabulary = {};
+	block::ModelRunner runner;
+	head::OutputHead output = {};
+	std::optional<block::BlockClient> client;
+	block::Mode mode;
+	uint32_t backend = 0;
+
+	int check_model(void) const;
+
+public:
+	/**
+	 * @brief Loads the local packages. Call close() even on failure.
+	 * @return 0, or -1 with pending error.
+	 * @exception ValueError if a package is invalid, or not of the same model as the others.
+	 * @exception OSError if a package cannot be opened.
+	 */
+
+	int create(const ClientOptions &opts);
+
+	/** @brief Uses the two descriptors of the connection. No frame is sent before begin(). */
+
+	void connect(int in, int out);
+
+	/** @brief Releases the packages. */
+
+	void close(void);
+
+	/** @brief Prints the durations of the steps and the size of the frames. */
+
+	void report(void);
+
+	int tokenize(const std::string &text, bool parse_special, std::vector<int32_t> *tokens) override;
+	int begin(void) override;
+	int step(int32_t token, uint32_t position, floats *logits) override;
+	int end(void) override;
+	bool is_eog(int32_t token) const override;
+	int piece(int32_t token, std::string *text) const override;
+};
+
+/**
+ * @brief Checks that the packages fit together.
+ *
+ * The head has a meaning only after the last main block: a shorter prefix is refused.
+ */
+
+int SplitEngine::check_model(void) const
+{
+	uint32_t blocks = 0, nextn = 0, eos = 0;
+
+	if (vocabulary.number("qwen4exp.block_count", false, &blocks) < 0 ||
+	    vocabulary.number("qwen4exp.nextn_predict_layers", true, &nextn) < 0 ||
+	    vocabulary.number("qwen4exp.ple.eos_token_id", false, &eos) < 0)
+		return -1;
+
+	if (nextn >= blocks || blocks - nextn != mode.blocks)
+		return SP_RAISE_INT(&ValueError, "the model has %u blocks, %u of them for MTP: %u HC packages "
+				    "are not all the main blocks", blocks, nextn, mode.blocks);
+	if (static_cast<int64_t>(eos) != runner.ple_eos())
+		return SP_RAISE_INT(&ValueError, "the client and PLE packages have different EOS tokens");
+	if (output.hidden != static_cast<int64_t>(block::hidden) ||
+	    output.streams != static_cast<int64_t>(block::streams) ||
+	    output.vocabulary != vocabulary.vocabulary())
+		return SP_RAISE_INT(&ValueError, "the client and head packages have different dimensions");
+
+	return 0;
+}
+
+int SplitEngine::create(const ClientOptions &opts)
+{
+	mode = {block::prefix_version, static_cast<uint32_t>(opts.packages.hc.size()),
+		opts.run.context};
+
+	/* Without an embedding, the head refuses a model with a tied output. */
+
+	if (text::TextModel::create(&vocabulary, opts.client) < 0 ||
+	    runner.create(opts.packages) < 0 ||
+	    head::OutputHead::create(&output, opts.head, NULL) < 0)
+		return -1;
+
+	return check_model();
+}
+
+void SplitEngine::connect(int in, int out)
+{
+	client.emplace(in, out, mode);
+}
+
+void SplitEngine::close(void)
+{
+	vocabulary.close();
+	runner.close();
+	output.close();
+}
+
+void SplitEngine::report(void)
+{
+	runner.report();
+	fprintf(stderr, "SNBK backend=%s sent_bytes=%" PRIu64 " received_bytes=%" PRIu64 "\n",
+		backend == block::backend_cuda ? "cuda" : "cpu", client->sent, client->received);
+}
+
+int SplitEngine::tokenize(const std::string &text, bool parse_special,
+			  std::vector<int32_t> *tokens)
+{
+	return vocabulary.tokenize(text, true, parse_special, tokens);
+}
+
+int SplitEngine::begin(void)
+{
+	return client->hello(block::setup_seconds, &backend);
+}
+
+int SplitEngine::step(int32_t token, uint32_t position, floats *logits)
+{
+	floats row, residual;
+
+	if (vocabulary.embed(token, &row) < 0 ||
+	    runner.run(&*client, position, token, row, &residual) < 0)
+		return -1;
+
+	return output.run(residual, head_threads, NULL, logits);
+}
+
+int SplitEngine::end(void)
+{
+	return client->finish();
+}
+
+bool SplitEngine::is_eog(int32_t token) const
+{
+	return vocabulary.is_eog(token);
+}
+
+int SplitEngine::piece(int32_t token, std::string *text) const
+{
+	return vocabulary.piece(token, text);
+}
+
+/** @brief Parses the arguments. @exception ValueError on invalid options. */
+
+static int client_options(int argc, char **argv, ClientOptions *opts)
+{
+	const char **value;
+	int i = 1, used;
+
+	while (i < argc) {
+		used = opts->run.parse(argc, argv, i);
+		if (used < 0)
+			return -1;
+		if (used) {
+			i += used;
+			continue;
+		}
+
+		if (!strcmp(argv[i], "--stdio")) {
+			opts->stdio = true;
+			i++;
+			continue;
+		}
+
+		if (!strcmp(argv[i], "--hc-package"))
+			value = &opts->packages.hc.emplace_back(nullptr);
+		else if (!strcmp(argv[i], "--ple-package"))
+			value = &opts->packages.ple;
+		else if (!strcmp(argv[i], "--client-package"))
+			value = &opts->client;
+		else if (!strcmp(argv[i], "--head-package"))
+			value = &opts->head;
+		else
+			return SP_RAISE_INT(&ValueError, "invalid client option");
+
+		if (*value)
+			return SP_RAISE_INT(&ValueError, "repeated option: %s", argv[i]);
+		if (i + 1 >= argc)
+			return SP_RAISE_INT(&ValueError, "missing value of %s", argv[i]);
+		*value = argv[i + 1];
+		i += 2;
+	}
+
+	if (!opts->stdio || !opts->client || !opts->head || !opts->packages.ple ||
+	    opts->packages.hc.empty())
+		return SP_RAISE_INT(&ValueError, "--stdio, --client-package, --head-package, --ple-package and "
+				    "one --hc-package for each block are required");
+
+	return opts->run.check();
+}
+
+/** @brief Loads the packages, then generates. @return 0, or -1 with pending error and no output. */
+
+static int client_run(const ClientOptions &opts, SplitEngine *engine)
+{
+	generation::Report report;
+	int out;
+
+	/* Before any library can print there. */
+
+	out = block::claim_stdout();
+	if (out < 0 || engine->create(opts) < 0)
+		return -1;
+
+	engine->connect(STDIN_FILENO, out);
+	if (generation::generate(opts.run, engine, &report) < 0)
+		return -1;
+
+	engine->report();
+	report.print("SNR");
+
+	return 0;
+}
+
+}
+
+/** @brief Runs the laptop side of a generation. */
+
+SP_PROGRAM int main(int argc, char **argv)
+{
+	snr::ClientOptions opts;
+	snr::SplitEngine engine;
+	int rc;
+
+	sp_init();
+	if (argc == 2 && !strcmp(argv[1], "--help")) {
+		printf("snr-generate-client --stdio --client-package FILE --ple-package FILE "
+		       "--head-package FILE\n    --hc-package FILE (once for each main block, in order)\n"
+		       "    %s\n", snr::generation::usage);
+		return 0;
+	}
+
+	rc = snr::client_options(argc, argv, &opts);
+	if (!rc)
+		rc = snr::client_run(opts, &engine);
+
+	engine.close();
+	if (rc < 0)
+		fprintf(stderr, "SNR: %s\n", sp_err_format());
+
+	return rc < 0 ? 1 : 0;
+}

@@ -4,6 +4,7 @@
 """Operator-side persistent QFF1 or SNBK SSH transport. No network listener or key handling."""
 
 import argparse
+import contextlib
 import os
 import re
 import shlex
@@ -15,6 +16,7 @@ ROW_BYTES = 2048 * 4
 MAX_ROWS = 4096
 MAX_BLOCKS = 40
 MAX_CONTEXT = 4096
+MAX_PROMPT_BYTES = 65536
 
 
 def named_packages(options):
@@ -59,6 +61,55 @@ def check_blocks(parser, options):
 	options.packages = packages
 
 
+def generation_outputs(options):
+	"""Return the (client option, final path) pairs of the requested outputs of a generation."""
+	return [(name, path) for name, path in (("--output-text", options.output_text),
+						("--output-tokens", options.output_tokens),
+						("--output-logits", options.output_logits))
+		if path is not None]
+
+
+def has_generation_options(options):
+	"""Tell whether an option of the generation was given."""
+	return bool(generation_outputs(options)) or options.parse_special or \
+	       any(value is not None for value in (options.prompt_file, options.client_package,
+						   options.head_package, options.sampling,
+						   options.max_new_tokens))
+
+
+def check_generation(parser, options):
+	"""Check the options of generate mode, before SSH is opened.
+
+	The client checks the content of the files and that the packages are of one model.
+	"""
+	outputs = generation_outputs(options)
+	if None in (options.prompt_file, options.client_package, options.head_package,
+		    options.ple_package, options.sampling, options.max_new_tokens, options.context) or \
+	   not options.hc_package or not outputs:
+		parser.error("generate mode needs --prompt-file, --client-package, --head-package, "
+			     "--ple-package, --hc-package for each block, --sampling, --max-new-tokens, "
+			     "--context and an output")
+	if options.input_f32 is not None or options.rounds is not None or options.verify:
+		parser.error("--input-f32, --output-f32, --rounds and --verify do not exist in generate mode")
+	if options.blocks is None:
+		options.blocks = len(options.hc_package)
+	check_blocks(parser, options)
+
+	if not 1 <= options.max_new_tokens <= MAX_CONTEXT:
+		parser.error(f"--max-new-tokens is 1 to {MAX_CONTEXT}")
+	for path in (options.prompt_file, options.client_package, options.head_package):
+		if not os.path.isfile(path):
+			parser.error("the prompt, client or head file is not a regular file")
+	if not 1 <= os.path.getsize(options.prompt_file) <= MAX_PROMPT_BYTES:
+		parser.error(f"the prompt must hold 1 to {MAX_PROMPT_BYTES} bytes")
+	paths = [os.path.abspath(path) for _, path in outputs]
+	if len(set(paths)) != len(paths):
+		parser.error("the outputs need different names")
+	for path in paths:
+		if os.path.lexists(path) or not os.path.isdir(os.path.dirname(path)):
+			parser.error("an output already exists, or its directory does not")
+
+
 def check_input(parser, options):
 	"""Refuse local files that the client would refuse.
 
@@ -75,18 +126,19 @@ def check_input(parser, options):
 
 
 def parse_options():
-	"""Parse and check the arguments of both modes."""
+	"""Parse and check the arguments of all the modes."""
 	parser = argparse.ArgumentParser(description=__doc__)
-	parser.add_argument("--mode", choices=("ffn", "block"), default="ffn",
+	parser.add_argument("--mode", choices=("ffn", "block", "generate"), default="ffn",
 			    help="ffn: QFF1 shared expert (default); block: SNBK block 0, "
 			    "blocks 0 and 1 with the two packages of block 1, or the first "
-			    "blocks with --blocks and --context")
+			    "blocks with --blocks and --context; generate: text generation with all "
+			    "the main blocks, by snr-generate-client")
 	parser.add_argument("--host", required=True, help="operator-approved USER@HOST")
 	parser.add_argument("--client", required=True)
 	parser.add_argument("--worker", required=True, help="absolute path on REDS")
 	parser.add_argument("--shard", action="append", required=True)
 	parser.add_argument("--backend", choices=("cpu", "cuda"),
-			    help="worker backend (default: cuda for ffn, cpu for block)")
+			    help="worker backend (default: cuda for ffn, cpu for the others)")
 	parser.add_argument("--rounds", type=int, help="ffn: synthetic requests (default: 20)")
 	parser.add_argument("--verify", action="store_true", help="ffn only")
 	parser.add_argument("--hc-package", metavar="FILE", action="append",
@@ -102,18 +154,37 @@ def parse_options():
 	parser.add_argument("--blocks", type=int,
 			    help=f"block: run the first 1 to {MAX_BLOCKS} blocks over SNBK version 3")
 	parser.add_argument("--context", type=int,
-			    help="block: with --blocks, largest number of tokens on the worker")
+			    help="block, with --blocks, and generate: largest number of tokens on the "
+			    "worker")
 	parser.add_argument("--memory-limit", type=int, metavar="MIB",
-			    help="block: the worker refuses to load blocks that need more memory")
+			    help="block and generate: the worker refuses to load blocks that need more "
+			    "memory")
 	parser.add_argument("--ple-package", metavar="FILE",
 			    help="block: local PLE weights, from two blocks on; never sent")
 	parser.add_argument("--input-f32", metavar="FILE", help="local native FP32 rows")
 	parser.add_argument("--output-f32", metavar="FILE", help="new local file for the results")
+	parser.add_argument("--prompt-file", metavar="FILE",
+			    help="generate: local UTF-8 text; neither it nor its tokens are sent")
+	parser.add_argument("--client-package", metavar="FILE",
+			    help="generate: local tokenizer and embedding; never sent")
+	parser.add_argument("--head-package", metavar="FILE",
+			    help="generate: local output head; never sent")
+	parser.add_argument("--sampling", choices=("greedy",), help="generate: the only mode")
+	parser.add_argument("--max-new-tokens", type=int, help="generate: largest number of new tokens")
+	parser.add_argument("--parse-special", action="store_true",
+			    help="generate: read control tokens in the text of the prompt")
+	parser.add_argument("--output-text", metavar="FILE", help="generate: new local file")
+	parser.add_argument("--output-tokens", metavar="FILE", help="generate: new local file")
+	parser.add_argument("--output-logits", metavar="FILE", help="generate: new local file")
 	options = parser.parse_args()
 
 	if (options.input_f32 is None) != (options.output_f32 is None):
 		parser.error("--input-f32 and --output-f32 go together")
-	if options.mode == "block":
+	if options.mode != "generate" and has_generation_options(options):
+		parser.error("the prompt, its outputs and the client and head packages need --mode generate")
+	if options.mode == "generate":
+		check_generation(parser, options)
+	elif options.mode == "block":
 		if options.rounds is not None or options.verify:
 			parser.error("--rounds and --verify do not exist in block mode")
 		if options.input_f32 is None or options.hc_package is None:
@@ -125,15 +196,15 @@ def parse_options():
 						 options.ple_package, options.blocks,
 						 options.context, options.memory_limit)):
 		parser.error("the HC and PLE packages, --blocks, --context and --memory-limit need "
-			     "--mode block")
+			     "--mode block or generate")
 
 	if options.backend is None:
-		options.backend = "cpu" if options.mode == "block" else "cuda"
+		options.backend = "cuda" if options.mode == "ffn" else "cpu"
 	if options.input_f32 is not None:
 		if options.rounds is not None:
 			parser.error("--rounds is incompatible with --input-f32")
 		check_input(parser, options)
-	elif options.rounds is None:
+	elif options.rounds is None and options.mode == "ffn":
 		options.rounds = 20
 	if not re.fullmatch(r"[A-Za-z0-9_][A-Za-z0-9_.-]*@[A-Za-z0-9][A-Za-z0-9.-]*",
 			    options.host):
@@ -193,21 +264,58 @@ def run_ffn(options):
 	return relay(options, worker, client)
 
 
-def run_block(options):
-	"""Run the SNBK pair and publish the result only if both sides succeed.
+def link_all(staged):
+	"""Give all the results their final names, or none. os.link() refuses an existing name."""
+	done = []
+	try:
+		for result, path in staged:
+			os.link(result, path)
+			done.append(path)
+	except OSError:
+		for path in done:
+			os.unlink(path)
+		raise
+
+
+def relay_and_publish(options, worker, client, outputs):
+	"""Run the SNBK pair and publish the results only if both sides succeed.
 
 	The worker or SSH may still fail after the last row, when the client has
-	already written its file. That file is therefore private until both statuses
-	are known. os.link() refuses an existing name.
+	already written its files. They are therefore private until both statuses
+	are known. Each one waits in the directory of its final name.
 	"""
+	with contextlib.ExitStack() as stack:
+		staged = []
+		for name, path in outputs:
+			parent = os.path.dirname(os.path.abspath(path))
+			staging = stack.enter_context(
+				tempfile.TemporaryDirectory(prefix=".snr-block-", dir=parent))
+			staged.append((os.path.join(staging, "result"), path))
+			client = [*client, name, staged[-1][0]]
+		status = relay(options, worker, client)
+		if status == 0:
+			link_all(staged)
+		return status
+
+
+def run_snbk(options):
+	"""Run the block client or the generation client with the block worker."""
 	worker = [options.worker, "--backend", options.backend]
-	client = [options.client, "--stdio", "--input-f32", options.input_f32]
-	if options.blocks is not None:
-		prefix = ("--blocks", str(options.blocks), "--context", str(options.context))
-		worker.extend(prefix)
-		client.extend(prefix)
-	elif options.ple_package is not None:
-		worker.extend(("--blocks", "2"))
+	client = [options.client, "--stdio"]
+	if options.mode == "generate":
+		outputs = generation_outputs(options)
+		worker.extend(("--blocks", str(options.blocks), "--context", str(options.context)))
+		client.extend(("--prompt-file", options.prompt_file, "--sampling", options.sampling,
+			       "--max-new-tokens", str(options.max_new_tokens),
+			       "--context", str(options.context),
+			       "--client-package", options.client_package,
+			       "--head-package", options.head_package))
+		if options.parse_special:
+			client.append("--parse-special")
+	else:
+		outputs = [("--output-f32", options.output_f32)]
+		client.extend(("--input-f32", options.input_f32))
+		extend_block(options, worker, client)
 	if options.memory_limit is not None:
 		worker.extend(("--memory-limit", str(options.memory_limit)))
 	for path in options.packages:
@@ -216,20 +324,23 @@ def run_block(options):
 		client.extend(("--ple-package", options.ple_package))
 	for path in options.shard:
 		worker.extend(("--shard", path))
+	return relay_and_publish(options, worker, client, outputs)
 
-	parent = os.path.dirname(os.path.abspath(options.output_f32))
-	with tempfile.TemporaryDirectory(prefix=".snr-block-", dir=parent) as staging:
-		result = os.path.join(staging, "result.f32")
-		status = relay(options, worker, [*client, "--output-f32", result])
-		if status == 0:
-			os.link(result, options.output_f32)
-		return status
+
+def extend_block(options, worker, client):
+	"""Add the options that select the version of SNBK in block mode."""
+	if options.blocks is not None:
+		prefix = ("--blocks", str(options.blocks), "--context", str(options.context))
+		worker.extend(prefix)
+		client.extend(prefix)
+	elif options.ple_package is not None:
+		worker.extend(("--blocks", "2"))
 
 
 def main():
 	"""Run the selected mode and return the status of the pair."""
 	options = parse_options()
-	return run_block(options) if options.mode == "block" else run_ffn(options)
+	return run_ffn(options) if options.mode == "ffn" else run_snbk(options)
 
 
 if __name__ == "__main__":

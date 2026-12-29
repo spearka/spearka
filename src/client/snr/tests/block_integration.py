@@ -286,8 +286,11 @@ def packed(values):
 	return struct.pack(f"<{len(values)}f", *values)
 
 
-def write_gguf(path, integers, arrays, tensors):
-	"""Write a GGUF v3 package, with the fields common to all of them."""
+def write_gguf(path, integers, arrays, tensors, extra=()):
+	"""Write a GGUF v3 package: the fields common to all of them, the given ones, the tensors.
+
+	The extra fields are already encoded.
+	"""
 	fields = [string("general.architecture") + struct.pack("<I", STRING) + string("qwen4exp"),
 		  string("qwen4exp.attention.layer_norm_rms_epsilon") +
 		  struct.pack("<If", FLOAT32, EPSILON)]
@@ -298,6 +301,7 @@ def write_gguf(path, integers, arrays, tensors):
 		code = "Q" if kind == UINT64 else "i"
 		fields.append(string(key) + struct.pack(f"<IIQ{len(values)}{code}", ARRAY, kind,
 							len(values), *values))
+	fields.extend(extra)
 
 	infos = b""
 	offset = 0
