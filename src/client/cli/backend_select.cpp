@@ -46,8 +46,8 @@ const char *backend_select_state_file(void)
 /**
  * @brief Gives the backends that can be chosen.
  *
- * @return "local", "remote", "reds" and "anthropic", shared and never
- *         modified.
+ * @return BACKEND_SELECT_DEFAULT first, then "local", "remote", "reds" and
+ *         "anthropic", shared and never modified.
  */
 
 const Strv *backend_select_backends(void)
@@ -55,7 +55,7 @@ const Strv *backend_select_backends(void)
 	static const Strv *backends;
 
 	if (!backends)
-		backends = Strv::of("local", "remote", "reds", "anthropic", NULL);
+		backends = Strv::of(BACKEND_SELECT_DEFAULT, "local", "remote", "reds", "anthropic", NULL);
 
 	return backends;
 }
@@ -111,7 +111,7 @@ static const char *read_conf(const char *path, const char *key)
 }
 
 /**
- * @brief Gives the previous selection, or the local backend on a first run.
+ * @brief Gives the previous selection, or the default backend on a first run.
  *
  * @param backend  Receives the backend.
  * @param model    Receives its model, "" when the selection named none.
@@ -131,7 +131,7 @@ void backend_select_load_last_choice(const char **backend, const char **model)
 	sp_partition(raw, ":", &head, &tail);
 
 	if (!backend_select_backends()->contains(head)) {
-		*backend = "local";
+		*backend = BACKEND_SELECT_DEFAULT;
 		*model = "";
 
 		return;
@@ -173,9 +173,9 @@ char *backend_select_save_choice(const char *backend, const char *model)
  * @brief Says what a backend is pointing at, read from configuration only.
  *
  * No probing: listing the choices must not open an SSH connection or wake a
- * pod, and a server that happens to be down stays selectable. The pod and
- * the inference host are named by POD_HOST, REDS_HOST and REDS_PORT, which
- * the launcher exports from local.conf.
+ * pod, and a server that happens to be down stays selectable. The hosts are
+ * named by SPEARKA_SNR_HOST, POD_HOST, REDS_HOST and REDS_PORT, which the
+ * launcher exports from local.conf.
  *
  * @param backend  The backend.
  * @param model    Model of an Anthropic choice; NULL or "" for the default.
@@ -185,6 +185,12 @@ char *backend_select_save_choice(const char *backend, const char *model)
 char *backend_select_describe(const char *backend, const char *model)
 {
 	const char *config_dir = backend_select_config_dir();
+
+	if (sp_streq(backend, BACKEND_SELECT_DEFAULT)) {
+		const char *host = sp_env_get("SPEARKA_SNR_HOST", NULL);
+
+		return sp_fmt("native SNR runtime — %s", sp_or(host, "SPEARKA_SNR_HOST unset"));
+	}
 
 	if (sp_streq(backend, "local")) {
 		const char *conf = read_conf(sp_path_join(config_dir, "active-model.conf", NULL), NULL);
@@ -216,9 +222,12 @@ char *backend_select_describe(const char *backend, const char *model)
 }
 
 /**
- * @brief Prints the radio list, the previous choice first and preselected.
+ * @brief Prints the radio list, the default first and preselected.
  *
- * @param last        The backend used last.
+ * The order never depends on what was used last: Enter must not bring a
+ * compatibility server back.
+ *
+ * @param last        The backend used last, marked as such.
  * @param last_model  Its model, "" when it named none.
  * @param out         Where to print; NULL is stderr.
  * @return The backends in the order shown.
@@ -226,30 +235,28 @@ char *backend_select_describe(const char *backend, const char *model)
 
 Strv *backend_select_render_menu(const char *last, const char *last_model, FILE *out)
 {
-	const Strv *backends = backend_select_backends();
-	Strv *ordered = Strv::of(last, NULL);
+	Strv *ordered = backend_select_backends()->copy();
 	size_t i;
 
 	if (!out)
 		out = stderr;
 
-	for (i = 0; i < backends->len; i++) {
-		if (!sp_streq(backends->items[i], last))
-			ordered->push(backends->items[i]);
-	}
-
 	fprintf(out, "%sBackend:%s\n", BACKEND_SELECT_C_DIM, BACKEND_SELECT_C_RST);
 
 	for (i = 0; i < ordered->len; i++) {
 		const char *backend = ordered->items[i];
-		const char *model = sp_streq(backend, last) ? last_model : "";
+		bool used = sp_streq(backend, last);
 		const char *marker = i == 0 ? BACKEND_SELECT_C_ACCENT "❯" BACKEND_SELECT_C_RST : " ";
-		const char *tail = i == 0 ? " " BACKEND_SELECT_C_DIM "(last used — Enter)"
-						    BACKEND_SELECT_C_RST : "";
-		char *described = backend_select_describe(backend, model);
+		const char *tail = "";
+		char *described = backend_select_describe(backend, used ? last_model : "");
 
 		if (!described)
 			return NULL;
+
+		if (i == 0)
+			tail = " " BACKEND_SELECT_C_DIM "(default — Enter)" BACKEND_SELECT_C_RST;
+		else if (used)
+			tail = " " BACKEND_SELECT_C_DIM "(last used)" BACKEND_SELECT_C_RST;
 
 		fprintf(out, "  %s %zu. %s %s%s%s%s\n", marker, i + 1, sp_ljust(backend, 9, ' '),
 			BACKEND_SELECT_C_DIM, described, BACKEND_SELECT_C_RST, tail);
@@ -319,16 +326,19 @@ static char *read_answer(void *ctx, const char *prompt)
 }
 
 /**
- * @brief Resolves the backend: an explicit flag wins, else ask, else the last one.
+ * @brief Resolves the backend: an explicit flag wins, else ask, else the default.
  *
  * An explicit flag is never second-guessed by a prompt. Off a terminal the
- * last choice is reused silently. Only a choice made at the menu is to be
- * remembered: a flag says what this run wants, not what the next one should
- * default to.
+ * default is used, whatever was used last. Only a choice made at the menu is to
+ * be remembered: a flag says what this run wants, not what the next one should
+ * propose. "--provider openai-compatible" without a server flag takes the
+ * server used last, else the local one.
  *
  * @param argv  The program's arguments, without the program name.
  * @param opts  How to reach the terminal; NULL for the defaults.
- * @return The backend, its model and whether to remember them.
+ * @return The backend, its model and whether to remember them; NULL with a
+ *         pending error.
+ * @exception ValueError when --provider names no provider, or snr with a server.
  */
 
 struct backend_select_choose_result *
@@ -339,7 +349,7 @@ backend_select_choose(const Strv *argv, const struct backend_select_choose_opts 
 	void *reader_ctx = opts ? opts->reader_ctx : NULL;
 	FILE *out = opts && opts->out ? opts->out : stderr;
 	const char *last, *last_model, *backend;
-	bool has_provider = false, isatty;
+	bool has_provider = false, isatty, server;
 	Strv *ordered;
 	int64_t number = 0;
 	char *answer;
@@ -353,6 +363,9 @@ backend_select_choose(const Strv *argv, const struct backend_select_choose_opts 
 		    sp_startswith(argv->items[i], "--provider="))
 			has_provider = true;
 	}
+
+	server = argv->contains("--reds") || argv->contains("--remote") || argv->contains("--pod") ||
+		 argv->contains("--local");
 
 	if (has_provider) {
 		const char *provider = "";
@@ -369,13 +382,18 @@ backend_select_choose(const Strv *argv, const struct backend_select_choose_opts 
 		if (sp_streq(provider, "anthropic"))
 			return choice("anthropic", model_from_argv(argv), false);
 
-		/*
-		 * Never the last choice instead. This one is neither in the menu
-		 * nor remembered: it is experimental and serves a text-only chat.
-		 */
+		if (sp_streq(provider, BACKEND_SELECT_DEFAULT)) {
+			if (server)
+				return static_cast<struct backend_select_choose_result *>(sp_raise(
+					&ValueError, "--provider snr uses no inference server: remove "
+					"--local, --remote or --reds"));
 
-		if (sp_streq(provider, "snr"))
-			return choice("snr", "", false);
+			return choice(BACKEND_SELECT_DEFAULT, "", false);
+		}
+
+		if (!sp_streq(provider, "openai-compatible"))
+			return static_cast<struct backend_select_choose_result *>(sp_raise(
+				&ValueError, "--provider must be openai-compatible, anthropic or snr"));
 	}
 
 	if (argv->contains("--reds"))
@@ -390,10 +408,16 @@ backend_select_choose(const Strv *argv, const struct backend_select_choose_opts 
 	backend_select_load_last_choice(&last, &last_model);
 	SP_PROPAGATE(NULL);
 
+	if (has_provider) {
+		bool served = sp_streq(last, "local") || sp_streq(last, "remote") || sp_streq(last, "reds");
+
+		return choice(served ? last : "local", "", false);
+	}
+
 	isatty = opts && opts->isatty ? spv_truthy(opts->isatty) : sp_term_isatty(STDIN_FILENO);
 
 	if (!isatty)
-		return choice(last, last_model, false);
+		return choice(BACKEND_SELECT_DEFAULT, "", false);
 
 	ordered = backend_select_render_menu(last, last_model, out);
 
@@ -449,7 +473,7 @@ backend_select_choose(const Strv *argv, const struct backend_select_choose_opts 
  *
  * @param argc  Number of arguments, program name included.
  * @param argv  The arguments.
- * @return The exit status, 0.
+ * @return The exit status: 0, or 1 without a token.
  */
 
 int backend_select_main(int argc, char **argv)
@@ -460,8 +484,8 @@ int backend_select_main(int argc, char **argv)
 	if (sp_app_help(argc, argv,
 			"[--local | --remote | --reds | --provider NAME [--model NAME]] [ARG...]\n"
 			"\n"
-			"Picks the chat backend, at a menu on a terminal or as last time, and\n"
-			"prints its token. The other arguments are spearka-chat's."))
+			"Picks the chat backend, at a menu on a terminal, else snr, and prints\n"
+			"its token. The other arguments are spearka-chat's."))
 		return 0;
 
 	/* An interrupt at the menu selects the preselected backend. */

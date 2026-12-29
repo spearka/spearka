@@ -607,7 +607,8 @@ alone.
      - The samples of the abstention evaluation
        (``client/eval/abstention/README.md``).
    * - ``active-backend.conf``
-     - The backend chosen last, preselected by the startup picker.
+     - The backend chosen last, marked in the startup picker. It never selects
+       a backend by itself, except the server of ``--provider openai-compatible``.
    * - ``.input_history``
      - The prompt's line-editing history.
 

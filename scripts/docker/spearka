@@ -33,8 +33,9 @@
 #               unless one is already up. --key names the ssh identity when
 #               the host needs one named.
 #   --endpoint  any OpenAI-compatible URL instead of the tunnel
-#   --provider  a hosted model instead of an endpoint: anthropic, with --model
-#               naming the model. Its key is ANTHROPIC_API_KEY.
+#   --provider  snr (native default), openai-compatible (an inference server)
+#               or anthropic, with --model naming the hosted model.
+#               Anthropic's key is ANTHROPIC_API_KEY.
 #   --tree      the current directory is your checkout of the image's corpus
 #               NAME, wherever it is on this machine
 #   --corpus    work in the image's own copy of a tree, named by its path
@@ -315,7 +316,7 @@ REDS_PORT="${REDS_PORT:-8010}"
 LPORT="${SPEARKA_TUNNEL_PORT:-8082}"
 ENDPOINT="${SPEARKA_API_BASE:-}"
 MODEL_NAME="${SPEARKA_MODEL_NAME:-qwen4}"
-PROVIDER="${SPEARKA_PROVIDER:-}"
+PROVIDER="${SPEARKA_PROVIDER:-${SPEARKA_CHAT_PROVIDER:-}}"
 MODEL="${SPEARKA_MODEL:-}"
 STATE="${SPEARKA_STATE_DIR:-$(spearka_user_dir "${XDG_STATE_HOME:-$HOME/.local/state}")}"
 KEEP_AWAKE=0
@@ -363,10 +364,10 @@ while [ $# -gt 0 ]; do
             [ $# -ge 2 ] || die "--image requires an image or its short name"
             named_image "$2"; IMAGE_EXPLICIT=1; shift 2 ;;
         --pull)     PULL=1; shift ;;
-        --reds)     REDS_HOST="$2"; PROVIDER=""; shift 2 ;;
+        --reds)     REDS_HOST="$2"; PROVIDER=openai-compatible; shift 2 ;;
         --key)      REDS_KEY="$2"; shift 2 ;;
         --port)     REDS_PORT="$2"; shift 2 ;;
-        --endpoint) ENDPOINT="$2"; PROVIDER=""; shift 2 ;;
+        --endpoint) ENDPOINT="$2"; PROVIDER=openai-compatible; shift 2 ;;
         --provider) PROVIDER="$2"; shift 2 ;;
         --model)    MODEL="$2"; shift 2 ;;
         --tree)     TREE="$2"; shift 2 ;;
@@ -1303,9 +1304,66 @@ start_tunnel_watch() {
     echo "spearka: the inference tunnel re-opens itself while this runs (log: $TUNNEL_LOG)" >&2
 }
 
+# Resolve a local SNR file only inside a bind the launcher already grants.
+# No extra directory or credential is exposed to enable a model.
+snr_container_path() {
+    local real state source
+    [ -r "$1" ] || return 1
+    real="$(readlink -f -- "$1")" || return 1
+    state="$(readlink -f -- "$STATE")" || return 1
+    case "$real" in
+        "$state"/*) printf '/state/%s
+' "${real#"$state"/}"; return 0 ;;
+    esac
+    if [ -n "$SOURCE" ]; then
+        source="$(readlink -f -- "$SOURCE")" || return 1
+        case "$real" in
+            "$source"/*) printf '%s/%s
+' "$SOURCE_AT" "${real#"$source"/}"; return 0 ;;
+        esac
+    fi
+    return 1
+}
+
+# Pass only the operator's explicit SNR settings; remote paths stay remote.
+# Local paths must be visible through the existing state or checkout bind.
+snr_backend_args() {
+    local name value mapped
+    BACKEND=(-e SPEARKA_CHAT_PROVIDER=snr)
+    for name in HOST WORKER SHARDS MEMORY_LIMIT BLOCKS CONTEXT MAX_NEW_TOKENS SAMPLING \
+                BACKEND DEVICE HEAD_BACKEND HEAD_DEVICE HEAD_MEMORY_LIMIT TIMEOUT; do
+        name="SPEARKA_SNR_$name"
+        value="${!name:-}"
+        [ -z "$value" ] || BACKEND+=(-e "$name=$value")
+    done
+    for name in CLIENT CLIENT_PACKAGE HEAD_PACKAGE PLE_PACKAGE HC_DIR TRANSPORT; do
+        name="SPEARKA_SNR_$name"
+        value="${!name:-}"
+        [ -n "$value" ] || continue
+        if ! mapped="$(snr_container_path "$value")"; then
+            WHY="$name must be a readable path inside the configured state or SPEARKA checkout"
+            BACKEND=(-e SPEARKA_CHAT_PROVIDER=snr)
+            return 1
+        fi
+        BACKEND+=(-e "$name=$mapped")
+    done
+}
+
 backend() {
-    if [ -n "$PROVIDER" ]; then
-        [ "$PROVIDER" = anthropic ] || die "--provider knows anthropic, not '$PROVIDER'"
+    # Native configuration wins over a legacy endpoint. A named legacy
+    # endpoint in an existing config remains an explicit compatibility choice.
+    if [ -z "$PROVIDER" ]; then
+        if [ -n "${SPEARKA_SNR_HOST:-}" ] || [ -z "$ENDPOINT$REDS_HOST" ]; then
+            PROVIDER=snr
+        else
+            PROVIDER=openai-compatible
+        fi
+    fi
+    if [ "$PROVIDER" = snr ]; then
+        snr_backend_args
+        return $?
+    fi
+    if [ "$PROVIDER" = anthropic ]; then
 
         if [ -z "${ANTHROPIC_API_KEY:-}" ]; then
             WHY="--provider anthropic needs ANTHROPIC_API_KEY; set it in the configuration file (see --help)"
@@ -1321,9 +1379,10 @@ backend() {
         return 0
     fi
 
+    [ "$PROVIDER" = openai-compatible ] || die "unknown --provider '$PROVIDER'"
     if [ -z "$ENDPOINT" ]; then
         if [ -z "$REDS_HOST" ]; then
-            WHY="name the model: --reds USER@HOST, --endpoint URL or --provider anthropic"
+            WHY="the openai-compatible provider needs --reds USER@HOST or --endpoint URL"
             return 1
         fi
 
@@ -1370,7 +1429,10 @@ backend() {
         start_tunnel_watch
     fi
 
-    BACKEND=(-e "SPEARKA_API_BASE=$ENDPOINT" -e "SPEARKA_MODEL_NAME=$MODEL_NAME")
+    # The provider is named: an endpoint alone does not select a server.
+
+    BACKEND=(-e "SPEARKA_CHAT_PROVIDER=openai-compatible"
+             -e "SPEARKA_API_BASE=$ENDPOINT" -e "SPEARKA_MODEL_NAME=$MODEL_NAME")
 }
 
 # ── a terminal across a deployment ─────────────────────────────────────
@@ -1688,14 +1750,21 @@ elif [ "$EDITOR_MODE" = background ]; then
 
     if ! backend; then
         echo "spearka: no model for spearka-chat yet ($WHY)" >&2
-        [ -z "$ENDPOINT" ] || BACKEND=(-e "SPEARKA_API_BASE=$ENDPOINT" -e "SPEARKA_MODEL_NAME=$MODEL_NAME")
+        if [ "$PROVIDER" = openai-compatible ] && [ -n "$ENDPOINT" ]; then
+            BACKEND=(-e "SPEARKA_CHAT_PROVIDER=openai-compatible"
+                     -e "SPEARKA_API_BASE=$ENDPOINT" -e "SPEARKA_MODEL_NAME=$MODEL_NAME")
+        fi
     fi
 elif [ ${#ARGS[@]} -eq 0 ]; then
     ENTRY=(--entrypoint spearka-shell)
     backend || echo "spearka: no model for spearka-chat ($WHY)" >&2
 else
     backend || die "$WHY"
-    [ -n "$PROVIDER" ] && ARGS=(--provider "$PROVIDER" ${MODEL:+--model "$MODEL"} "${ARGS[@]}")
+    if [ "$PROVIDER" = snr ]; then
+        ARGS=(--provider snr "${ARGS[@]}")
+    elif [ -n "$PROVIDER" ]; then
+        ARGS=(--provider "$PROVIDER" ${MODEL:+--model "$MODEL"} "${ARGS[@]}")
+    fi
 fi
 
 # Retain the former mount point only for images that predate the project rename.

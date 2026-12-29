@@ -54,6 +54,13 @@ COPY --from=repo server/scripts/build-llama.sh /src/server/scripts/build-llama.s
 RUN SPEARKA_LLAMA_NATIVE=0 /src/server/scripts/build-llama.sh /llama.cpp --cpu \
     && install -D -m 0755 /llama.cpp/build/bin/llama-server /out/opt/spearka/llama/llama-server
 
+# The native SNR client uses the same immutable source, but a separate
+# shared CPU build: the embedding server and its libraries are unchanged.
+FROM llama-build AS snr-build
+COPY --from=repo src/ /snr-source/src/
+COPY --from=repo docker/package-snr.sh /tmp/package-snr.sh
+RUN bash /tmp/package-snr.sh /llama.cpp /snr-source /snr-out /src/server/runtime/manifest.json
+
 # The embedding models, downloaded at BUILD time as GGUF files. Left to first
 # run they would be a surprise on a machine that may have no Hub access at
 # all. bge-m3 embeds the corpora; the vector store's default model is what
@@ -122,6 +129,9 @@ ENV SPEARKA_EMBED_MODELS_DIR=/opt/spearka/models
 # name the harness looks for.
 COPY --chmod=0777 --from=index . $APP/vector-store/
 COPY --from=build /out/ /
+COPY --from=snr-build /snr-out/ /
+ENV SPEARKA_SNR_CLIENT=/opt/spearka/snr/bin/snr-generate-client
+ENV SPEARKA_SNR_TRANSPORT=/opt/spearka/snr/snr_ssh.py
 COPY *.md $APP/
 COPY agent/ $APP/agent/
 # The knowledge is CONTENT, staged by build.sh from the checkout's

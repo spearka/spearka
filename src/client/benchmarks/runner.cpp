@@ -216,11 +216,11 @@ static char *launch(const BenchmarkTask *task, const AblationConfig *configurati
 	/*
 	 * --single-root, always: without it the child declares every registered
 	 * corpus as an additional writable root. A run may write to its fixture
-	 * and nowhere else.
+	 * and nowhere else. The provider is the one the manifest describes.
 	 */
 
 	command = Strv::of(sp_app_program("spearka-chat"), "--auto", "--here", "--single-root",
-			     NULL);
+			     "--provider", "openai-compatible", NULL);
 	process = sp_proc_run(command, SP_TEMP(struct sp_proc_opts, {
 					       .cwd = root,
 					       .env = sp_env_to_envp(env),

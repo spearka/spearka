@@ -27,10 +27,11 @@ void startup_banner_print_help(void);
 /**
  * @brief Names the backend the banner reports: never blank, never ambiguous.
  *
- * @param provider  The model provider; "anthropic" names the Anthropic API.
+ * @param provider  The model provider; "anthropic" names the Anthropic API,
+ *                  "snr" the native runtime.
  * @param api_base  Endpoint of an OpenAI-compatible backend.
- * @return "anthropic API"; else SPEARKA_BACKEND_LABEL when the launcher set
- *         it; else a name derived from the port of the endpoint.
+ * @return "anthropic API" or "native runtime"; else SPEARKA_BACKEND_LABEL when
+ *         the launcher set it; else a name derived from the port of the endpoint.
  */
 
 const char *startup_banner_backend_label(const char *provider, const char *api_base);

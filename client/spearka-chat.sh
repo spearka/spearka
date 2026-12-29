@@ -1,11 +1,14 @@
 #!/bin/bash
 # Copyright (c) 2026 REDS Institute (HEIG-VD), Author: daniel.rossier@heig-vd.ch
 #
-# HEIG-VD/REDS AI — launcher with a LOCAL / REMOTE backend selector.
+# HEIG-VD/REDS AI — launcher of a session, with its backend selector.
 #
-#   spearka-chat              # LOCAL  : laptop llama-server on :8080 (default)
-#   spearka-chat --local      #   (explicit)
+#   spearka-chat              # SNR    : native runtime, SPEARKA_SNR_* (default)
+#   spearka-chat --local      # LOCAL  : laptop llama-server on :8080
 #   spearka-chat --remote     # REMOTE : pod vLLM via SSH tunnel on :8081
+#
+# An inference server is used only when a flag, SPEARKA_CHAT_PROVIDER or the
+# menu asks for one. It never replaces an SNR that cannot run.
 #
 # Local and remote use DIFFERENT local ports (8080 vs 8081) so they never
 # clash — you can even keep a local model and the pod tunnel up at once.
@@ -80,18 +83,39 @@ while [ $# -gt 0 ]; do
     shift
 done
 
-# ── SNR ──
-# Not an inference server: nothing below may be started for it, nor used in its
-# place. The program itself says what this provider can do.
+# ── provider ──
+# The last --provider wins, as in the program; SPEARKA_CHAT_PROVIDER counts when
+# neither it nor a server flag is given.
 PROVIDER=""
+ENDPOINT="${SPEARKA_API_BASE:-}"
 for ((i = 0; i < ${#ARGS[@]}; i++)); do
     case "${ARGS[i]}" in
         --provider)   PROVIDER="${ARGS[i+1]:-}" ;;
         --provider=*) PROVIDER="${ARGS[i]#--provider=}" ;;
+        --api-base)   ENDPOINT="${ARGS[i+1]:-}" ;;
+        --api-base=*) ENDPOINT="${ARGS[i]#--api-base=}" ;;
     esac
 done
-if [ "$PROVIDER" = snr ]; then
-    exec "$CHAT" "${ARGS[@]}"
+if [ -z "$PROVIDER" ] && [ -z "$MODE" ] && [ -n "${SPEARKA_CHAT_PROVIDER:-}" ]; then
+    PROVIDER="$SPEARKA_CHAT_PROVIDER"
+    ARGS+=(--provider "$PROVIDER")
+    case " ${ARGS[*]} " in
+        *" --model"*) ;;
+        *) [ -z "${SPEARKA_CHAT_MODEL:-}" ] || ARGS+=(--model "$SPEARKA_CHAT_MODEL") ;;
+    esac
+fi
+
+# Refused before anything starts: guessing would hide which model answers.
+
+if [ "$PROVIDER" = snr ] && [ -n "$MODE" ]; then
+    echo "spearka-chat: --provider snr uses no inference server: remove --$MODE" >&2
+    exit 1
+fi
+if [ -z "$PROVIDER" ] && [ -z "$MODE" ] && [ -n "$ENDPOINT" ]; then
+    echo "spearka-chat: SPEARKA_API_BASE (--api-base) names an inference server, but the" >&2
+    echo "default provider is snr: add --provider openai-compatible to use the server, or" >&2
+    echo "--provider snr to ignore it." >&2
+    exit 1
 fi
 
 # ── embedding endpoint ──
@@ -119,21 +143,24 @@ fi
 # choice, not a default to correct. Without this, --local would start a
 # llama-server on an already-taken :8080, or the reds mode would open a tunnel
 # to the very machine we are running on.
-if [ -n "${SPEARKA_API_BASE:-}" ] && [ -z "$MODE" ]; then
-    echo "→ endpoint pinned: $SPEARKA_API_BASE (model ${SPEARKA_MODEL_NAME:-?}) — nothing to start"
+if [ -n "$ENDPOINT" ] && [ -z "$MODE" ] && [ "$PROVIDER" != snr ]; then
+    echo "→ endpoint pinned: $ENDPOINT (model ${SPEARKA_MODEL_NAME:-?}) — nothing to start"
     exec "$CHAT" "${ARGS[@]}"
 fi
 
-# ── which backend? an explicit flag wins; otherwise ask on a TTY, or reuse the
-#    last choice. The picker writes its own persistence and prints ONE token.
+# ── which backend? an explicit flag wins; otherwise ask on a TTY, or take SNR.
+#    The picker writes its own persistence and prints ONE token.
 BACKEND_SELECT="$CHAT"
 CHOICE=$("$BACKEND_SELECT" setup backend-select "${ARGS[@]}" ${MODE:+--$MODE})
 BACKEND="${CHOICE%%:*}"
 CHOSEN_MODEL="${CHOICE#*:}"; [ "$CHOSEN_MODEL" = "$CHOICE" ] && CHOSEN_MODEL=""
 case "$BACKEND" in
-    remote) MODE=remote ;;
-    reds)   MODE=reds ;;
-    local)  MODE=local ;;
+    snr)
+        MODE=snr
+        [ -n "$PROVIDER" ] || ARGS+=(--provider snr) ;;
+    remote|reds|local)
+        MODE="$BACKEND"
+        [ -n "$PROVIDER" ] || ARGS+=(--provider openai-compatible) ;;
     anthropic)
         MODE=anthropic
         # Only add the flags the user did not already pass, so an explicit
@@ -148,7 +175,7 @@ case "$BACKEND" in
     # llama-server nobody asked for. Silently choosing a different model than
     # the one selected is the worst possible way to be wrong here.
     *)  echo "backend selector returned an unusable answer: '$CHOICE'" >&2
-        echo "Refusing to guess. Rerun with --reds, --local, --remote or" >&2
+        echo "Refusing to guess. Rerun with --provider snr, --reds, --local, --remote or" >&2
         echo "--provider anthropic, or report this." >&2
         exit 1 ;;
 esac
@@ -163,7 +190,11 @@ if [ ! -d "$DB_PATH" ]; then
     "$INDEX_CORPUS" corpus index; echo ""
 fi
 
-if [ "$MODE" = anthropic ]; then
+if [ "$MODE" = snr ]; then
+    # The session runs the native client itself, once per model call. No chat
+    # server is started, here or when it fails.
+    echo "→ SNR native runtime — no inference server started"
+elif [ "$MODE" = anthropic ]; then
     # Nothing local to prepare: the model lives at Anthropic. Starting
     # llama-server or opening the pod tunnel here would provision a backend
     # the chat is about to ignore entirely.

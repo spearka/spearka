@@ -87,6 +87,10 @@ static int run_turn(const char *prompt_path, const char *output_path)
 	if (!backend)
 		return -1;
 
+	/* This command measures the model on its raw prompt, without a template. */
+
+	static_cast<SnrBackend *>(backend)->chat = false;
+
 	conversation = Vec::create();
 	conversation->push(ConversationMessage::of("user", NULL, TextBlock::create(prompt), NULL));
 	turn = backend->complete("", conversation, NULL, false, NULL, NULL);

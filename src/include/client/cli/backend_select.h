@@ -8,8 +8,8 @@
  * model server is started and needs none of the application.
  *
  * Contract with the launcher: the chosen backend is written as a single
- * token on stdout ("local", "remote", "reds" or "anthropic:<model>") and
- * everything the user reads goes to stderr, so the shell can capture one
+ * token on stdout ("snr", "local", "remote", "reds" or "anthropic:<model>")
+ * and everything the user reads goes to stderr, so the shell can capture one
  * without the other.
  */
 
@@ -17,6 +17,12 @@
 #define CLI_BACKEND_SELECT_H
 
 #include <common/sp.h>
+
+/**
+ * @brief The backend of a launch that names none: the native SNR runtime.
+ */
+
+#define BACKEND_SELECT_DEFAULT "snr"
 
 /**
  * @brief Model the Anthropic backend is described with when none was chosen.
@@ -86,14 +92,14 @@ const char *backend_select_state_file(void);
 /**
  * @brief Gives the backends that can be chosen.
  *
- * @return "local", "remote", "reds" and "anthropic", shared and never
- *         modified.
+ * @return BACKEND_SELECT_DEFAULT first, then "local", "remote", "reds" and
+ *         "anthropic", shared and never modified.
  */
 
 const Strv *backend_select_backends(void);
 
 /**
- * @brief Gives the previous selection, or the local backend on a first run.
+ * @brief Gives the previous selection, or the default backend on a first run.
  *
  * @param backend  Receives the backend.
  * @param model    Receives its model, "" when the selection named none.
@@ -118,9 +124,9 @@ char *backend_select_save_choice(const char *backend, const char *model);
  * @brief Says what a backend is pointing at, read from configuration only.
  *
  * No probing: listing the choices must not open an SSH connection or wake a
- * pod, and a server that happens to be down stays selectable. The pod and
- * the inference host are named by POD_HOST, REDS_HOST and REDS_PORT, which
- * the launcher exports from local.conf.
+ * pod, and a server that happens to be down stays selectable. The hosts are
+ * named by SPEARKA_SNR_HOST, POD_HOST, REDS_HOST and REDS_PORT, which the
+ * launcher exports from local.conf.
  *
  * @param backend  The backend.
  * @param model    Model of an Anthropic choice; NULL or "" for the default.
@@ -130,9 +136,12 @@ char *backend_select_save_choice(const char *backend, const char *model);
 char *backend_select_describe(const char *backend, const char *model);
 
 /**
- * @brief Prints the radio list, the previous choice first and preselected.
+ * @brief Prints the radio list, the default first and preselected.
  *
- * @param last        The backend used last.
+ * The order never depends on what was used last: Enter must not bring a
+ * compatibility server back.
+ *
+ * @param last        The backend used last, marked as such.
  * @param last_model  Its model, "" when it named none.
  * @param out         Where to print; NULL is stderr.
  * @return The backends in the order shown.
@@ -142,16 +151,19 @@ Strv *backend_select_render_menu(const char *last, const char *last_model,
 					   FILE *out);
 
 /**
- * @brief Resolves the backend: an explicit flag wins, else ask, else the last one.
+ * @brief Resolves the backend: an explicit flag wins, else ask, else the default.
  *
  * An explicit flag is never second-guessed by a prompt. Off a terminal the
- * last choice is reused silently. Only a choice made at the menu is to be
- * remembered: a flag says what this run wants, not what the next one should
- * default to.
+ * default is used, whatever was used last. Only a choice made at the menu is to
+ * be remembered: a flag says what this run wants, not what the next one should
+ * propose. "--provider openai-compatible" without a server flag takes the
+ * server used last, else the local one.
  *
  * @param argv  The program's arguments, without the program name.
  * @param opts  How to reach the terminal; NULL for the defaults.
- * @return The backend, its model and whether to remember them.
+ * @return The backend, its model and whether to remember them; NULL with a
+ *         pending error.
+ * @exception ValueError when --provider names no provider, or snr with a server.
  */
 
 struct backend_select_choose_result *
@@ -165,7 +177,7 @@ backend_select_choose(const Strv *argv, const struct backend_select_choose_opts 
  *
  * @param argc  Number of arguments, program name included.
  * @param argv  The arguments.
- * @return The exit status, 0.
+ * @return The exit status: 0, or 1 without a token.
  */
 
 int backend_select_main(int argc, char **argv);

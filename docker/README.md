@@ -298,13 +298,15 @@ scripts/docker/spearka-docker.sh                               # this machine's 
 scripts/docker/spearka-docker.sh --endpoint http://127.0.0.1:8082/v1 --mount ~/soo/so3/build/tmp/toolchains
 ```
 
-A fully baked image needs nothing mounted; the endpoint is `SPEARKA_API_BASE`:
+A fully baked image needs nothing mounted; the endpoint is `SPEARKA_API_BASE`, used
+only when the provider is named, since the default one is `snr`:
 
 ```sh
 docker run --rm -it \
   --cap-drop ALL --security-opt no-new-privileges \
   --memory 16g --memory-swap 16g --pids-limit 4096 \
-  --network host -e SPEARKA_API_BASE=http://127.0.0.1:8082/v1 \
+  --network host -e SPEARKA_CHAT_PROVIDER=openai-compatible \
+  -e SPEARKA_API_BASE=http://127.0.0.1:8082/v1 \
   spearka:<version>-public
 ```
 

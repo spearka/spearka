@@ -1111,6 +1111,7 @@ struct session {
 	ModelBackend *backend;
 	const char *provider;
 	bool window_assumed;
+	bool refused; /**< No model backend: a caller must not take it for a run. */
 	sp_val *history;
 	const char *last_session_id;
 	int64_t turn_index;
@@ -2909,7 +2910,11 @@ static int model_turn(struct session *s, const char *user_input, sp_val *turn_bu
 	fraction = sp_to_float(sp_env_get("SPEARKA_CONTEXT_FRACTION", "0.95"));
 	SP_PROPAGATE(-1);
 	agent_context->context_limit = (int64_t)trunc((double)ctx_limit * fraction);
-	agent_context->output_reserve = spv_int(max_tokens);
+
+	/* A reserve larger than the window would leave no room for any context. */
+
+	agent_context->output_reserve = spv_int(ctx_limit && max_tokens >= ctx_limit ? ctx_limit / 4 :
+										       max_tokens);
 	agent_context->compaction_policy = chat_compaction_policy_from_environment();
 
 	if (!agent_context->compaction_policy)
@@ -3471,7 +3476,10 @@ static int open_session(struct session *s)
 			return -1;
 		}
 
+		event_stream_emit("error", spv_dict_of("code", spv_str("backend_refused"), "text",
+						       spv_str(sp_err_msg()), NULL));
 		sp_err_clear();
+		s->refused = true;
 
 		return 0;
 	}
@@ -3876,9 +3884,8 @@ static void print_commands(void);
  *
  * @param argc  Number of arguments, program name included.
  * @param argv  The arguments.
- * @return The exit status: 0, also when the session could not start for a
- *         reason already reported on the terminal; the status of
- *         snr_chat_main() with --provider snr.
+ * @return The exit status: 0, also when another session holds the conversation;
+ *         1 when the model backend cannot be used or on a failure.
  */
 
 int chat_main(int argc, char **argv)
@@ -3886,15 +3893,6 @@ int chat_main(int argc, char **argv)
 	struct session *s = SP_NEW(struct session);
 	Strv *arguments;
 	int opened;
-
-	/*
-	 * A text-only chat of its own. Taken before the settings, which move their
-	 * options out of the arguments: it must see them to refuse them. No corpus,
-	 * stored session or tool is opened for it.
-	 */
-
-	if (snr_chat_selected(argc, argv))
-		return snr_chat_main(argc, argv);
 
 	chat_settings_init(argc, argv);
 	arguments = chat_settings_argv();
@@ -3924,7 +3922,7 @@ int chat_main(int argc, char **argv)
 	if (opened >= 0) {
 		event_stream_emit("end", NULL);
 
-		return 0;
+		return s->refused ? 1 : 0;
 	}
 
 	if (sp_err_is(&SystemExit)) {
@@ -3971,7 +3969,8 @@ static const struct sp_command corpus_commands[] = {
 static const struct sp_command eval_commands[] = {
 	{ "run", run_eval_main, "retrieval-only evaluation, without calling the model" },
 	{ "runner", runner_main, "real local-model trials and their manifest" },
-	{ "snr-turn", snr_turn_main, "one greedy turn on the experimental SNR backend" },
+	{ "snr-turn", snr_turn_main, "one greedy turn on the SNR backend, without a template" },
+	{ "snr-chat", snr_chat_main, "text-only diagnostic of the SNR backend, without the harness" },
 	{ "capabilities", CapabilitiesBench::main, "benchmark external capability exposure" },
 	{ "knowledge", KnowledgeBench::main, "benchmark workspace knowledge exposure" },
 	{ "skill-gate", skill_gate_bench_main, "labelled benchmark of the skill gate" },

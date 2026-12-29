@@ -326,6 +326,7 @@ exec docker run --rm "${TTY[@]}" \
     "${ROOTFS[@]}" "${LIMITS[@]}" \
     --network "${SPEARKA_DOCKER_NETWORK:-host}" \
     --user "$(id -u):$(id -g)" \
+    -e "SPEARKA_CHAT_PROVIDER=openai-compatible" \
     -e "SPEARKA_API_BASE=$API_BASE" \
     -e "SPEARKA_MODEL_NAME=$MODEL_NAME" \
     -e "SPEARKA_STATE_DIR=/state" \

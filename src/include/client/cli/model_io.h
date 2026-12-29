@@ -17,12 +17,16 @@ class Spinner;
  * @brief Reads the provider and the model named on the command line.
  *
  * Understands `--provider X`, `--provider=X`, `--model X` and `--model=X`;
- * the last occurrence of each wins and everything else is ignored.
+ * the last occurrence of each wins and everything else is ignored. Without a
+ * provider there, a server flag (--local, --remote, --pod, --reds) names
+ * "openai-compatible"; else SPEARKA_CHAT_PROVIDER names the provider, and
+ * SPEARKA_CHAT_MODEL the model unless a flag does.
  *
  * @param argv      The arguments after the program name.
- * @param provider  Receives "openai-compatible" (the default), "anthropic" or "snr".
+ * @param provider  Receives "snr" (the default), "openai-compatible" or "anthropic".
  * @param model     Receives the model name, or NULL when none was given.
- * @return 0, or -1 with a pending error.
+ * @return 1 when the provider was named, 0 when it is the default, or -1 with
+ *         a pending error.
  * @exception ModelBackendConfigurationError when the provider is none of the three.
  */
 
@@ -57,13 +61,15 @@ int model_io_offer_anthropic_login(void);
  * A replayed session needs no provider at all: no login is offered, no server
  * is contacted, no key is read, and the recording's conditions configure the
  * runtime before the first call. Otherwise the provider's backend is built and
- * wrapped for recording when the environment asks for it.
+ * wrapped for recording when the environment asks for it. A provider that cannot
+ * be used is an error: no other one is tried.
  *
  * @param argv      The arguments after the program name.
  * @param provider  Receives the provider name, as model_io_model_provider_from_argv().
  * @return The backend; NULL with a pending error.
  * @exception ModelBackendConfigurationError on a bad provider, a failed sign-in,
- *            an incomplete SNR configuration, or --model with the "snr" provider.
+ *            an incomplete SNR configuration, --model with the "snr" provider, or
+ *            SPEARKA_API_BASE set while no provider is named.
  * @exception ReplayConditionsError when a recording of the agent core states no conditions.
  */
 

@@ -1,9 +1,8 @@
 # SNR client
 
 Client-side programs of the experimental SPEARKA Neural Runtime. One of them, `snr-generate-client`,
-generates text from a local prompt or conversation. SPEARKA can select it as a
-[model provider](#use-from-spearka), for a text-only chat or one raw prompt: it does not serve the agent,
-which needs tools. Worker, tests and architecture:
+generates text from a local prompt or conversation. It is the default
+[model provider](#use-from-spearka) of SPEARKA. Worker, tests and architecture:
 [src/server/snr](../../server/snr/README.md).
 
 ## Targets
@@ -830,18 +829,20 @@ Both recorded generations pass, with 12 generated tokens of 12 each and all valu
 
 ### Use from SPEARKA
 
-`--provider snr` selects this generation in SPEARKA's model dispatch (`src/client/models/snr_backend.cpp`).
+SPEARKA's model dispatch selects this generation by default (`src/client/models/snr_backend.cpp`).
 SPEARKA starts `snr_ssh.py` as a separate program: its own build needs none of the libraries above, and
 no inference server is contacted, even after an error.
 
-Two uses are supported, a text-only chat and one raw prompt:
+The session gives it the context that the harness composed, tools included. Two diagnostics run without the
+harness, a text-only chat and one raw prompt:
 
 ```bash
-spearka-chat --provider snr --system-file system.txt
+spearka-chat
+spearka-chat eval snr-chat --system-file system.txt
 spearka-chat eval snr-turn --prompt-file prompt.txt --output-text answer.txt
 ```
 
-Both need a client built from this version, for `--worker-backend` and [`--chat`](#conversations---chat): an
+All need a client built from this version, for `--worker-backend` and [`--chat`](#conversations---chat): an
 older one answers `invalid client option`.
 
 The settings, a full example and the limits are in
@@ -931,7 +932,7 @@ Still missing:
 - **The provider of SPEARKA beyond one raw turn.** `eval snr-turn` ran once with the real weights, and gave the
   text of the client run by hand: see the
   [native turn](../../server/snr/docs/QWEN4_FFN.md#observed-native-spearka-turn-2026-12-29).
-- **The chat beyond one conversation.** [`--provider snr`](#use-from-spearka) ran two synthetic turns on the real
+- **The chat beyond one conversation.** [`eval snr-chat`](#use-from-spearka) ran two synthetic turns on the real
   model, with the CPU worker, without a comparison with the original model: see the
   [chat](../../server/snr/docs/QWEN4_FFN.md#observed-native-spearka-chat-2026-12-29).
 - **The output projection on a local GPU beyond one test.** On a laptop RTX 4060, it gives the largest logit of
@@ -946,7 +947,9 @@ Still missing:
 - **The QSA selection on the real model.** No sequence was longer than 2,051 tokens. A
   [test and a program](../../server/snr/docs/QWEN4_FFN.md#selection-beyond-the-budget) check it against scalar
   formulas, without a recorded run yet. They are not a comparison with the original model.
-- **The SPEARKA agent.** There is no tool call, retrieval, streaming or sampling other than greedy: the chat of
-  this provider is separate from the agentic session.
+- **The SPEARKA agent on the real model.** The session gives this client its context and its tools, and reads the
+  tool calls from the text, but only mock programs have tested it. There is no streaming, nor sampling other than
+  greedy, and 4,096 tokens are little for an agent.
 - **Confidentiality.** Keeping text and token IDs local does not stop a worker from inferring them
-  from activations, and this has not been evaluated. Send only synthetic data.
+  from activations, and this has not been evaluated. A session sends the activations of the project's context:
+  use only a worker trusted with it, or synthetic data.

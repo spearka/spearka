@@ -53,12 +53,13 @@ const char startup_banner_help_text[] =
 	"                         permissions, audit and undo.\n"
 	"\n"
 	"MODEL\n"
-	"  --provider NAME        openai-compatible (default) or anthropic. snr is\n"
-	"                         experimental: a text-only chat, without tools or\n"
-	"                         corpus, whose only other option is --system-file F.\n"
+	"  --provider NAME        snr (default), the native runtime, configured by the\n"
+	"                         SPEARKA_SNR_* variables; openai-compatible, an\n"
+	"                         inference server; or anthropic. Nothing replaces a\n"
+	"                         provider that cannot run.\n"
 	"  --model NAME           model id. Anthropic default: claude-sonnet-5.\n"
-	"  --remote, --pod        use the GPU pod's vLLM over an SSH tunnel instead of\n"
-	"                         the local llama-server. --local forces local.\n"
+	"  --local                use the local llama-server, for compatibility.\n"
+	"  --remote, --pod        use the GPU pod's vLLM over an SSH tunnel.\n"
 	"  --reds                 use the REDS server (RTX PRO 6000) over an SSH tunnel;\n"
 	"                         REDS_HOST/REDS_PORT/REDS_MODEL in local.conf. The\n"
 	"                         launcher only opens the tunnel — start the server\n"
@@ -101,10 +102,9 @@ const char startup_banner_help_text[] =
 	"                         needs more rounds than were recorded simply ends.\n"
 	"  --help, -h             this text.\n"
 	"\n"
-	"Without a backend flag, an interactive launch lists local / remote / reds /\n"
-	"anthropic\n"
-	"and preselects the one used last (remembered in active-backend.conf); a flag\n"
-	"skips the picker, and off a terminal the last choice is reused silently.\n"
+	"Without a backend flag, an interactive launch lists snr / local / remote /\n"
+	"reds / anthropic and preselects snr; the one used last is marked. A flag or\n"
+	"SPEARKA_CHAT_PROVIDER skips the picker, and off a terminal snr is used.\n"
 	"\n"
 	"Tools always run in the current directory, whatever the corpus. To work on\n"
 	"another tree, cd into it first — no flag relocates the workspace.\n"
@@ -112,7 +112,10 @@ const char startup_banner_help_text[] =
 	"ENVIRONMENT  (machine-wide defaults; local.conf in the configuration directory)\n"
 	"  ANTHROPIC_API_KEY   Anthropic credential; an `ant auth login` session is\n"
 	"                      used when it is unset.\n"
-	"  SPEARKA_API_BASE      OpenAI-compatible endpoint (default 127.0.0.1:8080/v1).\n"
+	"  SPEARKA_CHAT_PROVIDER provider when no flag names one; SPEARKA_CHAT_MODEL is\n"
+	"                      its model.\n"
+	"  SPEARKA_API_BASE      OpenAI-compatible endpoint (default 127.0.0.1:8080/v1);\n"
+	"                      needs the openai-compatible provider to be named.\n"
 	"  SPEARKA_MODEL         GGUF path served by spearka-server, overriding\n"
 	"                      active-model.conf. SPEARKA_LORA likewise for the adapter.\n"
 	;
@@ -222,10 +225,11 @@ void startup_banner_print_help(void)
 /**
  * @brief Names the backend the banner reports: never blank, never ambiguous.
  *
- * @param provider  The model provider; "anthropic" names the Anthropic API.
+ * @param provider  The model provider; "anthropic" names the Anthropic API,
+ *                  "snr" the native runtime.
  * @param api_base  Endpoint of an OpenAI-compatible backend.
- * @return "anthropic API"; else SPEARKA_BACKEND_LABEL when the launcher set
- *         it; else a name derived from the port of the endpoint.
+ * @return "anthropic API" or "native runtime"; else SPEARKA_BACKEND_LABEL when
+ *         the launcher set it; else a name derived from the port of the endpoint.
  */
 
 const char *startup_banner_backend_label(const char *provider, const char *api_base)
@@ -234,6 +238,9 @@ const char *startup_banner_backend_label(const char *provider, const char *api_b
 
 	if (sp_streq(provider, "anthropic"))
 		return "anthropic API";
+
+	if (sp_streq(provider, "snr"))
+		return "native runtime";
 
 	/*
 	 * The launcher knows which host it tunnelled to; a port number does

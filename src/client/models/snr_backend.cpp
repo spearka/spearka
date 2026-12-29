@@ -17,6 +17,8 @@
 #include <common/sp_re.h>
 #include <common/sp_time.h>
 
+#include <client/models/snr_tools.h>
+
 #define MIN_BLOCKS 2
 #define MAX_BLOCKS 40
 #define MAX_SHARDS 32
@@ -678,48 +680,39 @@ const char *SnrBackend::discover_model_name()
 }
 
 /**
- * @brief Writes a text conversation as the local client reads it.
+ * @brief Writes a conversation as the local client reads it.
  *
  * The client applies the chat template; the messages stay separate until then,
  * so that no text can pass for the start of another message.
  *
- * @param messages  List of message dicts, the system one first when there is one.
+ * @param messages  List of OpenAI-format message dicts.
+ * @param tools     List of the OpenAI tool declarations offered; may be NULL.
  * @param prompt    Receives the JSON text.
  * @return NULL, or why the backend cannot answer this conversation.
  */
 
-static const char *serialize_chat(const sp_val *messages, const char **prompt)
+static const char *serialize_chat(const sp_val *messages, const sp_val *tools, const char **prompt)
 {
-	size_t count = messages && spv_is_list(messages) ? spv_len(messages) : 0;
-	sp_val *list = spv_list();
-	size_t first = 0;
+	sp_val *list = NULL;
+	const char *error;
+	size_t count;
 	size_t i;
 
+	error = snr_tools_lower(messages, tools, &list);
+
+	if (error)
+		return error;
+
+	count = spv_len(list);
+
 	for (i = 0; i < count; i++) {
-		const sp_val *message = spv_at(messages, i);
-		const sp_val *content = spv_get(message, "content");
-		const char *role = spv_str_or(spv_get(message, "role"), "");
-		const char *text;
-
-		if (i == 0 && sp_streq(role, "system"))
-			first = 1;
-		else if (!sp_streq(role, (i - first) % 2 ? "assistant" : "user"))
-			return "an SNR chat takes user and assistant messages in turn";
-
-		/* Anything else in a message, such as tool calls, would be lost. */
-
-		if (spv_len(message) != 2 || !content || !spv_is_str(content))
-			return "an SNR chat takes one text in each message";
-
-		text = spv_as_str(content);
+		const char *text = spv_get_str(spv_at(list, (int64_t)i), "content");
 
 		if (!sp_utf8_valid(text, strlen(text)))
 			return "an SNR chat takes UTF-8 text only";
-
-		spv_append(list, spv_dict_of("role", spv_str(role), "content", spv_str(text), NULL));
 	}
 
-	if (count <= first || (count - first) % 2 == 0)
+	if (!count || !sp_streq(spv_get_str(spv_at(list, -1), "role"), "user"))
 		return "an SNR chat must end with a user message";
 
 	*prompt = sp_json_dumps_ex(spv_dict_of("version", spv_int(1), "messages", list, NULL),
@@ -739,41 +732,118 @@ static const char *serialize_chat(const sp_val *messages, const char **prompt)
 }
 
 /**
+ * @brief Gives the OpenAI declarations of canonical tools.
+ *
+ * @param tools  Vector of ToolDefinition *.
+ * @return The list.
+ */
+
+static sp_val *tool_declarations(const Vec *tools)
+{
+	sp_val *list = spv_list();
+	size_t i;
+
+	for (i = 0; i < tools->len; i++) {
+		const ToolDefinition *tool = SP_VEC_AT(ToolDefinition, tools, i);
+		sp_val *function = spv_dict_of("name", spv_str(tool->name), "description",
+					       spv_str(sp_or(tool->description, "")), NULL);
+
+		if (tool->input_schema)
+			spv_set(function, "parameters", spv_copy(tool->input_schema));
+
+		spv_append(list, spv_dict_of("type", spv_str("function"), "function", function, NULL));
+	}
+
+	return list;
+}
+
+/**
+ * @brief Adds a canonical message in the OpenAI format.
+ *
+ * @param messages  Receives one message, and one more for each tool result.
+ * @param message   The message.
+ */
+
+static void add_message(sp_val *messages, const ConversationMessage *message)
+{
+	Buf *text = Buf::create();
+	sp_val *calls = spv_list();
+	sp_val *item;
+	size_t i;
+
+	for (i = 0; i < message->content->len; i++) {
+		const ContentBlock *block = SP_VEC_AT(ContentBlock, message->content, i);
+
+		if (block->kind == CONTENT_BLOCK_TEXT) {
+			text->add(static_cast<const TextBlock *>(block)->text);
+		} else if (block->kind == CONTENT_BLOCK_TOOL_USE) {
+			const ToolUseBlock *call = static_cast<const ToolUseBlock *>(block);
+
+			spv_append(calls, spv_dict_of(
+				"function", spv_dict_of("name", spv_str(call->name), "arguments",
+							spv_str(sp_json_dumps(call->arguments)), NULL),
+				NULL));
+		} else {
+			const ToolResultBlock *result = static_cast<const ToolResultBlock *>(block);
+
+			spv_append(messages, spv_dict_of("role", spv_str("tool"), "content",
+							 spv_str(sp_or(result->content, "")), NULL));
+		}
+	}
+
+	item = spv_dict_of("role", spv_str(message->role), "content", spv_str(text->str()), NULL);
+
+	if (spv_len(calls))
+		spv_set(item, "tool_calls", calls);
+
+	spv_append(messages, item);
+}
+
+/**
  * @brief Finds the prompt of a canonical conversation, for a chat.
  *
  * @param system        The system text; empty for none.
  * @param conversation  Vector of ConversationMessage *.
- * @param offered       Whether tools are offered.
+ * @param tools         List of the OpenAI tool declarations offered; may be NULL.
  * @param prompt        Receives the text.
  * @return NULL, or why the backend cannot answer this conversation.
  */
 
-static const char *chat_prompt(const char *system, const Vec *conversation, bool offered,
+static const char *chat_prompt(const char *system, const Vec *conversation, const sp_val *tools,
 			       const char **prompt)
 {
 	sp_val *messages = spv_list();
 	size_t i;
 
-	if (offered)
-		return "SNR does not support tools";
-
 	if (!sp_empty(system))
 		spv_append(messages, spv_dict_of("role", spv_str("system"), "content", spv_str(system),
 						 NULL));
 
-	for (i = 0; conversation && i < conversation->len; i++) {
-		const ConversationMessage *message = SP_VEC_AT(ConversationMessage, conversation, i);
-		const ContentBlock *block = static_cast<const ContentBlock *>(Vec::at(message->content, 0));
+	for (i = 0; conversation && i < conversation->len; i++)
+		add_message(messages, SP_VEC_AT(ConversationMessage, conversation, i));
 
-		if (message->content->len != 1 || block->kind != CONTENT_BLOCK_TEXT)
-			return "an SNR chat takes one text in each message";
+	return serialize_chat(messages, tools, prompt);
+}
 
-		spv_append(messages,
-			   spv_dict_of("role", spv_str(message->role), "content",
-				       spv_str(static_cast<const TextBlock *>(block)->text), NULL));
-	}
+/**
+ * @brief Reads the tool calls of an answer, when there may be some.
+ *
+ * @param tools   List of the tool declarations offered; NULL or empty for none.
+ * @param result  The run; its text loses the calls, its error is set when they
+ *                are refused.
+ * @return The calls, a list.
+ */
 
-	return serialize_chat(messages, prompt);
+static sp_val *answer_calls(const sp_val *tools, struct snr_result *result)
+{
+	sp_val *calls = spv_list();
+
+	/* Without tools on offer, or cut by a limit, a written call is only text. */
+
+	if (spv_len(tools) && sp_streq(result->stop, "eog"))
+		result->error = snr_tools_parse(result->text, tools, &result->text, &calls);
+
+	return calls;
 }
 
 /**
@@ -793,7 +863,7 @@ static const char *conversation_prompt(const char *system, const Vec *conversati
 	const ContentBlock *block;
 
 	if (offered)
-		return "SNR does not support tools";
+		return "a raw SNR prompt takes no tools";
 
 	if (!sp_empty(system))
 		return "SNR applies no chat template: it takes no system text";
@@ -822,9 +892,13 @@ ModelTurn *SnrBackend::complete(const char *system, const Vec *conversation, con
 	struct snr_request request = { 0 };
 	struct snr_result result = { 0 };
 	bool offered = use_tools && tools && tools->len;
+	sp_val *declared = offered ? tool_declarations(tools) : NULL;
+	Vec *calls = Vec::create();
+	const sp_val *call;
+	sp_val *found;
 
 	result.error = this->chat ?
-			       chat_prompt(system, conversation, offered, &request.prompt) :
+			       chat_prompt(system, conversation, declared, &request.prompt) :
 			       conversation_prompt(system, conversation, offered, &request.prompt);
 
 	if (!result.error) {
@@ -836,10 +910,17 @@ ModelTurn *SnrBackend::complete(const char *system, const Vec *conversation, con
 			return NULL;
 	}
 
+	found = result.error ? spv_list() : answer_calls(declared, &result);
+
 	if (result.error)
 		return ModelTurn::create(NULL, NULL, STOP_REASON_ERROR, NULL, result.error);
 
-	return ModelTurn::create(result.text, NULL,
+	SPV_LIST_FOREACH(found, call)
+		calls->push(ModelToolCall::create(spv_get_str(call, "id"), spv_get_str(call, "name"),
+						  sp_json_loads(spv_get_str(call, "arguments"))));
+
+	return ModelTurn::create(result.text, calls,
+				 calls->len ? STOP_REASON_TOOL_USE :
 				 sp_streq(result.stop, "eog") ? STOP_REASON_END_TURN :
 								STOP_REASON_MAX_TOKENS,
 				 spv_dict_of("input_tokens", spv_int(result.prompt_tokens),
@@ -862,7 +943,7 @@ static const char *messages_prompt(const sp_val *messages, const sp_val *tools, 
 	const sp_val *content;
 
 	if (tools && spv_len(tools))
-		return "SNR does not support tools";
+		return "a raw SNR prompt takes no tools";
 
 	if (!messages || !spv_is_list(messages) || spv_len(messages) != 1)
 		return "SNR applies no chat template: it takes one message, without a history";
@@ -886,13 +967,12 @@ RawTurn *SnrBackend::complete_messages(const sp_val *messages, const sp_val *too
 {
 	struct snr_request request = { 0 };
 	struct snr_result result = { 0 };
+	sp_val *calls;
 
 	if (!this->chat)
 		result.error = messages_prompt(messages, tools, &request.prompt);
-	else if (tools && spv_len(tools))
-		result.error = "SNR does not support tools";
 	else
-		result.error = serialize_chat(messages, &request.prompt);
+		result.error = serialize_chat(messages, tools, &request.prompt);
 
 	if (!result.error && max_tokens < 1)
 		result.error = "the reply cap must be positive";
@@ -909,10 +989,14 @@ RawTurn *SnrBackend::complete_messages(const sp_val *messages, const sp_val *too
 			return NULL;
 	}
 
+	calls = result.error ? spv_list() : answer_calls(tools, &result);
+
 	if (result.error)
 		return RawTurn::create(NULL, NULL, NULL, NULL, NULL, result.error, NULL);
 
-	return RawTurn::create(result.text, NULL, sp_streq(result.stop, "eog") ? "stop" : "length",
+	return RawTurn::create(result.text, calls,
+			       spv_len(calls) ? "tool_calls" :
+			       sp_streq(result.stop, "eog") ? "stop" : "length",
 			       NULL,
 			       spv_dict_of("prompt_tokens", spv_int(result.prompt_tokens),
 					   "completion_tokens", spv_int(result.generated_tokens),

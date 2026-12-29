@@ -1293,6 +1293,11 @@ static int output_reserve(bool on_core, int64_t *reserve)
 
 	*reserve = sp_to_int(sp_env_get("SPEARKA_MAX_TOKENS", "8192"));
 
+	/* A reserve larger than the window would leave no room for any context. */
+
+	if (ctx_limit && *reserve >= ctx_limit)
+		*reserve = ctx_limit / 4;
+
 	return sp_err() ? -1 : 0;
 }
 

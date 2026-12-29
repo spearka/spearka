@@ -8,6 +8,8 @@
 
 #include <common/sp_test.h>
 
+#include <stdlib.h>
+
 #include <client/cli/model_io.h>
 #include <client/models/model_backend.h>
 
@@ -22,12 +24,14 @@ static void test_provider_from_argv(void)
 	SP_EXPECT_INT(model_io_model_provider_from_argv(
 			      Strv::of("--provider", "anthropic", "--model=x", "--model", "y", NULL),
 			      &provider, &model),
-		      0);
+		      1);
 	SP_EXPECT_STR(provider, "anthropic");
 	SP_EXPECT_STR(model, "y");
 	SP_EXPECT_INT(model_io_model_provider_from_argv(Strv::create(), &provider, &model), 0);
-	SP_EXPECT_STR(provider, "openai-compatible");
+	SP_EXPECT_STR(provider, "snr");
 	SP_EXPECT(model == NULL);
+	SP_EXPECT_INT(model_io_model_provider_from_argv(Strv::of("--reds", NULL), &provider, &model), 1);
+	SP_EXPECT_STR(provider, "openai-compatible");
 	SP_EXPECT_INT(model_io_model_provider_from_argv(Strv::of("--provider=bad", NULL),
 							&provider, &model),
 		      -1);
@@ -36,8 +40,41 @@ static void test_provider_from_argv(void)
 	sp_err_clear();
 	SP_EXPECT_INT(model_io_model_provider_from_argv(Strv::of("--provider", "snr", NULL),
 							&provider, &model),
-		      0);
+		      1);
 	SP_EXPECT_STR(provider, "snr");
+}
+
+/**
+ * @brief The environment names the provider when no flag does.
+ */
+
+static void test_provider_from_environment(void)
+{
+	const char *provider = NULL, *model = NULL;
+
+	if (setenv("SPEARKA_CHAT_PROVIDER", "openai-compatible", 1) != 0
+	    || setenv("SPEARKA_CHAT_MODEL", "m", 1) != 0)
+		return;
+	SP_EXPECT_INT(model_io_model_provider_from_argv(Strv::create(), &provider, &model), 1);
+	SP_EXPECT_STR(provider, "openai-compatible");
+	SP_EXPECT_STR(model, "m");
+	SP_EXPECT_INT(model_io_model_provider_from_argv(Strv::of("--provider=snr", NULL), &provider,
+							&model),
+		      1);
+	SP_EXPECT_STR(provider, "snr");
+	SP_EXPECT(model == NULL);
+
+	/* The POSIX environment: setenv() and unsetenv(), not sp_env_set(). */
+
+	if (setenv("SPEARKA_CHAT_PROVIDER", "bad", 1) != 0)
+		return;
+	SP_EXPECT_INT(model_io_model_provider_from_argv(Strv::create(), &provider, &model), -1);
+	sp_err_clear();
+
+	/* The two variables go away again, so the next test starts from the same state. */
+
+	if (unsetenv("SPEARKA_CHAT_PROVIDER") != 0 || unsetenv("SPEARKA_CHAT_MODEL") != 0)
+		return;
 }
 
 /**
@@ -143,7 +180,14 @@ static void test_served_context_window(void)
 int main(void)
 {
 	sp_init();
+
+	/* POSIX environment: the two variables go away before the run, so that the
+	 * tests see the machine's environment and not a leftover of a previous one. */
+
+	if (unsetenv("SPEARKA_CHAT_PROVIDER") != 0 || unsetenv("SPEARKA_CHAT_MODEL") != 0)
+		return 1;
 	SP_RUN(test_provider_from_argv);
+	SP_RUN(test_provider_from_environment);
 	SP_RUN(test_sanitize_history);
 	SP_RUN(test_resolve_context_window);
 	SP_RUN(test_served_context_window);

@@ -64,8 +64,9 @@ Check the endpoint directly:
 ``SPEARKA_API_BASE`` is the endpoint the session talks to, ending in ``/v1``;
 the port each backend listens on is in :doc:`/model/backends`.  The banner
 names the backend the session is talking to. If it names one you did
-not expect, a remembered choice in ``active-backend.conf`` is being reused —
-pass the backend flag explicitly.
+not expect, look for ``SPEARKA_CHAT_PROVIDER`` in the environment or in
+``local.conf``, or pass the backend flag explicitly. The default, ``snr``, uses no
+endpoint (:ref:`snr_backend`).
 
 Where the backend is reached over an SSH tunnel, the flag opens the tunnel but
 does not start the server on the far side.

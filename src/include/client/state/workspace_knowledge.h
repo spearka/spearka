@@ -922,11 +922,10 @@ SP_EXC_DECLARE(RealStateInTest);
  * @brief Where the knowledge database is.
  *
  * SPEARKA_KNOWLEDGE_DB, else knowledge.sqlite3 under the state root.
+ * An unconfigured test uses its own temporary state root instead of the
+ * operator's knowledge store.
  *
  * @return The file name; NULL with a pending error.
- * @exception RealStateInTest for a test run that names neither
- *            SPEARKA_KNOWLEDGE_DB nor SPEARKA_STATE_DIR: the default is a
- *            person's own knowledge, and no test may open it.
  */
 
 char *workspace_knowledge_default_path(void);

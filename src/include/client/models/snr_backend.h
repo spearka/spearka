@@ -36,18 +36,21 @@
 int snr_backend_context_from_env(int64_t *context);
 
 /**
- * @brief One raw prompt or one text conversation in, one greedy completion out.
+ * @brief One raw prompt or one conversation in, one greedy completion out.
  *
  * As created, the backend supports a single user message of plain text, used
- * as it is. A system text or a history give an error turn: no chat template is
- * applied, so they could not reach the model as intended.
+ * as it is. A system text, a history or tools give an error turn: no chat
+ * template is applied, so they could not reach the model as intended.
  *
- * With chat set, it takes a system text and a history of user and assistant
- * texts, which the local client renders with the chat template of its package.
- * There is no template to fall back on: a package without one gives an error
- * turn.
+ * With chat set, as a session has it, it takes the system text, the history and
+ * the tools that the harness composed, and adds nothing of its own to them. The
+ * local client renders them with the chat template of its package. There is no
+ * template to fall back on: a package without one gives an error turn.
  *
- * Tools, and content that is not text, always give an error turn.
+ * The client knows texts only, so snr_tools.h writes the tools and reads the
+ * calls. A call is given to the harness only when tools were offered, it names
+ * one of them, it is well formed and the model ended its answer itself. A
+ * refused one gives an error turn, without any call.
  *
  * The text arrives in one piece, at the end. The configured temperature and
  * thinking profile do not apply.
@@ -86,10 +89,10 @@ public:
 	 *
 	 * @param system        Must be empty, unless chat is set.
 	 * @param conversation  One user message with one text block. When chat is
-	 *                      set, such messages from the user and the assistant in
-	 *                      turn, the first and the last from the user.
-	 * @param tools         Must be empty when use_tools is set.
-	 * @param use_tools     Whether the tools are offered.
+	 *                      set, any history that ends with a user message, tool
+	 *                      calls and results included.
+	 * @param tools         Vector of ToolDefinition *; may be NULL.
+	 * @param use_tools     Whether the tools are offered; needs chat.
 	 * @param on_token      Called once, when the text has arrived; may be NULL.
 	 * @param on_token_ctx  Context of on_token.
 	 * @return The turn; an error turn for an unsupported request or a failed
@@ -106,9 +109,10 @@ public:
 	 * @brief Generates the continuation of an OpenAI-format history.
 	 *
 	 * @param messages      One {"role": "user", "content": text}. When chat is
-	 *                      set, an optional system message, then the messages as
-	 *                      in complete().
-	 * @param tools         Must be empty.
+	 *                      set, the messages of snr_tools_lower(), the last one
+	 *                      from the user or a tool.
+	 * @param tools         List of the OpenAI tool declarations offered; needs
+	 *                      chat. NULL or empty for none.
 	 * @param max_tokens    Reply cap; the configured one applies when it is lower.
 	 * @param on_token      Called once, when the text has arrived; may be NULL.
 	 * @param on_token_ctx  Context of on_token.

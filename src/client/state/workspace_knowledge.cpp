@@ -2727,11 +2727,10 @@ int64_t WorkspaceKnowledgeDoor::run(const char *command, const char **output)
  * @brief Where the knowledge database is.
  *
  * SPEARKA_KNOWLEDGE_DB, else knowledge.sqlite3 under the state root.
+ * An unconfigured test uses its own temporary state root instead of the
+ * operator's knowledge store.
  *
  * @return The file name; NULL with a pending error.
- * @exception RealStateInTest for a test run that names neither
- *            SPEARKA_KNOWLEDGE_DB nor SPEARKA_STATE_DIR: the default is a
- *            person's own knowledge, and no test may open it.
  */
 
 char *workspace_knowledge_default_path(void)
@@ -2741,9 +2740,11 @@ char *workspace_knowledge_default_path(void)
 	if (!sp_empty(configured))
 		return sp_strdup(configured);
 
-	if (state_paths_under_test() && sp_empty(sp_env_get("SPEARKA_STATE_DIR", NULL)))
-		return static_cast<char*>(sp_raise(&RealStateInTest, "a test must give the knowledge store its own "
-				"path (SPEARKA_KNOWLEDGE_DB or SPEARKA_STATE_DIR)"));
+	if (state_paths_under_test() && sp_empty(sp_env_get("SPEARKA_STATE_DIR", NULL))) {
+		const char *state = state_paths_test_state_root();
+
+		return state ? sp_path_div(state, "knowledge.sqlite3", NULL) : NULL;
+	}
 
 	return sp_path_div(state_paths_state_dir(), "knowledge.sqlite3", NULL);
 }

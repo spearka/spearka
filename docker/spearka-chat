@@ -19,19 +19,24 @@ case " $* " in
            && MODEL=(--provider "$SPEARKA_CHAT_PROVIDER" ${SPEARKA_CHAT_MODEL:+--model "$SPEARKA_CHAT_MODEL"}) ;;
 esac
 
-# With no model named anywhere the session would open on a local server that
-# is not there, and only say so at the first question.
+# With no model named anywhere the session would only refuse to start, naming
+# SNR variables: say here how a container is given a model.
 
 case " $* " in
     *" --provider"*|*" --api-base"*|*" --reds "*|*" --remote "*|*" --local "*|*" --help "*|*" -h "*) ;;
-    *) if [ -z "$SPEARKA_CHAT_PROVIDER" ] && [ -z "$SPEARKA_API_BASE" ]; then
+    *) if [ -z "$SPEARKA_CHAT_PROVIDER" ] && [ -z "$SPEARKA_API_BASE" ] &&
+           [ -z "$SPEARKA_SNR_HOST" ]; then
            cat >&2 <<'MSG'
 spearka-chat: no model is configured, so SPEARKA could not answer.
 
 Leave this shell, name the model in ~/.config/spearka/local.conf on your
 machine, and run spearka again:
 
-    SPEARKA_PROVIDER=anthropic          a hosted model, with its key
+    SPEARKA_PROVIDER=snr                native runtime (default)
+    SPEARKA_SNR_HOST=<account>@<host>
+    # configure the worker, packages and limits as in the SNR backend docs
+
+or  SPEARKA_PROVIDER=anthropic          a hosted model, with its key
     SPEARKA_MODEL=<model name>
     ANTHROPIC_API_KEY=<key>
 

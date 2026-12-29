@@ -256,7 +256,12 @@ def relay(options, worker, client):
 	# are arguments; the actual binary protocol travels via the socketpair.
 
 	ssh = ["ssh", "-T", "-o", "BatchMode=yes", "-o", "StrictHostKeyChecking=yes",
-	       "-o", "ClearAllForwardings=yes", options.host, shlex.join(worker)]
+	       "-o", "ClearAllForwardings=yes"]
+	# The Docker launcher already exposes the host's known hosts read-only.
+	# Reuse that file without copying keys or weakening host verification.
+	if os.path.isfile("/run/spearka/known_hosts"):
+		ssh.extend(["-o", "GlobalKnownHostsFile=/run/spearka/known_hosts"])
+	ssh.extend([options.host, shlex.join(worker)])
 	left, right = socket.socketpair()
 	remote = local = None
 	try:

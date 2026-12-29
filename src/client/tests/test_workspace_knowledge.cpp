@@ -9,6 +9,7 @@
 #include <common/sp_fs.h>
 #include <common/sp_test.h>
 #include <client/state/workspace_knowledge.h>
+#include <client/state/state_paths.h>
 
 static const char *dir;
 static Strv *audited;
@@ -144,6 +145,32 @@ static void test_store(void)
 }
 
 /**
+ * @brief An unconfigured test gets its own knowledge path automatically.
+ */
+static void test_default_path(void)
+{
+	const char *state;
+
+	sp_env_unset("SPEARKA_KNOWLEDGE_DB");
+	sp_env_unset("SPEARKA_STATE_DIR");
+	state = state_paths_test_state_root();
+	SP_EXPECT(state != NULL);
+	if (!state)
+		return;
+
+	SP_EXPECT_STR(workspace_knowledge_default_path(),
+		      sp_path_div(state, "knowledge.sqlite3", NULL));
+	sp_env_set("SPEARKA_STATE_DIR", dir);
+	SP_EXPECT_STR(workspace_knowledge_default_path(),
+		      sp_path_div(dir, "knowledge.sqlite3", NULL));
+	sp_env_set("SPEARKA_KNOWLEDGE_DB", sp_path_div(dir, "explicit.sqlite3", NULL));
+	SP_EXPECT_STR(workspace_knowledge_default_path(),
+		      sp_path_div(dir, "explicit.sqlite3", NULL));
+	sp_env_unset("SPEARKA_KNOWLEDGE_DB");
+	sp_env_unset("SPEARKA_STATE_DIR");
+}
+
+/**
  * @brief Runs every test of this file.
  *
  * @return 0 when every check passed, 1 otherwise.
@@ -154,6 +181,7 @@ int main(int argc, char **argv)
 	sp_init();
 	sp_app_init(argc, argv);
 	dir = sp_fs_mkdtemp("spearka-test-knowledge-", NULL, NULL);
+	SP_RUN(test_default_path);
 	SP_RUN(test_texts);
 	SP_RUN(test_store);
 	sp_fs_rmtree(dir, true);

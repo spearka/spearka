@@ -59,9 +59,9 @@ Command line
    * - ``spearka-chat --no-network``
      - no network in any mode
    * - ``spearka-chat --local`` / ``--remote`` / ``--reds``
-     - which backend to talk to; without one, an interactive launch shows a
-       picker and preselects the last choice. ``--pod`` is an alias of
-       ``--remote``
+     - use an inference server instead of the native SNR runtime; without a
+       flag, an interactive launch shows a picker and preselects ``snr``.
+       ``--pod`` is an alias of ``--remote``
    * - ``spearka-chat --remote --pod-host H --pod-port P``
      - point at a remote pod without editing ``local.conf``
    * - ``spearka-chat --provider anthropic --model <id>``

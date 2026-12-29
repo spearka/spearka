@@ -101,10 +101,12 @@ Endpoint and model
    * - Flag / variable
      - Meaning
    * - ``--api-base`` · ``SPEARKA_API_BASE``
-     - OpenAI-compatible endpoint URL
-   * - ``--provider``
-     - ``openai-compatible`` (default) or ``anthropic``; ``snr`` is
-       experimental, a text-only chat
+     - OpenAI-compatible endpoint URL; the ``openai-compatible`` provider must
+       be named with it
+   * - ``--provider`` · ``SPEARKA_CHAT_PROVIDER``
+     - ``snr`` (default), ``openai-compatible`` or ``anthropic``
+   * - ``SPEARKA_CHAT_MODEL``
+     - the ``--model`` that goes with ``SPEARKA_CHAT_PROVIDER``
    * - ``SPEARKA_SNR_*``
      - the worker, packages and limits of ``snr`` (:ref:`snr_backend`)
    * - ``--model``

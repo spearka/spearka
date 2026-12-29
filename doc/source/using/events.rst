@@ -70,7 +70,8 @@ Events
        ``changed`` (seconds since 1970)
    * - ``error``
      - ``code`` and ``text``. ``conversation_held``: another process has this
-       conversation, and the session ends
+       conversation, and the session ends. ``backend_refused``: the model
+       backend cannot be used, and the program exits with status 1
    * - ``end``
      - the session ended as asked
 

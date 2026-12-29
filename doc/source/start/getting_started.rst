@@ -67,17 +67,20 @@ the usual arrangement, and the rest of this page assumes it.
 Configure a model backend
 =========================
 
-``spearka-chat`` talks to an OpenAI-compatible endpoint. Without a flag it asks
-which backend to use and remembers the answer:
+``spearka-chat`` uses the native SNR runtime by default, configured as
+:ref:`snr_backend` describes. Without a flag it asks which backend to use, and
+``snr`` is preselected. An inference server is an explicit choice:
 
 .. code-block:: console
 
+   $ spearka-chat                                            # the native SNR runtime
    $ spearka-chat --local                                    # llama-server on 127.0.0.1:8080
-   $ spearka-chat --api-base http://gpu-host:8080/v1         # any OpenAI-compatible endpoint
+   $ spearka-chat --provider openai-compatible \
+                  --api-base http://gpu-host:8080/v1         # any OpenAI-compatible endpoint
    $ spearka-chat --provider anthropic --model <model-id>    # the Anthropic API
 
 The Anthropic backend serves questions and normative answers; changes run on
-the :term:`coding core`, which needs an OpenAI-compatible endpoint. Serving a model
+the :term:`coding core`, which needs SNR or an OpenAI-compatible endpoint. Serving a model
 yourself is covered in :doc:`/model/model`.
 
 Use a project

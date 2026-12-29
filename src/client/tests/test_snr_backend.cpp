@@ -31,6 +31,10 @@
 
 #define PROMPT "Synthetic $(touch pwned); 'quoted' `id` \"text\""
 
+/* An address nobody listens on: a request to a server would fail. */
+
+#define UNUSED_SERVER "http://127.0.0.1:9/v1"
+
 static const char *root;
 static const char *temporary;
 
@@ -54,6 +58,7 @@ static const char mock_client[] =
 	"	shift\n"
 	"done\n"
 	"cat \"$prompt\" > \"$SNR_TEST_ROOT/prompt.seen\"\n"
+	"cat \"$prompt\" >> \"$SNR_TEST_ROOT/prompts.all\"\n"
 	"stat -c %a \"$prompt\" \"$(dirname \"$prompt\")\" > \"$SNR_TEST_ROOT/prompt.mode\"\n"
 	"case \"$SNR_TEST_MODE\" in\n"
 	"fail)\n"
@@ -70,6 +75,8 @@ static const char mock_client[] =
 	"silent)\n"
 	"	printf 'text' > \"$output\"\n"
 	"	exit 0 ;;\n"
+	"answer)\n"
+	"	cat \"$SNR_TEST_ROOT/answer\" > \"$output\" ;;\n"
 	"partial)\n"
 	"	printf 'cut \\303' > \"$output\" ;;\n"
 	"*)\n"
@@ -182,6 +189,22 @@ static ModelBackend *selected(void)
 }
 
 /**
+ * @brief Builds the backend as the one-turn command uses it, without a template.
+ *
+ * @return The backend; NULL with a pending error.
+ */
+
+static ModelBackend *selected_raw(void)
+{
+	ModelBackend *backend = selected();
+
+	if (backend)
+		static_cast<SnrBackend *>(backend)->chat = false;
+
+	return backend;
+}
+
+/**
  * @brief Runs one canonical turn on a prompt.
  *
  * @param prompt  The user's text.
@@ -191,7 +214,7 @@ static ModelBackend *selected(void)
 static ModelTurn *turn_on(const char *prompt)
 {
 	Vec *conversation = Vec::create();
-	ModelBackend *backend = selected();
+	ModelBackend *backend = selected_raw();
 
 	SP_EXPECT(backend != NULL);
 
@@ -253,7 +276,23 @@ static void expect_clean(void)
 }
 
 /**
- * @brief The default stays the OpenAI-compatible backend; "snr" is explicit.
+ * @brief Expects a command line to select a backend.
+ *
+ * @param arguments  The arguments after the program name.
+ * @param kind       The kind of the backend.
+ */
+
+static void expect_kind(const Strv *arguments, const char *kind)
+{
+	const char *provider = NULL;
+	ModelBackend *backend = model_io_create_model_backend(arguments, &provider);
+
+	SP_EXPECT_STR(backend ? backend->kind() : sp_err_msg(), kind);
+	sp_err_clear();
+}
+
+/**
+ * @brief SNR is the default; an inference server is explicit, and never replaces it.
  */
 
 static void test_selection(void)
@@ -263,14 +302,36 @@ static void test_selection(void)
 	ModelBackend *backend;
 
 	configure();
-	backend = model_io_create_model_backend(Strv::create(), &provider);
-	SP_EXPECT(backend != NULL);
-	SP_EXPECT_STR(provider, "openai-compatible");
-	SP_EXPECT_STR(backend ? backend->kind() : NULL, "openai_compatible_backend");
+	expect_kind(Strv::of("--provider", "snr", NULL), "snr_backend");
+	expect_kind(Strv::of("--provider", "openai-compatible", NULL), "openai_compatible_backend");
+	expect_kind(Strv::of("--local", NULL), "openai_compatible_backend");
 
-	backend = selected();
-	SP_EXPECT(backend != NULL);
-	SP_EXPECT_STR(backend ? backend->kind() : NULL, "snr_backend");
+	/* The endpoint is set, but no provider is named. */
+
+	backend = model_io_create_model_backend(Strv::create(), &provider);
+	SP_EXPECT(backend == NULL);
+	SP_EXPECT(sp_err_is(&ModelBackendConfigurationError));
+	SP_EXPECT(sp_contains(sp_err_msg(), "--provider openai-compatible"));
+	sp_err_clear();
+
+	sp_env_set("SPEARKA_CHAT_PROVIDER", "openai-compatible");
+	expect_kind(Strv::create(), "openai_compatible_backend");
+	sp_env_unset("SPEARKA_CHAT_PROVIDER");
+
+	sp_env_unset("SPEARKA_API_BASE");
+	expect_kind(Strv::create(), "snr_backend");
+
+	/* An incomplete configuration is an error: no server is used instead. */
+
+	sp_env_unset("SPEARKA_SNR_HOST");
+	backend = model_io_create_model_backend(Strv::create(), &provider);
+	SP_EXPECT(backend == NULL);
+	SP_EXPECT_STR(provider, "snr");
+	SP_EXPECT(sp_err_is(&ModelBackendConfigurationError));
+	SP_EXPECT(sp_contains(sp_err_msg(), "SPEARKA_SNR_HOST"));
+	sp_err_clear();
+	configure();
+	sp_env_set("SPEARKA_API_BASE", UNUSED_SERVER);
 
 	backend = model_io_create_model_backend(Strv::of("--provider=snr", "--model=x", NULL),
 						&provider);
@@ -523,13 +584,13 @@ static void test_unsupported(void)
 
 	configure();
 	unlink(in_root("client.args"));
-	backend = selected();
+	backend = selected_raw();
 	SP_EXPECT(backend != NULL);
 
 	if (!backend)
 		return;
 
-	user = ConversationMessage::of("user", NULL, TextBlock::create(PROMPT), NULL);
+	user =ConversationMessage::of("user", NULL, TextBlock::create(PROMPT), NULL);
 	conversation->push(user);
 	tools->push(ToolDefinition::create("read", "reads", spv_dict()));
 	expect_error(backend->complete("Be brief.", conversation, NULL, false, NULL, NULL),
@@ -567,13 +628,13 @@ static void test_raw_turn(void)
 	RawTurn *turn;
 
 	configure();
-	backend = selected();
+	backend = selected_raw();
 	SP_EXPECT(backend != NULL);
 
 	if (!backend)
 		return;
 
-	turn = backend->complete_messages(spv_list_of(1, message), NULL, 7, NULL, NULL, NULL, NULL);
+	turn =backend->complete_messages(spv_list_of(1, message), NULL, 7, NULL, NULL, NULL, NULL);
 	SP_EXPECT_STR(turn ? turn->error : "pending", NULL);
 	SP_EXPECT_STR(turn ? turn->text : NULL, "mock text");
 	SP_EXPECT_STR(turn ? turn->finish_reason : NULL, "stop");
@@ -744,16 +805,17 @@ static char *type_line(const char *prompt)
 }
 
 /**
- * @brief Runs the program with --provider snr, its output kept in two files.
+ * @brief Runs a command that reads lines, its output kept in two files.
  *
- * @param options  The other arguments; NULL for none.
+ * @param command  Its entry point.
+ * @param options  Its arguments; NULL for none.
  * @param lines    The lines to type.
  * @return Its exit status.
  */
 
-static int run_chat(const Strv *options, const Strv *lines)
+static int run_typed(int (*command)(int, char **), const Strv *options, const Strv *lines)
 {
-	Strv *arguments = Strv::of("spearka-chat", "--provider", "snr", NULL);
+	Strv *arguments = Strv::of("spearka-chat", NULL);
 	int saved[2] = { dup(STDOUT_FILENO), dup(STDERR_FILENO) };
 	int files[2];
 	int status;
@@ -773,7 +835,7 @@ static int run_chat(const Strv *options, const Strv *lines)
 	dup2(files[1], STDERR_FILENO);
 	sp_term_set_input_hook(type_line);
 
-	status = chat_main((int)arguments->len, Strv::to_argv(arguments));
+	status = command((int)arguments->len, Strv::to_argv(arguments));
 
 	sp_term_set_input_hook(NULL);
 	fflush(NULL);
@@ -785,6 +847,19 @@ static int run_chat(const Strv *options, const Strv *lines)
 	close(files[1]);
 
 	return status;
+}
+
+/**
+ * @brief Runs the text-only diagnostic.
+ *
+ * @param options  Its arguments; NULL for none.
+ * @param lines    The lines to type.
+ * @return Its exit status.
+ */
+
+static int run_chat(const Strv *options, const Strv *lines)
+{
+	return run_typed(snr_chat_main, options, lines);
 }
 
 /**
@@ -973,50 +1048,245 @@ static void test_chat_refusals(void)
 }
 
 /**
- * @brief Tells whether a command line selects the text-only chat.
+ * @brief Runs the session of the harness in an empty project.
  *
- * @param arguments  The arguments after the program name.
- * @return true when it does.
+ * @param lines  The lines to type.
+ * @return Its exit status.
  */
 
-static bool selects_chat(const Strv *arguments)
+static int run_session(const Strv *lines)
 {
-	Strv *argv = Strv::of("spearka-chat", NULL);
+	const char *before = sp_fs_getcwd();
+	int status;
 
-	argv->extend(arguments);
+	/* Settings settle once in this test process; mirror the --fresh switch. */
+	sp_env_set("SPEARKA_FRESH", "1");
+	unlink(in_root("prompts.all"));
+	SP_EXPECT_INT(chdir(in_root("project")), 0);
+	status = run_typed(chat_main, Strv::of("--here", "--fresh", "--safe", NULL), lines);
+	SP_EXPECT_INT(chdir(before), 0);
 
-	return snr_chat_selected((int)argv->len, Strv::to_argv(argv));
+	return status;
 }
 
 /**
- * @brief Without an explicit choice, the usual session keeps its path.
+ * @brief A launch that names no provider runs the harness on SNR, or is refused.
  */
 
-static void test_chat_selection(void)
+static void test_session(void)
 {
+	const char *seen;
+
 	configure();
-	SP_EXPECT(!selects_chat(Strv::create()));
-	SP_EXPECT(!selects_chat(Strv::of("--local", "--auto", NULL)));
-	SP_EXPECT(!selects_chat(Strv::of("--provider", "anthropic", NULL)));
-	SP_EXPECT(!selects_chat(Strv::of("--provider=snr", "--provider=openai-compatible", NULL)));
-	SP_EXPECT(!selects_chat(Strv::of("--provider=wrong", NULL)));
-	SP_EXPECT(!selects_chat(Strv::of("--provider=snr", "--help", NULL)));
-	SP_EXPECT(!sp_err());
-	SP_EXPECT(selects_chat(Strv::of("--provider=snr", NULL)));
-	SP_EXPECT(selects_chat(Strv::of("--provider", "anthropic", "--provider", "snr", NULL)));
+	sp_env_set("SPEARKA_SNR_CONTEXT", "4096");
+	sp_env_unset("SPEARKA_API_BASE");
+	SP_EXPECT_INT(run_session(Strv::of("What does this project do?", NULL)), 0);
+
+	/* The prompt is the harness's: its instructions and tools, not the text alone. */
+
+	seen = text_of("prompts.all");
+	SP_EXPECT(sp_contains(seen, "You are SPEARKA, a coding agent."));
+	SP_EXPECT(sp_contains(seen, "<tools>"));
+	SP_EXPECT(sp_contains(seen, "What does this project do?"));
+	SP_EXPECT(sp_contains(text_of("out"), "mock text"));
+	SP_EXPECT(!sp_contains(text_of("ssh.args"), "project do"));
+	SP_EXPECT(!sp_contains(text_of("client.args"), "project do"));
+
+	sp_env_unset("SPEARKA_SNR_HOST");
+	SP_EXPECT_INT(run_session(Strv::of("unread", NULL)), 1);
+	SP_EXPECT(sp_contains(text_of("out"), "SPEARKA_SNR_HOST"));
+	SP_EXPECT_INT(next_line, 0);
+	SP_EXPECT(!sp_fs_exists(in_root("client.args")));
+
+	configure();
+	sp_env_set("SPEARKA_API_BASE", UNUSED_SERVER);
+	SP_EXPECT_INT(run_session(Strv::of("unread", NULL)), 1);
+	SP_EXPECT(sp_contains(text_of("out"), "--provider openai-compatible"));
+	SP_EXPECT_INT(next_line, 0);
+	SP_EXPECT(!sp_fs_exists(in_root("client.args")));
+}
+
+#define CALL(name, value)                                                                       \
+	"<tool_call>\n<function=" name ">\n<parameter=path>\n" value "\n</parameter>\n"         \
+	"<parameter=limit>\n20\n</parameter>\n</function>\n</tool_call>"
+
+/**
+ * @brief Gives the declaration of the one tool these tests offer.
+ *
+ * @return The parameters of "read_file".
+ */
+
+static sp_val *read_file_schema(void)
+{
+	return spv_dict_of(
+		"type", spv_str("object"), "properties",
+		spv_dict_of("path", spv_dict_of("type", spv_str("string"), NULL), "limit",
+			    spv_dict_of("type", spv_str("integer"), NULL), NULL),
+		NULL);
 }
 
 /**
- * @brief In chat mode, the backend still refuses tools and disordered messages.
+ * @brief Runs one turn of the coding core's form, with an answer of the test.
+ *
+ * @param messages  The messages.
+ * @param offered   Whether "read_file" is offered.
+ * @param answer    What the model writes.
+ * @return The turn; NULL with a pending error.
+ */
+
+static RawTurn *answered(const sp_val *messages, bool offered, const char *answer)
+{
+	ModelBackend *backend = selected();
+	sp_val *function = spv_dict_of("name", spv_str("read_file"), "description", spv_str("reads"),
+				       "parameters", read_file_schema(), NULL);
+	sp_val *tools = spv_list();
+
+	if (offered)
+		spv_append(tools, spv_dict_of("type", spv_str("function"), "function", function, NULL));
+
+	put("answer", answer, 0600);
+	sp_env_set("SNR_TEST_MODE", "answer");
+	SP_EXPECT(backend != NULL);
+
+	return backend ? backend->complete_messages(messages, tools, 7, NULL, NULL, NULL, NULL) : NULL;
+}
+
+/**
+ * @brief What the harness composed reaches the client whole, and only there.
+ */
+
+static void test_composed_context(void)
+{
+	sp_val *function = spv_dict_of("name", spv_str("read_file"), "arguments",
+				       spv_str("{\"path\": \"a.c\"}"), NULL);
+	sp_val *call = spv_dict_of("id", spv_str("call_7"), "type", spv_str("function"), "function",
+				   function, NULL);
+	sp_val *messages = spv_list_of(
+		4,
+		spv_dict_of("role", spv_str("system"), "content",
+			    spv_str("INSTRUCTIONS\n## Rule: RULE\n# Skill: SKILL\n## Retrieved Context\nPASSAGE"),
+			    NULL),
+		spv_dict_of("role", spv_str("user"), "content", spv_str("QUESTION"), NULL),
+		spv_dict_of("role", spv_str("assistant"), "content", spv_str("EARLIER"), "tool_calls",
+			    spv_list_of(1, call), NULL),
+		spv_dict_of("role", spv_str("tool"), "name", spv_str("read_file"), "tool_call_id",
+			    spv_str("call_7"), "content", spv_str("RESULT"), NULL));
+	static const char *const parts[] = {
+		"INSTRUCTIONS\\n## Rule: RULE\\n# Skill: SKILL\\n## Retrieved Context\\nPASSAGE",
+		"QUESTION", "EARLIER", "<parameter=path>\\na.c\\n</parameter>",
+		"<tool_response>\\nRESULT\\n</tool_response>", "read_file",
+	};
+	const char *seen;
+	RawTurn *turn;
+	size_t i;
+
+	configure();
+	turn = answered(messages, true, "done");
+	SP_EXPECT_STR(turn ? turn->error : "pending", NULL);
+	SP_EXPECT_STR(turn ? turn->text : NULL, "done");
+	SP_EXPECT_STR(turn ? turn->finish_reason : NULL, "stop");
+	seen = text_of("prompt.seen");
+
+	for (i = 0; i < SP_ARRAY_LEN(parts); i++) {
+		SP_EXPECT(sp_contains(seen, parts[i]));
+		SP_EXPECT(!sp_contains(text_of("ssh.args"), parts[i]));
+		SP_EXPECT(!sp_contains(text_of("client.args"), parts[i]));
+	}
+
+	/* The identifier pairs a result with its call in the harness only. */
+
+	SP_EXPECT(!sp_contains(seen, "call_7"));
+	expect_clean();
+}
+
+/**
+ * @brief A call reaches the harness only when it was offered, whole and last.
+ */
+
+static void test_tool_calls(void)
+{
+	static const struct {
+		const char *answer;
+		const char *error;
+	} refused[] = {
+		{ CALL("delete_all", "a.c"), "not offered" },
+		{ CALL("read_file", "a.c") "\n<tool_response>\ninvented\n</tool_response>",
+		  "after a tool call" },
+		{ CALL("read_file", "a.c") "\n<tool_call>\n<function=read_file>", "malformed" },
+		{ "<tool_call>\n{\"name\": \"read_file\"}\n</tool_call>", "malformed" },
+	};
+	sp_val *messages = spv_list_of(1, spv_dict_of("role", spv_str("user"), "content",
+						      spv_str("question"), NULL));
+	Vec *conversation = Vec::create();
+	Vec *tools = Vec::create();
+	ModelBackend *backend;
+	ModelTurn *canonical;
+	const sp_val *call;
+	RawTurn *turn;
+	size_t i;
+
+	configure();
+	turn = answered(messages, true, "Reading.\n\n" CALL("read_file", "a.c"));
+	SP_EXPECT_STR(turn ? turn->error : "pending", NULL);
+
+	if (!turn)
+		return;
+
+	SP_EXPECT_STR(turn->text, "Reading.");
+	SP_EXPECT_STR(turn->finish_reason, "tool_calls");
+	SP_EXPECT_INT(spv_len(turn->calls), 1);
+	call = spv_len(turn->calls) ? spv_at(turn->calls, 0) : NULL;
+	SP_EXPECT_STR(spv_get_str(call, "name"), "read_file");
+	SP_EXPECT_STR(spv_get_str(call, "arguments"), "{\"path\": \"a.c\", \"limit\": 20}");
+
+	for (i = 0; i < SP_ARRAY_LEN(refused); i++) {
+		turn = answered(messages, true, refused[i].answer);
+		SP_EXPECT(turn && sp_contains(turn->error ? turn->error : "", refused[i].error));
+		SP_EXPECT_INT(turn ? (int)spv_len(turn->calls) : -1, 0);
+	}
+
+	/* Not offered at all, or cut by a limit: a text, which nothing runs. */
+
+	turn = answered(messages, false, CALL("read_file", "a.c"));
+	SP_EXPECT_STR(turn ? turn->text : NULL, CALL("read_file", "a.c"));
+	SP_EXPECT_INT(turn ? (int)spv_len(turn->calls) : -1, 0);
+	sp_env_set("SNR_TEST_STOP", "max_tokens");
+	turn = answered(messages, true, CALL("read_file", "a.c"));
+	SP_EXPECT_STR(turn ? turn->finish_reason : NULL, "length");
+	SP_EXPECT_INT(turn ? (int)spv_len(turn->calls) : -1, 0);
+	sp_env_unset("SNR_TEST_STOP");
+
+	/* The other runtime reads the same call in its own form. */
+
+	put("answer", CALL("read_file", "a.c"), 0600);
+	backend = selected();
+	conversation->push(ConversationMessage::of("user", NULL, TextBlock::create("question"), NULL));
+	tools->push(ToolDefinition::create("read_file", "reads", read_file_schema()));
+	canonical = backend ? backend->complete("", conversation, tools, true, NULL, NULL) : NULL;
+	SP_EXPECT_INT(canonical ? (int)canonical->stop_reason : -1, STOP_REASON_TOOL_USE);
+	SP_EXPECT_INT(canonical ? (int)canonical->tool_calls->len : -1, 1);
+
+	if (canonical && canonical->tool_calls->len) {
+		const ModelToolCall *read = SP_VEC_AT(ModelToolCall, canonical->tool_calls, 0);
+
+		SP_EXPECT_STR(read->name, "read_file");
+		SP_EXPECT_STR(spv_get_str(read->arguments, "path"), "a.c");
+	}
+
+	expect_clean();
+}
+
+#undef CALL
+
+/**
+ * @brief A session's backend refuses what the client cannot be given.
  */
 
 static void test_chat_backend(void)
 {
 	sp_val *user = spv_dict_of("role", spv_str("user"), "content", spv_str("question"), NULL);
-	sp_val *call = spv_dict_of("role", spv_str("assistant"), "content", spv_str(""), "tool_calls",
-				   spv_list(), NULL);
+	sp_val *parts = spv_dict_of("role", spv_str("user"), "content", spv_list(), NULL);
 	Vec *conversation = Vec::create();
-	Vec *tools = Vec::create();
 	SnrBackend *backend;
 	RawTurn *turn;
 
@@ -1028,22 +1298,13 @@ static void test_chat_backend(void)
 	if (!backend)
 		return;
 
-	SP_EXPECT(!backend->chat);
-	backend->chat = true;
+	SP_EXPECT(backend->chat);
 	conversation->push(ConversationMessage::of("user", NULL, TextBlock::create("question"), NULL));
-	tools->push(ToolDefinition::create("read", "reads", spv_dict()));
-	expect_error(backend->complete("", conversation, tools, true, NULL, NULL), "tools");
 	expect_error(backend->complete("\xff", conversation, NULL, false, NULL, NULL), "UTF-8");
 	expect_error(backend->complete("system", Vec::create(), NULL, false, NULL, NULL), "end with a user");
 
-	conversation->push(ConversationMessage::of("user", NULL, TextBlock::create("again"), NULL));
-	expect_error(backend->complete("", conversation, NULL, false, NULL, NULL), "in turn");
-
-	turn = backend->complete_messages(spv_list_of(3, user, call, user), NULL, 7, NULL, NULL, NULL, NULL);
+	turn = backend->complete_messages(spv_list_of(1, parts), NULL, 7, NULL, NULL, NULL, NULL);
 	SP_EXPECT(turn && sp_contains(turn->error ? turn->error : "", "one text in each message"));
-	turn = backend->complete_messages(spv_list_of(1, user), spv_list_of(1, spv_dict()), 7, NULL, NULL,
-					  NULL, NULL);
-	SP_EXPECT(turn && sp_contains(turn->error ? turn->error : "", "tools"));
 	SP_EXPECT(!sp_fs_exists(in_root("client.args")));
 
 	turn = backend->complete_messages(spv_list_of(1, user), NULL, 7, NULL, NULL, NULL, NULL);
@@ -1079,9 +1340,12 @@ static bool prepare(void)
 	for (i = 0; i < SP_ARRAY_LEN(packages); i++)
 		put(packages[i], "synthetic", 0600);
 
-	/* An address nobody listens on: a request to a server would fail. */
-
-	sp_env_set("SPEARKA_API_BASE", "http://127.0.0.1:9/v1");
+	SP_EXPECT_INT(sp_fs_mkdir(in_root("config"), 0700, false, false), 0);
+	SP_EXPECT_INT(sp_fs_mkdir(in_root("project"), 0700, false, false), 0);
+	sp_env_set("SPEARKA_CONFIG_DIR", in_root("config"));
+	sp_env_set("SPEARKA_API_BASE", UNUSED_SERVER);
+	sp_env_unset("SPEARKA_CHAT_PROVIDER");
+	sp_env_unset("SPEARKA_CHAT_MODEL");
 	sp_env_set("SNR_TEST_ROOT", root);
 	sp_env_set("TMPDIR", temporary);
 	sp_env_set("PATH", sp_fmt("%s:%s", in_root("bin"), sp_env_get("PATH", "/usr/bin:/bin")));
@@ -1120,8 +1384,9 @@ int main(void)
 	SP_RUN(test_chat_failures);
 	SP_RUN(test_chat_signals);
 	SP_RUN(test_chat_refusals);
-	SP_RUN(test_chat_selection);
 	SP_RUN(test_chat_backend);
+	SP_RUN(test_composed_context);
+	SP_RUN(test_tool_calls);
 	SP_RUN(test_selection);
 	SP_RUN(test_configuration);
 	SP_RUN(test_turn);
@@ -1132,6 +1397,10 @@ int main(void)
 	SP_RUN(test_raw_turn);
 	SP_RUN(test_command);
 	SP_RUN(test_signals);
+
+	/* Last: a session leaves its state, which the other tests expect empty. */
+
+	SP_RUN(test_session);
 	sp_err_clear();
 	sp_fs_rmtree(root, true);
 

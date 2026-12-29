@@ -9,7 +9,7 @@ no provider and behaves identically whichever backend is selected. This page
 is the client side: which endpoint the client talks to, on which port, and
 what it sends. The server behind the endpoint is :ref:`model_serving`.
 
-Two providers serve sessions; a third is experimental:
+Three providers serve sessions:
 
 .. list-table::
    :header-rows: 1
@@ -17,13 +17,17 @@ Two providers serve sessions; a third is experimental:
 
    * - ``--provider``
      - Talks to
+   * - ``snr``
+     - the native runtime: a remote SNR block worker, over SSH (the default,
+       :ref:`snr_backend`)
    * - ``openai-compatible``
-     - any OpenAI-compatible chat-completions endpoint (the default)
+     - any OpenAI-compatible chat-completions endpoint, ``llama-server``
+       included; an explicit choice
    * - ``anthropic``
      - the Anthropic API
-   * - ``snr``
-     - a remote SNR block worker, over SSH; a text-only chat, or one raw prompt
-       (:ref:`snr_backend`)
+
+A provider that cannot be used is an error with its reason. No other provider
+ever takes its place.
 
 The OpenAI-compatible path covers a locally served model, a model served on
 another machine, and hosted endpoints that speak the same protocol. What
@@ -31,22 +35,27 @@ changes between them is a URL.
 
 .. note::
 
-   The coding core needs an OpenAI-compatible endpoint: it keeps its own
-   OpenAI-format history and calls the endpoint directly. The Anthropic
+   The coding core needs SNR or an OpenAI-compatible endpoint: it keeps its own
+   OpenAI-format history and gives it to the backend as it is. The Anthropic
    backend serves normative and general questions only.
 
 Selecting a backend
 *******************
 
-Four backends, mutually exclusive, are chosen at launch. Launched without a
-backend flag, an interactive session lists them and preselects the one used
-last — remembered in ``active-backend.conf`` in the state directory
-(:doc:`/operations/directory_layout`). A flag skips the picker; off a
-terminal, the last choice is reused silently. Listing never probes — no SSH,
-no ``curl`` — so a server that is down is still selectable.
+Five backends, mutually exclusive, are chosen at launch. Launched without a
+backend flag, an interactive session lists them and preselects ``snr``. The one
+used last — remembered in ``active-backend.conf`` in the state directory
+(:doc:`/operations/directory_layout`) — is only marked. A flag skips the picker,
+and so does ``SPEARKA_CHAT_PROVIDER`` (with ``SPEARKA_CHAT_MODEL``), which a flag
+overrides. Off a terminal, ``snr`` is used whatever was used last. Listing never
+probes — no SSH, no ``curl`` — so a server that is down is still selectable.
+
+``--provider openai-compatible`` without a server flag or an endpoint takes the
+server used last, else ``local``.
 
 .. code-block:: console
 
+   $ spearka-chat                              # the native SNR runtime
    $ spearka-chat --local                      # the locally served model
    $ spearka-chat --remote                     # a rented pod over an SSH tunnel
    $ spearka-chat --reds                       # a configured shared GPU server
@@ -60,6 +69,10 @@ no ``curl`` — so a server that is down is still selectable.
      - Flag
      - Endpoint
      - Prepared by the launcher
+   * - ``snr``
+     - none, or ``--provider snr``
+     - none: ``SPEARKA_SNR_*``
+     - no inference server
    * - ``local``
      - ``--local``
      - ``127.0.0.1:8080``
@@ -135,11 +148,14 @@ How the inference host is built and its tunnel opened by hand is
 Pointing at an endpoint directly
 ********************************
 
-Any endpoint can be addressed without touching a configuration file:
+Any endpoint can be addressed without touching a configuration file. The
+provider must be named: an endpoint alone is refused, since neither ignoring it
+nor using it would tell which model answers.
 
 .. code-block:: console
 
-   $ spearka-chat --api-base https://inference.example.org/v1 \
+   $ spearka-chat --provider openai-compatible \
+                --api-base https://inference.example.org/v1 \
                 --model qwen4 \
                 --ctx 32768
 
@@ -149,6 +165,7 @@ configuration directory is for:
 .. code-block:: bash
 
    # ~/.config/spearka/local.conf — this machine only, outside the checkout
+   export SPEARKA_CHAT_PROVIDER=openai-compatible
    export SPEARKA_API_BASE="http://localhost:8080/v1"
    export SPEARKA_MODEL_NAME="qwen4"
    export SPEARKA_CTX=32768
@@ -304,16 +321,15 @@ so the chat never branches on which model is answering.
 
 ``AnthropicBackend``
    Optional, selected with ``--provider anthropic``.  Thinking is explicitly
-   disabled.  It serves the normative and general runtime only: the coding
-   core needs an OpenAI-compatible endpoint.  See `Authenticating against
+   disabled.  It serves the normative and general runtime only, not the coding
+   core.  See `Authenticating against
    Anthropic`_ below.
 
 ``SnrBackend``
-   Experimental, selected with ``--provider snr``, in
-   ``src/client/models/snr_backend.cpp``.  It serves neither runtime,
-   only a text-only chat and raw prompts: see :ref:`snr_backend`.
+   The default, in ``src/client/models/snr_backend.cpp``.  It serves both
+   runtimes: see :ref:`snr_backend`.
 
-For the normative and general runtime, the first two produce a ``ModelTurn``
+For the normative and general runtime, all of them produce a ``ModelTurn``
 (the coding core reads the OpenAI-compatible reply directly, with its
 ``finish_reason``, as a raw turn from ``complete_messages``):
 
@@ -425,28 +441,57 @@ first when a profile appears to be ignored, since a stale exported
 The SNR backend
 ***************
 
-``--provider snr`` generates text with the experimental SPEARKA Neural Runtime.
+The default provider generates text with the SPEARKA Neural Runtime.
 The tokenizer, the embedding, the hyper-connections, the PLE and the output head
 run on this machine. The attention and the MoE run on a remote worker, reached
 over SSH. No inference server is involved: SPEARKA contacts none in this mode,
 and never uses one instead when SNR fails.
 
-It has two uses: a text-only chat, and one raw prompt.
+It serves the session, and two diagnostics: a text-only chat and one raw prompt.
+
+In a session
+============
+
+The session is the same as with any provider. The harness composes the system
+text, the rules, the skills, the retrieved passages, the history and the tools
+the mode allows; the backend adds nothing, searches nothing and looks nothing up.
+
+- The conversation goes to the local client through a private file. The worker
+  receives no text, no token ID and no name: only activations.
+- The local client takes texts only. ``src/client/models/snr_tools.cpp`` therefore
+  writes the tools offered at the top of the system text, and the earlier calls
+  and results in the messages, in the XML form of the Qwen models. The local
+  client then applies the chat template of its package, with thinking off.
+- A tool call is read from the answer only when tools were offered and the model
+  ended the answer itself. A malformed call, a tool that was not offered, or text
+  after a call fails the turn, and no call of that answer runs. The guards of the
+  harness then judge the call as they judge any other.
+- The window is ``SPEARKA_SNR_CONTEXT``, 4096 tokens at most, and one
+  conversation is at most 65536 bytes. What does not fit fails with the reason:
+  the backend shortens nothing.
+- An incomplete configuration refuses the session with status 1.
+
+.. warning::
+
+   4096 tokens are little for an agent. The coding core asks for a summary as
+   soon as a prompt reaches half of what its reply reservation leaves, about
+   1450 tokens here, and its rules and tools can take more than that. Such a
+   turn ends on its ceiling: use ``--provider openai-compatible`` for that work.
+   The form of the tool calls was tested with mock programs only, not with the
+   real model.
 
 The text-only chat
 ==================
 
 .. code-block:: console
 
-   $ spearka-chat --provider snr --system-file system.txt
+   $ spearka-chat eval snr-chat --system-file system.txt
    SNR chat, experimental: text only. No tools, retrieval, corpus or saved history.
    The worker receives activations in clear: use synthetic text only. /help lists the commands.
    snr>
 
-This is not the agentic session of the other providers. It opens no corpus and
-no stored conversation, offers no tool, and never runs what the model writes.
-Without ``--provider snr``, nothing changes: the session and its default
-endpoint are the usual ones.
+This diagnostic is not the session, and no launch leads to it. It opens no corpus
+and no stored conversation, offers no tool, and never runs what the model writes.
 
 - ``--system-file FILE`` gives a system text, 1 to 65536 bytes of UTF-8. **Any
   other option is refused**, with status 2, rather than ignored.
@@ -503,7 +548,7 @@ any connection.
    * - ``SPEARKA_SNR_MEMORY_LIMIT``
      - MiB the worker may use; it refuses to load more
    * - ``SPEARKA_SNR_CLIENT``
-     - local ``snr-generate-client``
+     - local ``snr-generate-client``; the container supplies its bundled CPU client
    * - ``SPEARKA_SNR_CLIENT_PACKAGE``
      - local package of the tokenizer and the embedding
    * - ``SPEARKA_SNR_HEAD_PACKAGE``
@@ -525,7 +570,7 @@ any connection.
    * - ``SPEARKA_SNR_TIMEOUT``
      - seconds allowed for one run (default 3600)
    * - ``SPEARKA_SNR_TRANSPORT``
-     - another ``snr_ssh.py`` than the one of this checkout
+     - another ``snr_ssh.py`` than the bundled transport or the one of this checkout
    * - ``SPEARKA_SNR_BACKEND``
      - ``cpu`` (default) or ``cuda``, for the worker
    * - ``SPEARKA_SNR_DEVICE``
@@ -539,6 +584,34 @@ any connection.
        free memory limits it)
 
 Local paths are absolute. The backend also needs ``python3`` and ``ssh``.
+
+In a container
+--------------
+
+The launcher ``spearka`` selects SNR when no provider or endpoint has been
+configured. An existing ``REDS_HOST`` or ``SPEARKA_API_BASE`` configuration is
+treated as an explicit legacy selection, not a fallback. Set
+``SPEARKA_PROVIDER=snr`` in the host's local.conf to migrate it; a native
+``SPEARKA_SNR_HOST`` also selects SNR unless a different provider was named.
+An explicit ``--reds USER@HOST`` or ``--endpoint URL`` selects the compatibility
+provider. An SNR refusal never opens one of these endpoints.
+
+The image packages the CPU ``snr-generate-client`` and transport, using a
+separate shared build of the pinned llama.cpp revision; the statically built
+embedding server is unchanged. The image supplies the executable and
+transport defaults. The model packages are not in the image. Configure
+their paths on the host inside the already-mounted state directory or the
+SPEARKA checkout. The launcher translates those paths, refuses paths outside
+these mounts (including symlinks escaping them), and does not add a bind.
+The worker path and shards are paths on REDS and are not translated.
+The existing SSH agent forwarding and read-only known hosts are used; there
+is no new key mount and strict host-key checking stays enabled. The bundled
+client is CPU-only; CUDA needs an explicitly configured compatible build and
+a device already available in the container.
+
+This package and agentic integration are not yet a qualified 0.8.0 release:
+real model tool calls and context, streaming, multi-turn performance and the
+REDS CUDA path still need their end-to-end validation.
 
 CUDA
 ====
@@ -607,7 +680,8 @@ test of the backend:
 
 .. code-block:: console
 
-   $ ctest --test-dir build -R '^(client_test_(snr_backend|model_io)|shell_snr_launcher)$' \
+   $ ctest --test-dir build \
+       -R '^(client_test_(snr_backend|model_io|backend_select)|shell_snr_launcher)$' \
        --output-on-failure --no-tests=error
 
 What is not supported
@@ -615,11 +689,9 @@ What is not supported
 
 A request the backend cannot honour is refused with the reason:
 
-- **Tools, retrieval and the agentic session.** The chat is text only. The
-  backend picker does not list ``snr``.
-- **A system text or a history with a raw prompt.** ``eval snr-turn`` takes one
-  user text, of 1 to 65536 bytes. A whole conversation has the same limit.
-- **Recording and replay.** Both uses stop while ``SPEARKA_RECORD_TURNS`` or
+- **A system text, a history or tools with a raw prompt.** ``eval snr-turn`` takes
+  one user text, of 1 to 65536 bytes.
+- **Recording and replay in the diagnostics.** Both stop while ``SPEARKA_RECORD_TURNS`` or
   ``SPEARKA_REPLAY_TURNS`` is set.
 - **Streaming.** The text arrives in one piece, at the end.
 - **Other sampling.** ``SPEARKA_TEMP`` and ``SPEARKA_THINKING`` have no effect.
@@ -631,8 +703,16 @@ A run cut by ``SPEARKA_SNR_MAX_NEW_TOKENS`` or by the context ends as
 .. warning::
 
    The prompt, the token IDs and the logits stay on this machine, but the worker
-   receives the activations in clear, and could infer the text from them. Use
-   synthetic prompts only.
+   receives the activations in clear, including activations of the project's
+   context. SSH protects the stream against a network observer, not against
+   the worker itself. The split is not encryption or an anonymity guarantee.
+   A worker with model knowledge or a candidate text dictionary can compare
+   candidate activations and may recover token or semantic information; early
+   activations, repeated queries and known inputs can be particularly revealing.
+   Position, session length, tensor shape, timing and memory or logs on the
+   worker are additional exposure. This is a threat analysis, not measured
+   reconstruction resistance. Until that risk is qualified, use synthetic
+   fixtures only; do not send client data.
 
 The prompt and the answer pass through a private temporary directory (mode 0700,
 files of mode 0600), which is removed after a success, an error, a timeout,

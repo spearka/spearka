@@ -35,7 +35,7 @@ COPY --from=tools / /
 # A content image of the former layout keeps its rules.d, skills and benches
 # beside the code: they move under knowledge/, where the harness reads them.
 
-RUN rm -rf ${ROOT}/bin && cd ${ROOT}/client && rm -rf agent cli context evidence harness models \
+RUN rm -rf ${ROOT}/bin ${ROOT}/snr && cd ${ROOT}/client && rm -rf agent cli context evidence harness models \
         normative retrieval runtime standard training eval deploy \
         bridge supervisor task exploration learning completion state \
     && for dir in rules.d skills benches; do \
@@ -63,3 +63,6 @@ ENV SPEARKA_SHIPPED_DB_PATH=${SPEARKA_SHIPPED_DB_PATH:-$SPEAR_SHIPPED_DB_PATH}
 ENV SPEARKA_PROJECT_DB_PATH=${SPEARKA_PROJECT_DB_PATH:-$SPEAR_PROJECT_DB_PATH}
 ENV SPEARKA_EMBED_LLAMA_BIN=${SPEARKA_EMBED_LLAMA_BIN:-$SPEAR_EMBED_LLAMA_BIN}
 ENV SPEARKA_EMBED_MODELS_DIR=${SPEARKA_EMBED_MODELS_DIR:-$SPEAR_EMBED_MODELS_DIR}
+
+ENV SPEARKA_SNR_CLIENT=/opt/spearka/snr/bin/snr-generate-client
+ENV SPEARKA_SNR_TRANSPORT=/opt/spearka/snr/snr_ssh.py

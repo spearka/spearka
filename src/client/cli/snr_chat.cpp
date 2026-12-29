@@ -1,7 +1,7 @@
 /* SPDX-License-Identifier: Apache-2.0 */
 /* Copyright (c) 2026 REDS Institute (HEIG-VD), Author: daniel.rossier@heig-vd.ch */
 /*
- * The text-only chat of the SNR backend. The conversation lives in this
+ * The text-only diagnostic of the SNR backend. The conversation lives in this
  * process, and in the private files of one turn while it runs.
  */
 
@@ -157,14 +157,6 @@ static int parse_arguments(int argc, char **argv, const char **path)
 	for (i = 1; i < argc; i++) {
 		const char *value = NULL;
 
-		if (sp_startswith(argv[i], "--provider="))
-			continue;
-
-		if (sp_streq(argv[i], "--provider")) {
-			i++;
-			continue;
-		}
-
 		if (sp_streq(argv[i], option))
 			value = i + 1 < argc ? argv[++i] : "";
 		else if (sp_startswith(argv[i], sp_cat(option, "=", NULL)))
@@ -173,7 +165,7 @@ static int parse_arguments(int argc, char **argv, const char **path)
 		/* The name only: a value may be private. */
 
 		if (!value)
-			return SP_RAISE_INT(&ValueError, "--provider snr is a text-only chat: it does not "
+			return SP_RAISE_INT(&ValueError, "eval snr-chat is a text-only chat: it does not "
 					    "support %s", argv[i][0] == '-' ?
 					    sp_strndup(argv[i], strcspn(argv[i], "=")) :
 					    "an argument that is not an option");
@@ -353,37 +345,13 @@ static int chat_loop(struct snr_chat *chat)
 	}
 }
 
-bool snr_chat_selected(int argc, char **argv)
-{
-	Strv *arguments = Strv::create();
-	const char *provider;
-	const char *model;
-	int i;
-
-	for (i = 1; i < argc; i++)
-		arguments->push(argv[i]);
-
-	if (arguments->contains("--help") || arguments->contains("-h"))
-		return false;
-
-	/* The session reports a wrong name itself. */
-
-	if (model_io_model_provider_from_argv(arguments, &provider, &model) < 0) {
-		sp_err_clear();
-
-		return false;
-	}
-
-	return sp_streq(provider, SNR_BACKEND_PROVIDER);
-}
-
 int snr_chat_main(int argc, char **argv)
 {
 	struct snr_chat chat = { NULL, "", NULL };
 	const char *path;
 
 	if (parse_arguments(argc, argv, &path) < 0) {
-		sp_eprint("spearka-chat: %s", sp_err_msg());
+		sp_eprint("snr-chat: %s", sp_err_msg());
 		sp_err_clear();
 
 		return 2;

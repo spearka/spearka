@@ -38,20 +38,25 @@ static const char *tool_guide;
 /**
  * @brief Reads the provider and the model named on the command line.
  *
- * Reads the small provider surface without changing the default backend.
+ * A server flag (--local, --remote, --pod, --reds) names "openai-compatible".
+ * SPEARKA_CHAT_PROVIDER and SPEARKA_CHAT_MODEL stand for the two flags when
+ * no provider is on the command line.
  *
  * @param argv      The arguments after the program name.
  * @param provider  Receives the provider name.
  * @param model     Receives the model name, or NULL.
- * @return 0, or -1 with a pending error.
+ * @return 1 when the provider was named, 0 when it is the default, or -1 with
+ *         a pending error.
  * @exception ModelBackendConfigurationError when the provider is unknown.
  */
 
 int model_io_model_provider_from_argv(const Strv *argv, const char **provider,
 				      const char **model)
 {
-	const char *chosen = "openai-compatible";
+	const char *chosen = NULL;
 	const char *named = NULL;
+	bool server = false;
+	bool stated;
 	size_t index = 0;
 
 	while (argv && index < argv->len) {
@@ -67,10 +72,35 @@ int model_io_model_provider_from_argv(const Strv *argv, const char **provider,
 			index++;
 		} else if (sp_startswith(arg, "--model=")) {
 			named = arg + strlen("--model=");
+		} else if (sp_streq(arg, "--local") || sp_streq(arg, "--remote") ||
+			   sp_streq(arg, "--pod") || sp_streq(arg, "--reds")) {
+			server = true;
 		}
 
 		index++;
 	}
+
+	/* Without the launcher, which consumes these flags, they still mean a server. */
+
+	if (!chosen && server)
+		chosen = "openai-compatible";
+
+	if (!chosen) {
+		chosen = sp_strip(sp_env_get("SPEARKA_CHAT_PROVIDER", ""));
+
+		if (!sp_empty(chosen) && !named)
+			named = sp_env_get("SPEARKA_CHAT_MODEL", NULL);
+
+		if (sp_empty(named))
+			named = NULL;
+
+		stated = !sp_empty(chosen);
+	} else {
+		stated = true;
+	}
+
+	if (!stated)
+		chosen = SNR_BACKEND_PROVIDER;
 
 	if (!sp_streq(chosen, "openai-compatible") && !sp_streq(chosen, "anthropic") &&
 	    !sp_streq(chosen, SNR_BACKEND_PROVIDER))
@@ -80,7 +110,7 @@ int model_io_model_provider_from_argv(const Strv *argv, const char **provider,
 	*provider = chosen;
 	*model = named;
 
-	return 0;
+	return stated ? 1 : 0;
 }
 
 /**
@@ -178,8 +208,8 @@ int model_io_offer_anthropic_login(void)
  * @param argv      The arguments after the program name.
  * @param provider  Receives the provider name.
  * @return The backend; NULL with a pending error.
- * @exception ModelBackendConfigurationError on a bad provider, a failed sign-in
- *            or an incomplete SNR configuration.
+ * @exception ModelBackendConfigurationError on a bad provider, a failed sign-in,
+ *            an incomplete SNR configuration, or an endpoint without a provider.
  * @exception ReplayConditionsError when a recording of the agent core states no conditions.
  */
 
@@ -193,8 +223,11 @@ ModelBackend *model_io_create_model_backend(const Strv *argv,
 	AnthropicBackend *anthropic;
 	OpenaiClient *client;
 	const char *model;
+	int stated;
 
-	if (model_io_model_provider_from_argv(argv, provider, &model) < 0)
+	stated = model_io_model_provider_from_argv(argv, provider, &model);
+
+	if (stated < 0)
 		return NULL;
 
 	/*
@@ -252,6 +285,18 @@ ModelBackend *model_io_create_model_backend(const Strv *argv,
 	if (sp_streq(*provider, SNR_BACKEND_PROVIDER)) {
 		SnrBackend *snr;
 
+		/*
+		 * An endpoint alone used to select the server. Neither ignoring it
+		 * nor obeying it would tell the operator which model answers.
+		 */
+
+		if (!stated && !sp_empty(sp_strip(sp_env_get("SPEARKA_API_BASE", ""))))
+			return static_cast<ModelBackend *>(sp_raise(
+				&ModelBackendConfigurationError,
+				"SPEARKA_API_BASE (--api-base) names an inference server, but the "
+				"default provider is snr: add --provider openai-compatible to use "
+				"the server, or --provider snr to ignore it"));
+
 		if (model)
 			return static_cast<ModelBackend *>(sp_raise(
 				&ModelBackendConfigurationError,
@@ -261,6 +306,10 @@ ModelBackend *model_io_create_model_backend(const Strv *argv,
 
 		if (!snr)
 			return NULL;
+
+		/* Set here: a recording hides the backend behind its own. */
+
+		snr->chat = true;
 
 		return session_replay_wrap(snr, false);
 	}
