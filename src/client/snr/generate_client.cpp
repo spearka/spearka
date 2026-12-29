@@ -6,6 +6,7 @@
  * token id or a logit.
  */
 
+#include <client/snr/conversation.h>
 #include <client/snr/head.h>
 #include <client/snr/model.h>
 #include <client/snr/text.h>
@@ -34,6 +35,7 @@ struct ClientOptions {
 	const char *client = NULL;
 	const char *head = NULL;
 	bool stdio = false;
+	bool chat = false;		/* The prompt file is a conversation, not a raw text. */
 };
 
 /** @brief The split model. Its state is here and on the worker, for one sequence. */
@@ -46,6 +48,7 @@ class SplitEngine final : public generation::Engine
 	std::optional<block::BlockClient> client;
 	block::Mode mode;
 	uint32_t backend = 0;
+	bool chat = false;
 
 	int check_model(void) const;
 
@@ -111,6 +114,7 @@ int SplitEngine::create(const ClientOptions &opts)
 {
 	mode = {block::prefix_version, static_cast<uint32_t>(opts.packages.hc.size()),
 		opts.run.context};
+	chat = opts.chat;
 
 	/* Without an embedding, the head refuses a model with a tied output. */
 
@@ -144,6 +148,9 @@ void SplitEngine::report(void)
 int SplitEngine::tokenize(const std::string &text, bool parse_special,
 			  std::vector<int32_t> *tokens)
 {
+	if (chat)
+		return conversation::tokenize(vocabulary, text, tokens);
+
 	return vocabulary.tokenize(text, true, parse_special, tokens);
 }
 
@@ -200,6 +207,12 @@ static int client_options(int argc, char **argv, ClientOptions *opts)
 			continue;
 		}
 
+		if (!strcmp(argv[i], "--chat")) {
+			opts->chat = true;
+			i++;
+			continue;
+		}
+
 		if (!strcmp(argv[i], "--hc-package"))
 			value = &opts->packages.hc.emplace_back(nullptr);
 		else if (!strcmp(argv[i], "--ple-package"))
@@ -223,6 +236,8 @@ static int client_options(int argc, char **argv, ClientOptions *opts)
 	    opts->packages.hc.empty())
 		return SP_RAISE_INT(&ValueError, "--stdio, --client-package, --head-package, --ple-package and "
 				    "one --hc-package for each block are required");
+	if (opts->chat && opts->run.parse_special)
+		return SP_RAISE_INT(&ValueError, "--chat and --parse-special are incompatible");
 
 	return opts->run.check();
 }
@@ -264,7 +279,9 @@ SP_PROGRAM int main(int argc, char **argv)
 	if (argc == 2 && !strcmp(argv[1], "--help")) {
 		printf("snr-generate-client --stdio --client-package FILE --ple-package FILE "
 		       "--head-package FILE\n    --hc-package FILE (once for each main block, in order)\n"
-		       "    %s\n", snr::generation::usage);
+		       "    [--chat] %s\n"
+		       "--chat: the prompt file is a JSON conversation, for the chat template of the model\n",
+		       snr::generation::usage);
 		return 0;
 	}
 

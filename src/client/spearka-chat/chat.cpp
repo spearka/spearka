@@ -51,7 +51,6 @@
 #include <client/learning/strategy_learning.h>
 #include <client/learning/trajectory_learning.h>
 #include <client/models/model_backend.h>
-#include <client/models/snr_backend.h>
 #include <client/maintenance/request.h>
 #include <client/maintenance/turn_gate.h>
 #include <client/normative/requirement_set.h>
@@ -99,6 +98,7 @@
 #include <client/cli/index_status.h>
 #include <client/cli/machine_config.h>
 #include <client/cli/mount_trees.h>
+#include <client/cli/snr_chat.h>
 #include <client/cli/snr_turn.h>
 #include <client/eval/abstention/assemble.h>
 #include <client/eval/abstention/build.h>
@@ -3877,17 +3877,24 @@ static void print_commands(void);
  * @param argc  Number of arguments, program name included.
  * @param argv  The arguments.
  * @return The exit status: 0, also when the session could not start for a
- *         reason already reported on the terminal; 1 for a provider that does
- *         not serve sessions.
+ *         reason already reported on the terminal; the status of
+ *         snr_chat_main() with --provider snr.
  */
 
 int chat_main(int argc, char **argv)
 {
 	struct session *s = SP_NEW(struct session);
-	const char *provider;
-	const char *model;
 	Strv *arguments;
 	int opened;
+
+	/*
+	 * A text-only chat of its own. Taken before the settings, which move their
+	 * options out of the arguments: it must see them to refuse them. No corpus,
+	 * stored session or tool is opened for it.
+	 */
+
+	if (snr_chat_selected(argc, argv))
+		return snr_chat_main(argc, argv);
 
 	chat_settings_init(argc, argv);
 	arguments = chat_settings_argv();
@@ -3899,22 +3906,6 @@ int chat_main(int argc, char **argv)
 		print_commands();
 
 		return 0;
-	}
-
-	/*
-	 * Every turn of a session carries a system text and tools, which SNR does
-	 * not support. Refused before the corpus is opened, and never replaced by
-	 * another provider. A wrong provider name is reported when the session opens.
-	 */
-
-	if (model_io_model_provider_from_argv(arguments, &provider, &model) < 0) {
-		sp_err_clear();
-	} else if (sp_streq(provider, SNR_BACKEND_PROVIDER)) {
-		sp_eprint("--provider snr does not serve interactive sessions: it has no chat "
-			  "template and no tools. For one prompt, run: spearka-chat eval snr-turn "
-			  "--prompt-file FILE --output-text FILE");
-
-		return 1;
 	}
 
 	sp_sigint_install();

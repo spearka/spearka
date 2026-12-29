@@ -78,7 +78,8 @@ export SPEARKA_STATE_DIR="${XDG_STATE_HOME:-$HOME/.local/state}/spearka"
 #POD_SERVE_SCRIPT=$HOME/.local/bin/serve-pod.sh
 
 # ===================  Experimental: the SNR backend  ==================
-# Used only by `spearka-chat eval snr-turn`, never by a session. Every line is
+# Used only by `spearka-chat --provider snr`, a text-only chat, and by
+# `spearka-chat eval snr-turn`, never by the default session. Every line is
 # needed, and none has a default; see doc/source/model/backends.rst. The worker
 # receives activations in clear: synthetic prompts only.
 #export SPEARKA_SNR_HOST=user@host

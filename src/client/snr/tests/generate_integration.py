@@ -62,10 +62,16 @@ def texts_field(key, texts):
 	       b"".join(map(block.string, texts))
 
 
-def write_client(path):
-	"""Write a client package. The embedding of token t is 1 everywhere, but -1 in column t."""
+def write_client(path, vocabulary=None, kinds=None, eos=EOS, extra=()):
+	"""Write a client package. The embedding of token t is 1 everywhere, but -1 in column t.
+
+	Another vocabulary comes with the kinds of its tokens. The extra fields are already encoded.
+	"""
+	if vocabulary is None:
+		vocabulary = VOCABULARY
+		kinds = [NORMAL] * len(LETTERS) + [CONTROL] * 2
 	rows = bytearray()
-	for token in range(len(VOCABULARY)):
+	for token in range(len(vocabulary)):
 		values = [64] * HIDDEN
 		values[token] = -64
 
@@ -74,15 +80,14 @@ def write_client(path):
 		for start in range(0, HIDDEN, 32):
 			rows += struct.pack("<e32b", 1 / 64, *values[start:start + 32])
 
-	kinds = [NORMAL] * len(LETTERS) + [CONTROL] * 2
 	block.write_gguf(path, [
 		("snr.client_package.version", 1), ("qwen4exp.block_count", BLOCKS),
-		("qwen4exp.ple.eos_token_id", PLE_EOS), ("tokenizer.ggml.eos_token_id", EOS),
+		("qwen4exp.ple.eos_token_id", PLE_EOS), ("tokenizer.ggml.eos_token_id", eos),
 	], [("tokenizer.ggml.token_type", INT32, kinds)],
-		[("token_embd.weight", (HIDDEN, len(VOCABULARY)), Q8_0, bytes(rows))],
+		[("token_embd.weight", (HIDDEN, len(vocabulary)), Q8_0, bytes(rows))],
 		[text_field("tokenizer.ggml.model", "gpt2"), text_field("tokenizer.ggml.pre", "qwen35"),
-		 texts_field("tokenizer.ggml.tokens", VOCABULARY),
-		 texts_field("tokenizer.ggml.merges", ["x y"])])
+		 texts_field("tokenizer.ggml.tokens", vocabulary),
+		 texts_field("tokenizer.ggml.merges", ["x y"]), *extra])
 
 
 def write_head(path, vocabulary=len(VOCABULARY)):
@@ -110,9 +115,10 @@ class Worker:
 	The plan gives, for each position, the columns that share the largest logit.
 	"""
 
-	def __init__(self, plan, context, fault=None, faulty=0):
+	def __init__(self, plan, context, fault=None, faulty=0, vocabulary=len(VOCABULARY)):
 		self.plan = plan
 		self.context = context
+		self.vocabulary = vocabulary
 		self.fault = fault
 		self.faulty = faulty
 		self.requests = 0
@@ -131,7 +137,7 @@ class Worker:
 		values = [value / (1.25 * (1 + h % 3)) for h, value in enumerate(row)]
 		token = values.index(min(values))
 		wanted = [-1.0 if h == token else 1.0 for h in range(HIDDEN)]
-		require(token < len(VOCABULARY) and
+		require(token < self.vocabulary and
 			all(abs(a - b) < 1e-5 for a, b in zip(values, wanted)), "not an embedding")
 		self.tokens.append(token)
 

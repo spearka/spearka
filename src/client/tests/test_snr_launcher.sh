@@ -49,6 +49,7 @@ check() {
 
 check --provider snr
 check --provider=snr
+check --provider snr --system-file system.txt
 check --provider anthropic --provider snr
 check eval snr-turn --prompt-file p --output-text t
 

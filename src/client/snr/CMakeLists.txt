@@ -116,13 +116,21 @@ if(SNR_TOKENIZER_ROOT)
   target_compile_options(snrmodel PRIVATE -Wall -Wextra)
   target_link_libraries(snrmodel PUBLIC snrhc snr_ple snrblockprotocol)
 
+  # The chat template of the model, run by the Jinja engine of the same tree. Its headers are not
+  # an installed interface: only this library sees them.
+  find_library(SNR_TOKENIZER_COMMON_LIBRARY NAMES llama-common PATHS "${SNR_TOKENIZER_ROOT}/build/bin" NO_DEFAULT_PATH REQUIRED)
+  add_library(snrconversation STATIC EXCLUDE_FROM_ALL conversation.cpp)
+  target_compile_options(snrconversation PRIVATE -Wall -Wextra)
+  target_include_directories(snrconversation SYSTEM PRIVATE "${SNR_TOKENIZER_ROOT}/common")
+  target_link_libraries(snrconversation PUBLIC snrtext ${SNR_TOKENIZER_COMMON_LIBRARY})
+
   # Text generation: tokenizer, all the main blocks and output head.
   add_executable(snr-generate-client EXCLUDE_FROM_ALL generate_client.cpp)
   target_compile_options(snr-generate-client PRIVATE -Wall -Wextra)
   target_link_options(snr-generate-client PRIVATE -Wl,--disable-new-dtags)
   set_target_properties(snr-generate-client PROPERTIES
     BUILD_RPATH "${SNR_TOKENIZER_ROOT}/build/bin")
-  target_link_libraries(snr-generate-client PRIVATE snrmodel snrhead snrtext snrgeneration)
+  target_link_libraries(snr-generate-client PRIVATE snrmodel snrhead snrconversation snrtext snrgeneration)
   if(DEFINED SPEARKA_BIN_DIR)
     set_target_properties(snr-generate-client PROPERTIES RUNTIME_OUTPUT_DIRECTORY "${SPEARKA_BIN_DIR}")
   elseif(DEFINED SNR_STANDALONE_BIN_DIR)
@@ -156,6 +164,11 @@ if(SNR_TOKENIZER_ROOT)
       "${CMAKE_CURRENT_SOURCE_DIR}/snr_ssh.py"
       "${CMAKE_CURRENT_SOURCE_DIR}/../../server/snr/reference/compare_generation.py")
     set_tests_properties(snr_generate_client PROPERTIES TIMEOUT 300)
+    add_test(NAME snr_conversation COMMAND "${Python3_EXECUTABLE}"
+      "${CMAKE_CURRENT_SOURCE_DIR}/tests/conversation_integration.py" "$<TARGET_FILE:snr-generate-client>"
+      "${CMAKE_CURRENT_SOURCE_DIR}/snr_ssh.py"
+      "${SNR_TOKENIZER_ROOT}/models/templates/Qwen4-35B-A3B.jinja")
+    set_tests_properties(snr_conversation PROPERTIES TIMEOUT 300)
     add_test(NAME snr_check_generation COMMAND "${Python3_EXECUTABLE}"
       "${CMAKE_CURRENT_SOURCE_DIR}/tests/check_generation_test.py"
       "${CMAKE_CURRENT_SOURCE_DIR}/check_generation.py")

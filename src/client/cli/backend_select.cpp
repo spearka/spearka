@@ -371,7 +371,7 @@ backend_select_choose(const Strv *argv, const struct backend_select_choose_opts 
 
 		/*
 		 * Never the last choice instead. This one is neither in the menu
-		 * nor remembered: it does not serve interactive sessions.
+		 * nor remembered: it is experimental and serves a text-only chat.
 		 */
 
 		if (sp_streq(provider, "snr"))

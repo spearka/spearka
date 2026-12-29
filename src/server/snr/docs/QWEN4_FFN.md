@@ -1373,3 +1373,29 @@ Limits of this result:
 - Two short prompts, on CPU: this is not a benchmark, and says nothing about the quality of the text.
   CUDA, a stop on an end-of-generation token, a full context and the QSA selection were not exercised.
 - This is not cryptographic confidentiality: the worker receives the activations in clear.
+
+## Observed native SPEARKA turn, 2026-12-29
+
+SPEARKA itself ran one turn on the real model, through its provider selection: `spearka-chat eval snr-turn`
+with the backend `snr_backend`, the 40 main blocks and the REDS CPU worker. **The answer is that of the
+client run above, not one checked against the original model.**
+
+| Item | Value |
+|---|---|
+| Code | SPEARKA commit `b28a923cc84b2715436225ceef2405382ae36cfc` |
+| Unit | `spearka-snr-native-b28a923c`, invocation `6d58bf56307441849ade46ac40b0bdeb`: result success, exit status 0 |
+| Controller | Complete at 13:40:31; the session was then resumed |
+| Report | `SNR turn backend=snr_backend input_tokens=5 output_tokens=12 stop=max_tokens` |
+| Answer | 56 bytes, mode 0600, SHA-256 `eb1124df061398b9d71c25c431eb5d253322f9b7509aaf42339929e2f1e2be31` |
+| Comparison | `cmp`: identical to the text of prompt A of the generation above |
+| Artifacts | `build/snr-phase4-489b7443/native-b28a923c`, on the laptop only |
+
+What this shows: the dispatch of SPEARKA, `snr_ssh.py`, the client and the worker run together on the real
+model, and the turn gives the same bytes as the client started by hand.
+
+Limits of this result:
+
+- **It is not an independent oracle.** Both texts come from the same client and worker. The original model
+  still has not run on this prompt, for the reason given above.
+- One raw prompt, without a chat template, cut by the limit of 12 tokens.
+- The chat of `--provider snr` came later: this run says nothing about it.

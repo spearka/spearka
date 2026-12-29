@@ -528,6 +528,10 @@ static int generate_in(const SnrBackend *backend, const char *directory,
 
 	argv->extend(Strv::of("--max-new-tokens", sp_fmt("%lld", (long long)request->max_new_tokens),
 			      "--prompt-file", prompt_path, "--output-text", text_path, NULL));
+
+	if (backend->chat)
+		argv->push("--chat");
+
 	lines = run_transport(argv, backend->timeout, request, result);
 
 	if (!lines)
@@ -599,6 +603,105 @@ const char *SnrBackend::discover_model_name()
 }
 
 /**
+ * @brief Writes a text conversation as the local client reads it.
+ *
+ * The client applies the chat template; the messages stay separate until then,
+ * so that no text can pass for the start of another message.
+ *
+ * @param messages  List of message dicts, the system one first when there is one.
+ * @param prompt    Receives the JSON text.
+ * @return NULL, or why the backend cannot answer this conversation.
+ */
+
+static const char *serialize_chat(const sp_val *messages, const char **prompt)
+{
+	size_t count = messages && spv_is_list(messages) ? spv_len(messages) : 0;
+	sp_val *list = spv_list();
+	size_t first = 0;
+	size_t i;
+
+	for (i = 0; i < count; i++) {
+		const sp_val *message = spv_at(messages, i);
+		const sp_val *content = spv_get(message, "content");
+		const char *role = spv_str_or(spv_get(message, "role"), "");
+		const char *text;
+
+		if (i == 0 && sp_streq(role, "system"))
+			first = 1;
+		else if (!sp_streq(role, (i - first) % 2 ? "assistant" : "user"))
+			return "an SNR chat takes user and assistant messages in turn";
+
+		/* Anything else in a message, such as tool calls, would be lost. */
+
+		if (spv_len(message) != 2 || !content || !spv_is_str(content))
+			return "an SNR chat takes one text in each message";
+
+		text = spv_as_str(content);
+
+		if (!sp_utf8_valid(text, strlen(text)))
+			return "an SNR chat takes UTF-8 text only";
+
+		spv_append(list, spv_dict_of("role", spv_str(role), "content", spv_str(text), NULL));
+	}
+
+	if (count <= first || (count - first) % 2 == 0)
+		return "an SNR chat must end with a user message";
+
+	*prompt = sp_json_dumps_ex(spv_dict_of("version", spv_int(1), "messages", list, NULL),
+				   SP_JSON_UNICODE, -1);
+
+	if (!*prompt) {
+		sp_err_clear();
+
+		return "the SNR conversation cannot be written as JSON";
+	}
+
+	if (strlen(*prompt) > SNR_BACKEND_MAX_PROMPT)
+		return sp_fmt("the conversation is too long: %zu bytes, SNR accepts %d",
+			      strlen(*prompt), SNR_BACKEND_MAX_PROMPT);
+
+	return NULL;
+}
+
+/**
+ * @brief Finds the prompt of a canonical conversation, for a chat.
+ *
+ * @param system        The system text; empty for none.
+ * @param conversation  Vector of ConversationMessage *.
+ * @param offered       Whether tools are offered.
+ * @param prompt        Receives the text.
+ * @return NULL, or why the backend cannot answer this conversation.
+ */
+
+static const char *chat_prompt(const char *system, const Vec *conversation, bool offered,
+			       const char **prompt)
+{
+	sp_val *messages = spv_list();
+	size_t i;
+
+	if (offered)
+		return "SNR does not support tools";
+
+	if (!sp_empty(system))
+		spv_append(messages, spv_dict_of("role", spv_str("system"), "content", spv_str(system),
+						 NULL));
+
+	for (i = 0; conversation && i < conversation->len; i++) {
+		const ConversationMessage *message = SP_VEC_AT(ConversationMessage, conversation, i);
+		const ContentBlock *block = static_cast<const ContentBlock *>(Vec::at(message->content, 0));
+
+		if (message->content->len != 1 || block->kind != CONTENT_BLOCK_TEXT)
+			return "an SNR chat takes one text in each message";
+
+		spv_append(messages,
+			   spv_dict_of("role", spv_str(message->role), "content",
+				       spv_str(static_cast<const TextBlock *>(block)->text), NULL));
+	}
+
+	return serialize_chat(messages, prompt);
+}
+
+/**
  * @brief Finds the prompt of a canonical conversation.
  *
  * @param system        The system text.
@@ -643,9 +746,11 @@ ModelTurn *SnrBackend::complete(const char *system, const Vec *conversation, con
 {
 	struct snr_request request = { 0 };
 	struct snr_result result = { 0 };
+	bool offered = use_tools && tools && tools->len;
 
-	result.error = conversation_prompt(system, conversation, use_tools && tools && tools->len,
-					   &request.prompt);
+	result.error = this->chat ?
+			       chat_prompt(system, conversation, offered, &request.prompt) :
+			       conversation_prompt(system, conversation, offered, &request.prompt);
 
 	if (!result.error) {
 		request.max_new_tokens = this->max_new_tokens;
@@ -707,7 +812,12 @@ RawTurn *SnrBackend::complete_messages(const sp_val *messages, const sp_val *too
 	struct snr_request request = { 0 };
 	struct snr_result result = { 0 };
 
-	result.error = messages_prompt(messages, tools, &request.prompt);
+	if (!this->chat)
+		result.error = messages_prompt(messages, tools, &request.prompt);
+	else if (tools && spv_len(tools))
+		result.error = "SNR does not support tools";
+	else
+		result.error = serialize_chat(messages, &request.prompt);
 
 	if (!result.error && max_tokens < 1)
 		result.error = "the reply cap must be positive";

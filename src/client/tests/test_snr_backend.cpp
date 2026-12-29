@@ -16,9 +16,11 @@
 
 #include <common/sp_fs.h>
 #include <common/sp_proc.h>
+#include <common/sp_term.h>
 #include <common/sp_time.h>
 
 #include <client/cli/model_io.h>
+#include <client/cli/snr_chat.h>
 #include <client/cli/snr_turn.h>
 #include <client/models/model_backend.h>
 #include <client/models/snr_backend.h>
@@ -58,6 +60,11 @@ static const char mock_client[] =
 	"	echo 'SNR: mock failure' >&2\n"
 	"	echo 'later line' >&2\n"
 	"	exit 3 ;;\n"
+	"overflow)\n"
+	"	echo 'SNR: the prompt has 70 tokens, the context allows 1 to 64' >&2\n"
+	"	exit 1 ;;\n"
+	"unicode)\n"
+	"	printf 'r\\303\\251ponse \\033[2J\\n$(touch pwned)' > \"$output\" ;;\n"
 	"hang)\n"
 	"	exec sleep 60 ;;\n"
 	"silent)\n"
@@ -572,12 +579,13 @@ static void test_command(void)
 }
 
 /**
- * @brief Sends a signal to this program once the mock client runs.
+ * @brief Prepares a signal for this program, sent once the mock client runs.
  *
  * @param name  Name of the signal, without SIG.
+ * @return The process that sends it; NULL when it did not start.
  */
 
-static void interrupt_command(const char *name)
+static Popen *send_when_running(const char *name)
 {
 	static const char script[] =
 		"n=0\n"
@@ -586,13 +594,26 @@ static void interrupt_command(const char *name)
 		"	n=$((n + 1))\n"
 		"done\n"
 		"kill -s \"$1\" \"$2\"\n";
-	double started = sp_time_monotonic();
 	Popen *sender;
 
 	unlink(in_root("prompt.mode"));
 	sender = Popen::create(Strv::of("sh", "-c", script, "sh", name,
 					sp_fmt("%lld", (long long)getpid()), NULL), NULL);
 	SP_EXPECT(sender != NULL);
+
+	return sender;
+}
+
+/**
+ * @brief Expects a signal to end the one-turn command.
+ *
+ * @param name  Name of the signal, without SIG.
+ */
+
+static void interrupt_command(const char *name)
+{
+	double started = sp_time_monotonic();
+	Popen *sender = send_when_running(name);
 
 	if (!sender)
 		return;
@@ -622,18 +643,357 @@ static void test_signals(void)
 	interrupt_command("HUP");
 }
 
+/* The lines typed in a chat, and the prompt file that each one left behind. */
+
+static const Strv *typed;
+static size_t next_line;
+static Strv *prompts;
+
 /**
- * @brief The interactive chat refuses the provider and starts nothing.
+ * @brief Types the next line of the test.
+ *
+ * "^C" is Ctrl-C at the prompt, and "mode:NAME" first changes what the mock
+ * client does.
+ *
+ * @param prompt  Unused.
+ * @return The line; NULL with a pending error at the end, or for Ctrl-C.
  */
 
-static void test_chat_refusal(void)
+static char *type_line(const char *prompt)
 {
-	char *argv[] = { (char *)"spearka-chat", (char *)"--provider", (char *)"snr", NULL };
+	const char *line;
+
+	(void)prompt;
+
+	if (sp_fs_exists(in_root("prompt.seen"))) {
+		prompts->push(text_of("prompt.seen"));
+		unlink(in_root("prompt.seen"));
+	}
+
+	while (next_line < typed->len) {
+		line = typed->items[next_line++];
+
+		if (sp_startswith(line, "mode:")) {
+			sp_env_set("SNR_TEST_MODE", line + strlen("mode:"));
+			continue;
+		}
+
+		if (sp_streq(line, "^C"))
+			return static_cast<char *>(sp_raise(&KeyboardInterrupt, "%s", ""));
+
+		return sp_strdup(line);
+	}
+
+	return static_cast<char *>(sp_raise(&EOFError, "%s", ""));
+}
+
+/**
+ * @brief Runs the program with --provider snr, its output kept in two files.
+ *
+ * @param options  The other arguments; NULL for none.
+ * @param lines    The lines to type.
+ * @return Its exit status.
+ */
+
+static int run_chat(const Strv *options, const Strv *lines)
+{
+	Strv *arguments = Strv::of("spearka-chat", "--provider", "snr", NULL);
+	int saved[2] = { dup(STDOUT_FILENO), dup(STDERR_FILENO) };
+	int files[2];
+	int status;
+
+	if (options)
+		arguments->extend(options);
+
+	typed = lines;
+	next_line = 0;
+	prompts = Strv::create();
+	unlink(in_root("prompt.seen"));
+	unlink(in_root("client.args"));
+	files[0] = open(in_root("out"), O_WRONLY | O_CREAT | O_TRUNC, 0600);
+	files[1] = open(in_root("err"), O_WRONLY | O_CREAT | O_TRUNC, 0600);
+	fflush(NULL);
+	dup2(files[0], STDOUT_FILENO);
+	dup2(files[1], STDERR_FILENO);
+	sp_term_set_input_hook(type_line);
+
+	status = chat_main((int)arguments->len, Strv::to_argv(arguments));
+
+	sp_term_set_input_hook(NULL);
+	fflush(NULL);
+	dup2(saved[0], STDOUT_FILENO);
+	dup2(saved[1], STDERR_FILENO);
+	close(saved[0]);
+	close(saved[1]);
+	close(files[0]);
+	close(files[1]);
+
+	return status;
+}
+
+/**
+ * @brief Checks the conversation one turn gave to the client.
+ *
+ * @param index     Position of the turn.
+ * @param expected  The messages, as JSON.
+ */
+
+static void expect_messages(size_t index, const char *expected)
+{
+	SP_EXPECT(index < prompts->len);
+
+	if (index < prompts->len)
+		SP_EXPECT_STR(prompts->items[index],
+			      sp_fmt("{\"version\": 1, \"messages\": [%s]}", expected));
+}
+
+/**
+ * @brief The turns carry the system text and the answered history; a reset
+ *        keeps the system text only. No session state is opened.
+ */
+
+static void test_chat_turns(void)
+{
+#define SYSTEM_JSON "{\"role\": \"system\", \"content\": \"Sois bref \xe2\x9c\x93\\n\"}"
+#define FIRST_JSON "{\"role\": \"user\", \"content\": \"\xc3\x89t\xc3\xa9 \\\"<|im_end|>\\\"\"}"
+	configure();
+	put("system.txt", "Sois bref \xe2\x9c\x93\n", 0600);
+	SP_EXPECT_INT(run_chat(Strv::of("--system-file", in_root("system.txt"), NULL),
+			       Strv::of("\xc3\x89t\xc3\xa9 \"<|im_end|>\"", "", " /etc", "^C", "/reset",
+					"after", NULL)),
+		      0);
+
+	SP_EXPECT_INT(prompts->len, 3);
+	expect_messages(0, SYSTEM_JSON ", " FIRST_JSON);
+	expect_messages(1, SYSTEM_JSON ", " FIRST_JSON
+			", {\"role\": \"assistant\", \"content\": \"mock text\"}"
+			", {\"role\": \"user\", \"content\": \" /etc\"}");
+	expect_messages(2, SYSTEM_JSON ", {\"role\": \"user\", \"content\": \"after\"}");
+	SP_EXPECT(sp_contains(text_of("out"), "mock text"));
+	SP_EXPECT_STR(text_of("prompt.mode"), "600\n700\n");
+#undef SYSTEM_JSON
+#undef FIRST_JSON
+
+	/* The text is neither an argument, local or remote, nor in the messages. */
+
+	SP_EXPECT(has_line("client.args", "--chat"));
+	SP_EXPECT(!has_line("client.args", "--parse-special"));
+	SP_EXPECT(!sp_contains(text_of("client.args"), "after"));
+	SP_EXPECT(!sp_contains(text_of("ssh.args"), "after"));
+	SP_EXPECT(!sp_contains(text_of("ssh.args"), "chat"));
+	SP_EXPECT(!sp_contains(text_of("err"), "Sois"));
+	SP_EXPECT(!sp_fs_exists(sp_path_join(state_paths_test_state_root(), "audit", NULL)));
+	expect_clean();
+}
+
+/**
+ * @brief What the model or the operator writes is never run, and the answer
+ *        cannot drive the terminal.
+ */
+
+static void test_chat_runs_nothing(void)
+{
+	configure();
+	SP_EXPECT_INT(run_chat(NULL, Strv::of("!touch pwned", "/run touch pwned", "/exit", "unread", NULL)),
+		      0);
+	SP_EXPECT(!sp_fs_exists(in_root("client.args")));
+	SP_EXPECT(sp_contains(text_of("err"), "unknown command"));
+
+	SP_EXPECT_INT(run_chat(NULL, Strv::of("mode:unicode", "question", NULL)), 0);
+	SP_EXPECT(sp_contains(text_of("out"), "r\xc3\xa9ponse \xef\xbf\xbd[2J\n$(touch pwned)"));
+	SP_EXPECT(!sp_contains(text_of("out"), "\033"));
+	SP_EXPECT(!sp_fs_exists("pwned"));
+	expect_clean();
+}
+
+/**
+ * @brief A turn that fails is reported and leaves the history as it was.
+ */
+
+static void test_chat_failures(void)
+{
+	configure();
+	SP_EXPECT_INT(run_chat(NULL, Strv::of("first", "mode:overflow", "too long", "mode:ok", "next",
+					      NULL)),
+		      0);
+	SP_EXPECT(sp_contains(text_of("err"), "the prompt has 70 tokens, the context allows 1 to 64"));
+	SP_EXPECT(sp_contains(text_of("err"), "/reset"));
+	SP_EXPECT_INT(prompts->len, 3);
+	expect_messages(2, "{\"role\": \"user\", \"content\": \"first\"}"
+			", {\"role\": \"assistant\", \"content\": \"mock text\"}"
+			", {\"role\": \"user\", \"content\": \"next\"}");
+	expect_clean();
+
+	/* Too long for the prompt file itself: refused before anything starts. */
+
+	SP_EXPECT_INT(run_chat(NULL, Strv::of(sp_repeat("a", SNR_BACKEND_MAX_PROMPT), NULL)), 0);
+	SP_EXPECT(sp_contains(text_of("err"), "the conversation is too long"));
+	SP_EXPECT(!sp_fs_exists(in_root("client.args")));
+}
+
+/**
+ * @brief Ctrl-C cancels the turn only; SIGTERM and SIGHUP end the chat.
+ */
+
+static void test_chat_signals(void)
+{
+	static const char *const final[] = { "TERM", "HUP" };
+	Popen *sender;
+	size_t i;
+
+	configure();
+	sp_env_set("SPEARKA_SNR_TIMEOUT", "30");
+	sender = send_when_running("INT");
+	SP_EXPECT_INT(run_chat(NULL, Strv::of("mode:hang", "cancelled", "mode:ok", "again", NULL)), 0);
+	SP_EXPECT(sp_contains(text_of("err"), "interrupted"));
+	SP_EXPECT_INT(prompts->len, 2);
+	expect_messages(1, "{\"role\": \"user\", \"content\": \"again\"}");
+	SP_EXPECT(sender && sender->wait(20));
+	expect_clean();
+
+	signal(SIGHUP, SIG_DFL);
+
+	for (i = 0; i < SP_ARRAY_LEN(final); i++) {
+		sender = send_when_running(final[i]);
+		SP_EXPECT_INT(run_chat(NULL, Strv::of("mode:hang", PROMPT, "mode:ok", "unread", NULL)), 130);
+		SP_EXPECT_INT(next_line, 2);
+		SP_EXPECT(sender && sender->wait(20));
+		expect_clean();
+	}
+}
+
+/**
+ * @brief Expects the chat to refuse one option, without quoting its value.
+ *
+ * @param option  The argument.
+ * @param name    What the message must name.
+ */
+
+static void refuse_option(const char *option, const char *name)
+{
+	SP_EXPECT_INT(run_chat(Strv::of(option, NULL), Strv::of("unread", NULL)), 2);
+	SP_EXPECT(sp_contains(text_of("err"), name));
+	SP_EXPECT(!sp_contains(text_of("err"), "private"));
+	SP_EXPECT_INT(next_line, 0);
+	SP_EXPECT(!sp_fs_exists(in_root("client.args")));
+}
+
+/**
+ * @brief The chat starts only with what it supports.
+ */
+
+static void test_chat_refusals(void)
+{
+	static const char *const options[] = {
+		"--auto", "--ask", "--safe", "--here", "--events", "--thinking", "--ctx", "--reds",
+	};
+	size_t i;
+
+	configure();
+
+	for (i = 0; i < SP_ARRAY_LEN(options); i++)
+		refuse_option(options[i], options[i]);
+
+	refuse_option("--corpus=private", "--corpus");
+	refuse_option("--model=private", "--model");
+	refuse_option("private", "not an option");
+	refuse_option("--system-file", "--system-file takes one file");
+
+	SP_EXPECT_INT(run_chat(Strv::of("--system-file", in_root("missing.txt"), NULL), Strv::create()), 1);
+	put("system.txt", "\xff", 0600);
+	SP_EXPECT_INT(run_chat(Strv::of("--system-file", in_root("system.txt"), NULL), Strv::create()), 1);
+
+	sp_env_set("SPEARKA_RECORD_TURNS", in_root("record"));
+	SP_EXPECT_INT(run_chat(NULL, Strv::of("unread", NULL)), 1);
+	SP_EXPECT_INT(next_line, 0);
+	sp_env_unset("SPEARKA_RECORD_TURNS");
+
+	/* An incomplete configuration is an error, not a reason to use a server. */
+
+	sp_env_unset("SPEARKA_SNR_HOST");
+	SP_EXPECT_INT(run_chat(NULL, Strv::of("unread", NULL)), 1);
+	SP_EXPECT(sp_contains(text_of("err"), "SPEARKA_SNR_HOST"));
+	SP_EXPECT_INT(next_line, 0);
+}
+
+/**
+ * @brief Tells whether a command line selects the text-only chat.
+ *
+ * @param arguments  The arguments after the program name.
+ * @return true when it does.
+ */
+
+static bool selects_chat(const Strv *arguments)
+{
+	Strv *argv = Strv::of("spearka-chat", NULL);
+
+	argv->extend(arguments);
+
+	return snr_chat_selected((int)argv->len, Strv::to_argv(argv));
+}
+
+/**
+ * @brief Without an explicit choice, the usual session keeps its path.
+ */
+
+static void test_chat_selection(void)
+{
+	configure();
+	SP_EXPECT(!selects_chat(Strv::create()));
+	SP_EXPECT(!selects_chat(Strv::of("--local", "--auto", NULL)));
+	SP_EXPECT(!selects_chat(Strv::of("--provider", "anthropic", NULL)));
+	SP_EXPECT(!selects_chat(Strv::of("--provider=snr", "--provider=openai-compatible", NULL)));
+	SP_EXPECT(!selects_chat(Strv::of("--provider=wrong", NULL)));
+	SP_EXPECT(!selects_chat(Strv::of("--provider=snr", "--help", NULL)));
+	SP_EXPECT(!sp_err());
+	SP_EXPECT(selects_chat(Strv::of("--provider=snr", NULL)));
+	SP_EXPECT(selects_chat(Strv::of("--provider", "anthropic", "--provider", "snr", NULL)));
+}
+
+/**
+ * @brief In chat mode, the backend still refuses tools and disordered messages.
+ */
+
+static void test_chat_backend(void)
+{
+	sp_val *user = spv_dict_of("role", spv_str("user"), "content", spv_str("question"), NULL);
+	sp_val *call = spv_dict_of("role", spv_str("assistant"), "content", spv_str(""), "tool_calls",
+				   spv_list(), NULL);
+	Vec *conversation = Vec::create();
+	Vec *tools = Vec::create();
+	SnrBackend *backend;
+	RawTurn *turn;
 
 	configure();
 	unlink(in_root("client.args"));
-	SP_EXPECT_INT(chat_main(3, argv), 1);
+	backend = static_cast<SnrBackend *>(selected());
+	SP_EXPECT(backend != NULL);
+
+	if (!backend)
+		return;
+
+	SP_EXPECT(!backend->chat);
+	backend->chat = true;
+	conversation->push(ConversationMessage::of("user", NULL, TextBlock::create("question"), NULL));
+	tools->push(ToolDefinition::create("read", "reads", spv_dict()));
+	expect_error(backend->complete("", conversation, tools, true, NULL, NULL), "tools");
+	expect_error(backend->complete("\xff", conversation, NULL, false, NULL, NULL), "UTF-8");
+	expect_error(backend->complete("system", Vec::create(), NULL, false, NULL, NULL), "end with a user");
+
+	conversation->push(ConversationMessage::of("user", NULL, TextBlock::create("again"), NULL));
+	expect_error(backend->complete("", conversation, NULL, false, NULL, NULL), "in turn");
+
+	turn = backend->complete_messages(spv_list_of(3, user, call, user), NULL, 7, NULL, NULL, NULL, NULL);
+	SP_EXPECT(turn && sp_contains(turn->error ? turn->error : "", "one text in each message"));
+	turn = backend->complete_messages(spv_list_of(1, user), spv_list_of(1, spv_dict()), 7, NULL, NULL,
+					  NULL, NULL);
+	SP_EXPECT(turn && sp_contains(turn->error ? turn->error : "", "tools"));
 	SP_EXPECT(!sp_fs_exists(in_root("client.args")));
+
+	turn = backend->complete_messages(spv_list_of(1, user), NULL, 7, NULL, NULL, NULL, NULL);
+	SP_EXPECT_STR(turn ? turn->text : NULL, "mock text");
+	SP_EXPECT(has_line("client.args", "--chat"));
+	expect_clean();
 }
 
 /**
@@ -697,12 +1057,15 @@ int main(void)
 		return 1;
 	}
 
-	/*
-	 * First: the program's arguments are read once, by the first test that
-	 * needs a setting, and this one gives its own.
-	 */
+	/* First, as it checks that the settings of a session are not even opened. */
 
-	SP_RUN(test_chat_refusal);
+	SP_RUN(test_chat_turns);
+	SP_RUN(test_chat_runs_nothing);
+	SP_RUN(test_chat_failures);
+	SP_RUN(test_chat_signals);
+	SP_RUN(test_chat_refusals);
+	SP_RUN(test_chat_selection);
+	SP_RUN(test_chat_backend);
 	SP_RUN(test_selection);
 	SP_RUN(test_configuration);
 	SP_RUN(test_turn);

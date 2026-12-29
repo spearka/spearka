@@ -273,7 +273,8 @@ F32, Q8_0 = 0, 8
 
 def string(text):
 	"""Encode a GGUF string."""
-	return struct.pack("<Q", len(text)) + text.encode("ascii")
+	data = text.encode("utf-8")
+	return struct.pack("<Q", len(data)) + data
 
 
 def padded(data):

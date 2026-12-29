@@ -25,6 +25,25 @@ int TextModel::number(const char *key, bool optional, uint32_t *value) const
 	return 0;
 }
 
+int TextModel::string(const char *key, std::string *value) const
+{
+	const int64_t field = gguf_find_key(meta, key);
+
+	if (field < 0 || gguf_get_kv_type(meta, field) != GGUF_TYPE_STRING)
+		return SP_RAISE_INT(&ValueError, "missing or mistyped client metadata: %s", key);
+
+	*value = gguf_get_val_str(meta, field);
+	if (value->empty())
+		return SP_RAISE_INT(&ValueError, "empty client metadata: %s", key);
+
+	return 0;
+}
+
+const llama_vocab *TextModel::vocab(void) const
+{
+	return llama_model_get_vocab(model);
+}
+
 /** @brief Finds the embedding rows in the file. @exception ValueError if they are invalid. */
 
 int TextModel::bind(void)

@@ -63,6 +63,18 @@ public:
 	int number(const char *key, bool optional, uint32_t *value) const;
 
 	/**
+	 * @brief Reads a string field that the package copies from the model.
+	 * @return 0, or -1 with pending error.
+	 * @exception ValueError if the field is missing, mistyped or empty.
+	 */
+
+	int string(const char *key, std::string *value) const;
+
+	/** @brief Gives the vocabulary of the original library. It lives until close(). */
+
+	const llama_vocab *vocab(void) const;
+
+	/**
 	 * @brief Tokenizes a text.
 	 * @param add_special    Add the BOS and EOS tokens that the model metadata ask for.
 	 * @param parse_special  Read the text of a control token as this token.

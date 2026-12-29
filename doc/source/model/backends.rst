@@ -22,8 +22,8 @@ Two providers serve sessions; a third is experimental:
    * - ``anthropic``
      - the Anthropic API
    * - ``snr``
-     - a remote SNR block worker, over SSH; one raw prompt at a time, not
-       interactive (:ref:`snr_backend`)
+     - a remote SNR block worker, over SSH; a text-only chat, or one raw prompt
+       (:ref:`snr_backend`)
 
 The OpenAI-compatible path covers a locally served model, a model served on
 another machine, and hosted endpoints that speak the same protocol. What
@@ -310,8 +310,8 @@ so the chat never branches on which model is answering.
 
 ``SnrBackend``
    Experimental, selected with ``--provider snr``, in
-   ``src/client/models/snr_backend.cpp``.  It serves neither runtime: see
-   :ref:`snr_backend`.
+   ``src/client/models/snr_backend.cpp``.  It serves neither runtime,
+   only a text-only chat and raw prompts: see :ref:`snr_backend`.
 
 For the normative and general runtime, the first two produce a ``ModelTurn``
 (the coding core reads the OpenAI-compatible reply directly, with its
@@ -431,15 +431,54 @@ run on this machine. The attention and the MoE run on a remote worker, reached
 over SSH. No inference server is involved: SPEARKA contacts none in this mode,
 and never uses one instead when SNR fails.
 
-It answers one raw prompt per run, through one command:
+It has two uses: a text-only chat, and one raw prompt.
+
+The text-only chat
+==================
+
+.. code-block:: console
+
+   $ spearka-chat --provider snr --system-file system.txt
+   SNR chat, experimental: text only. No tools, retrieval, corpus or saved history.
+   The worker receives activations in clear: use synthetic text only. /help lists the commands.
+   snr>
+
+This is not the agentic session of the other providers. It opens no corpus and
+no stored conversation, offers no tool, and never runs what the model writes.
+Without ``--provider snr``, nothing changes: the session and its default
+endpoint are the usual ones.
+
+- ``--system-file FILE`` gives a system text, 1 to 65536 bytes of UTF-8. **Any
+  other option is refused**, with status 2, rather than ignored.
+- The messages of the user and the answers form the history, in memory only.
+  ``/reset`` forgets it and keeps the system text; ``/exit`` or Ctrl-D leaves.
+  A line that starts with ``/`` or ``!`` is a command and is never sent: put a
+  space before it to send it.
+- The local client renders the conversation with the chat template of its
+  package, ``tokenizer.chat_template``, with thinking off. Without a usable
+  template the turn fails: no other one is used.
+- When the conversation no longer fits, the turn fails with the number of tokens
+  and the limit. Nothing is shortened: use ``/reset``. A message that got no
+  answer is not kept in the history.
+- Ctrl-C cancels the running turn and returns to the prompt. ``SIGTERM`` and a
+  closed terminal end the chat, with status 130.
+- Control characters in an answer are replaced before they reach the terminal.
+
+Each turn starts the worker again and decodes the whole conversation, so turns
+are slow and get slower. ``SPEARKA_SNR_CONTEXT`` holds the template, the system
+text, the history and the answer: 64 tokens are enough for a trial only.
+
+One raw prompt
+==============
 
 .. code-block:: console
 
    $ spearka-chat eval snr-turn --prompt-file prompt.txt --output-text answer.txt
    SNR turn backend=snr_backend input_tokens=5 output_tokens=12 stop=max_tokens
 
-The answer goes to a new file of mode 0600. An existing file is never
-overwritten. The command prints counts and the stop reason, but no text.
+The prompt is used as it is, without a chat template. The answer goes to a new
+file of mode 0600. An existing file is never overwritten. The command prints
+counts and the stop reason, but no text.
 
 Configuration
 =============
@@ -534,11 +573,12 @@ What is not supported
 
 A request the backend cannot honour is refused with the reason:
 
-- **Interactive sessions.** Their turns carry a system text and tools, so
-  ``spearka-chat --provider snr`` stops with status 1, before it opens a corpus
-  or starts a server. The backend picker does not list ``snr``.
-- **Chat template, system text, history and tools.** The prompt is used as it is:
-  one user text, of 1 to 65536 bytes.
+- **Tools, retrieval and the agentic session.** The chat is text only. The
+  backend picker does not list ``snr``.
+- **A system text or a history with a raw prompt.** ``eval snr-turn`` takes one
+  user text, of 1 to 65536 bytes. A whole conversation has the same limit.
+- **Recording and replay.** Both uses stop while ``SPEARKA_RECORD_TURNS`` or
+  ``SPEARKA_REPLAY_TURNS`` is set.
 - **Streaming.** The text arrives in one piece, at the end.
 - **Other sampling.** ``SPEARKA_TEMP`` and ``SPEARKA_THINKING`` have no effect.
 - **``--model``.** The packages decide which model runs.

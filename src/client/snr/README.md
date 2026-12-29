@@ -1,9 +1,9 @@
 # SNR client
 
 Client-side programs of the experimental SPEARKA Neural Runtime. One of them, `snr-generate-client`,
-generates text from a single local prompt. SPEARKA can select it as a
-[model provider](#use-from-spearka), for one raw prompt at a time: it does not serve the agent, which
-needs a chat template and tools. Worker, tests and architecture:
+generates text from a local prompt or conversation. SPEARKA can select it as a
+[model provider](#use-from-spearka), for a text-only chat or one raw prompt: it does not serve the agent,
+which needs tools. Worker, tests and architecture:
 [src/server/snr](../../server/snr/README.md).
 
 ## Targets
@@ -21,6 +21,7 @@ needs a chat template and tools. Worker, tests and architecture:
 | `snrhead`, `snr-head-test` | [Output head](#output-head-snrhead): library and its test | Synthetic | On request, with `SNR_TOKENIZER_ROOT`; the test only in a standalone client build |
 | `snr-head-verify` | [Computes logits](#real-weight-validation-snr-head-verify) from the streams after the last block; no network code | Private packages and the output of `snr-block-client` | On request, with `SNR_TOKENIZER_ROOT` |
 | `snr-generate-client` | [Greedy generation](#greedy-generation-snr-generate-client): local tokenizer, embedding, hyper-connections, PLE and head, remote attention and MoE | Private packages and a local prompt | On request, with `SNR_TOKENIZER_ROOT` |
+| `snrconversation` | [Conversations](#conversations---chat): the chat template of the package, run by `libllama-common` | Private client package and a local conversation | With `snr-generate-client` |
 | `snrgeneration`, `snr-generation-test` | Generation loop, stop conditions and output files: library, shared with the reference, and its test | Synthetic | On request |
 
 `snr_ssh.py` connects a client to its remote worker over one SSH session: `snr-ffn-client` and
@@ -632,11 +633,15 @@ cmake -S src/client/snr -B build-snr-generate -DCMAKE_BUILD_TYPE=Release \
 cmake --build build-snr-generate --target snr-generate-client snr-generation-test \
   snr-block-client snr-token-client
 ctest --test-dir build-snr-generate \
-  -R '^snr_(generation|generate_client|block_client|check_generation)$' \
+  -R '^snr_(generation|generate_client|conversation|block_client|check_generation)$' \
   --output-on-failure --no-tests=error
 ```
 
-Four tests must run. `snr_check_generation` covers the [self-check](#self-check-of-a-generation).
+`snr-generate-client` also needs the shared `libllama-common` of that tree, and the headers of its
+`common` directory.
+
+Five tests must run. `snr_conversation` covers the [conversations](#conversations---chat).
+`snr_check_generation` covers the [self-check](#self-check-of-a-generation).
 `snr_generation` checks the loop with a scripted model. `snr_generate_client` runs
 the client, `snr_ssh.py` and `compare_generation.py` with a synthetic model of 2 blocks and 16 tokens and
 a mock worker. They cover neither the real worker, SSH and weights, nor the quality of a text.
@@ -672,7 +677,8 @@ python3 src/server/snr/reference/compare_generation.py reference.tokens client.t
     --max-abs 0 --reason 'same GGML revision, kernels, threads and row shape'
 ```
 
-- **Prompt**: 1 to 65536 bytes of UTF-8 without a NUL. No chat template is applied. The model metadata
+- **Prompt**: 1 to 65536 bytes of UTF-8 without a NUL. No chat template is applied, unless
+  [`--chat`](#conversations---chat) is given. The model metadata
   decide whether BOS or EOS is added. The text of a control token is plain text, unless
   `--parse-special` is given.
 - **Sampling**: `greedy` is the only mode, and must be given. The largest logit wins, the lowest token
@@ -697,6 +703,36 @@ The outputs are optional, but at least one is required:
 - No text, token ID or logit is sent or printed. The report gives counts and times only. **The worker
   still receives the activations in clear**, and could infer text from them: use synthetic prompts.
 - After an error, the sequence cannot go on: start again.
+
+### Conversations (`--chat`)
+
+With `--chat`, for the client and for `snr_ssh.py --mode generate`, the prompt file is a JSON conversation:
+
+```json
+{"version": 1, "messages": [
+  {"role": "system", "content": "Be brief."},
+  {"role": "user", "content": "First question"},
+  {"role": "assistant", "content": "First answer"},
+  {"role": "user", "content": "Second question"}]}
+```
+
+- The system message is optional. Then user and assistant alternate, from a user to a user message. A
+  message has exactly these two fields: anything else, such as tool calls, is refused.
+- The template is `tokenizer.chat_template` of the client package, which `snr-client-model-export` copies
+  from the model. The Jinja engine of the llama.cpp tree runs it. **There is no other template to fall
+  back on**: a package without one, or a template that cannot render the conversation, is an error.
+- Thinking is off, through the template's own `enable_thinking` switch. A template that still opens
+  a `<think>` section is refused, and so is a system message that the template would ignore.
+- **A message cannot hold a control token.** Those of the template become tokens; `<|im_end|>` typed in a
+  message stays ordinary text. A token that the vocabulary marks as user-defined rather than control
+  is still read as this token.
+- The conversation is never shortened. If its tokens do not fit in `--context`, the client gives their
+  number and stops before the first frame.
+- The rendering is local. The worker and SNBK are unchanged, and get activations only.
+
+`snr_conversation` checks the exact tokens of conversations rendered by the
+`Qwen4-35B-A3B.jinja` file of the llama.cpp tree, with a synthetic vocabulary of one token per byte and
+expected values written by hand. It does not compare that file with the template of a real package.
 
 ### Self-check of a generation
 
@@ -723,11 +759,15 @@ Both recorded generations pass, with 12 generated tokens of 12 each and all valu
 SPEARKA starts `snr_ssh.py` as a separate program: its own build needs none of the libraries above, and
 no inference server is contacted, even after an error.
 
-Only one use is supported, one raw prompt per run:
+Two uses are supported, a text-only chat and one raw prompt:
 
 ```bash
+spearka-chat --provider snr --system-file system.txt
 spearka-chat eval snr-turn --prompt-file prompt.txt --output-text answer.txt
 ```
+
+The chat uses [`--chat`](#conversations---chat), so it needs a client built from this version: an older one
+answers `invalid client option`.
 
 The settings, a full example and the limits are in
 [the model backends page](../../../doc/source/model/backends.rst), section "The SNR backend".
@@ -813,9 +853,12 @@ Still missing:
   [self-check](#self-check-of-a-generation), but the original model did not run on
   them, since prompts must not be sent to REDS: see the
   [generation result](../../server/snr/docs/QWEN4_FFN.md#observed-laptopreds-greedy-generation-2026-12-29).
-- **The provider of SPEARKA on the real worker.** [`--provider snr`](#use-from-spearka) has no recorded run.
-  Its test uses the real `snr_ssh.py` with a mock `ssh` and a mock client.
-- **The SPEARKA agent.** There is no chat template, tool call, streaming or sampling other than greedy, so
-  interactive sessions refuse this provider.
+- **The provider of SPEARKA beyond one raw turn.** `eval snr-turn` ran once with the real weights, and gave the
+  text of the client run by hand: see the
+  [native turn](../../server/snr/docs/QWEN4_FFN.md#observed-native-spearka-turn-2026-12-29).
+- **The chat on the real model.** [`--provider snr`](#use-from-spearka) has no recorded conversation. Its
+  tests use a mock `ssh`, and a mock client or a synthetic model.
+- **The SPEARKA agent.** There is no tool call, retrieval, streaming or sampling other than greedy: the chat of
+  this provider is separate from the agentic session.
 - **Confidentiality.** Keeping text and token IDs local does not stop a worker from inferring them
   from activations, and this has not been evaluated. Send only synthetic data.

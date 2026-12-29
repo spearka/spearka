@@ -36,11 +36,18 @@
 int snr_backend_context_from_env(int64_t *context);
 
 /**
- * @brief One raw prompt in, one greedy completion out.
+ * @brief One raw prompt or one text conversation in, one greedy completion out.
  *
- * The backend supports a single user message of plain text. A system text, a
- * history, tools, or content that is not text give an error turn: the client
- * applies no chat template, so none of them could reach the model as intended.
+ * As created, the backend supports a single user message of plain text, used
+ * as it is. A system text or a history give an error turn: no chat template is
+ * applied, so they could not reach the model as intended.
+ *
+ * With chat set, it takes a system text and a history of user and assistant
+ * texts, which the local client renders with the chat template of its package.
+ * There is no template to fall back on: a package without one gives an error
+ * turn.
+ *
+ * Tools, and content that is not text, always give an error turn.
  *
  * The text arrives in one piece, at the end. The configured temperature and
  * thinking profile do not apply.
@@ -52,6 +59,7 @@ public:
 	int64_t context;        /**< Tokens the worker can hold, prompt included. */
 	int64_t max_new_tokens; /**< Largest number of tokens one call may generate. */
 	double timeout;         /**< Seconds allowed for one call. */
+	bool chat;              /**< Apply the model's chat template; false when created. */
 
 	/**
 	 * @brief Builds the backend from the SPEARKA_SNR_* variables.
@@ -74,10 +82,12 @@ public:
 	const char *discover_model_name() override;
 
 	/**
-	 * @brief Generates the continuation of a conversation of one user text.
+	 * @brief Generates the continuation of a conversation.
 	 *
-	 * @param system        Must be empty.
-	 * @param conversation  One user message with one text block.
+	 * @param system        Must be empty, unless chat is set.
+	 * @param conversation  One user message with one text block. When chat is
+	 *                      set, such messages from the user and the assistant in
+	 *                      turn, the first and the last from the user.
 	 * @param tools         Must be empty when use_tools is set.
 	 * @param use_tools     Whether the tools are offered.
 	 * @param on_token      Called once, when the text has arrived; may be NULL.
@@ -93,9 +103,11 @@ public:
 			    void *on_token_ctx) override;
 
 	/**
-	 * @brief Generates the continuation of one OpenAI-format user message.
+	 * @brief Generates the continuation of an OpenAI-format history.
 	 *
-	 * @param messages      One {"role": "user", "content": text}.
+	 * @param messages      One {"role": "user", "content": text}. When chat is
+	 *                      set, an optional system message, then the messages as
+	 *                      in complete().
 	 * @param tools         Must be empty.
 	 * @param max_tokens    Reply cap; the configured one applies when it is lower.
 	 * @param on_token      Called once, when the text has arrived; may be NULL.

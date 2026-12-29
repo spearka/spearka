@@ -169,7 +169,8 @@ const char *chat_exchange_episode(TrainingStore *store, const sp_val *history,
  * @param argc  Number of arguments, program name included.
  * @param argv  The arguments.
  * @return The exit status: 0, also when the session could not start for a
- *         reason already reported on the terminal.
+ *         reason already reported on the terminal; the status of
+ *         snr_chat_main() with --provider snr.
  */
 
 int chat_main(int argc, char **argv);

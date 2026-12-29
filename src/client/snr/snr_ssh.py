@@ -71,7 +71,7 @@ def generation_outputs(options):
 
 def has_generation_options(options):
 	"""Tell whether an option of the generation was given."""
-	return bool(generation_outputs(options)) or options.parse_special or \
+	return bool(generation_outputs(options)) or options.parse_special or options.chat or \
 	       any(value is not None for value in (options.prompt_file, options.client_package,
 						   options.head_package, options.sampling,
 						   options.max_new_tokens))
@@ -91,6 +91,8 @@ def check_generation(parser, options):
 			     "--context and an output")
 	if options.input_f32 is not None or options.rounds is not None or options.verify:
 		parser.error("--input-f32, --output-f32, --rounds and --verify do not exist in generate mode")
+	if options.chat and options.parse_special:
+		parser.error("--chat and --parse-special are incompatible")
 	if options.blocks is None:
 		options.blocks = len(options.hc_package)
 	check_blocks(parser, options)
@@ -173,6 +175,9 @@ def parse_options():
 	parser.add_argument("--max-new-tokens", type=int, help="generate: largest number of new tokens")
 	parser.add_argument("--parse-special", action="store_true",
 			    help="generate: read control tokens in the text of the prompt")
+	parser.add_argument("--chat", action="store_true",
+			    help="generate: the prompt file is a JSON conversation, which the client "
+			    "renders with the chat template of its package")
 	parser.add_argument("--output-text", metavar="FILE", help="generate: new local file")
 	parser.add_argument("--output-tokens", metavar="FILE", help="generate: new local file")
 	parser.add_argument("--output-logits", metavar="FILE", help="generate: new local file")
@@ -312,6 +317,8 @@ def run_snbk(options):
 			       "--head-package", options.head_package))
 		if options.parse_special:
 			client.append("--parse-special")
+		if options.chat:
+			client.append("--chat")
 	else:
 		outputs = [("--output-f32", options.output_f32)]
 		client.extend(("--input-f32", options.input_f32))

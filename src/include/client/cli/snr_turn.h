@@ -2,8 +2,8 @@
 /* Copyright (c) 2026 REDS Institute (HEIG-VD), Author: daniel.rossier@heig-vd.ch */
 /*
  * One model turn on the SNR backend, through the provider selection of the
- * chat. The chat itself cannot use this backend: its turns carry a system text
- * and tools.
+ * chat. The prompt is raw: the chat of this provider, which applies the
+ * template of the model, is in snr_chat.h.
  */
 
 #ifndef CLI_SNR_TURN_H
