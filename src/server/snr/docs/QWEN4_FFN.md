@@ -258,7 +258,8 @@ routed.
 
 - `RecurrentStage` and `InputStage` accept the 30 linear blocks and refuse the others.
 - `attention::Stage` accepts the 10 [full-attention blocks](#full-attention-and-qsa) and
-  refuses the others. The worker does not use it yet.
+  refuses the others. The worker uses it for block 3, in
+  [version 3](#version-3-prefix-with-full-attention).
 - `moe::Stage` accepts any main block, since the FFN does not depend on the kind of
   attention. A model without experts is refused: its dense FFN is not implemented.
 - A layer out of range, an MTP block, an array without one entry per block, a missing
@@ -337,13 +338,15 @@ ctest --test-dir build-snr-linear -R '^snr_linear_attn$' --output-on-failure --n
 
 ## Full attention and QSA
 
-`snrfullattn` is an experimental static library that no program uses yet. It follows
+`snrfullattn` is an experimental static library, used by the
+[block worker](#version-3-prefix-with-full-attention) only. It follows
 `build_layer_attn()`, `build_qsa_sel()` and `build_attn_qsa()` of `qwen4exp.cpp`, revision
 `489b7443`, for one [full-attention block](#main-blocks-of-the-model) and one sequence per
 call. The first one of the REDS model is block 3.
 
-**Status: neither compiled nor run when this section was written.** The test below and a
-comparison on the real weights are still to be done.
+**Status: tested on synthetic weights only.** CTest `snr_full_attn`, on the F32 fixtures
+described below: 1/1 passed, 0.10 s, on CPU. The stage has not run on the real weights, and
+the selection on the real model, beyond 2,051 tokens, has not been tested.
 
 ```text
 both        = attn_q x                     query then gate, interleaved for each head
@@ -531,12 +534,12 @@ Rules of a connection:
 
 Only frames go to stdout: the worker redirects any other output to stderr. There is
 no network listener. The options are `--shard FILE`, once per shard and in order,
-`--backend cpu|cuda` (default `cpu`), `--threads N` (default 2), `--device N` and
-`--blocks N`, which selects version 2.
+`--backend cpu|cuda` (default `cpu`), `--threads N` (default 2), `--device N`, and
+`--blocks N`, which selects version 2, or version 3 with `--context N`.
 
 ### Version 2: several blocks
 
-`--blocks N` runs the blocks 0 to N-1 on one connection. Without it, the worker speaks
+`--blocks N` alone runs the blocks 0 to N-1 on one connection. Without it, the worker speaks
 version 1, unchanged. A process accepts one version, and refuses the header of the other
 one at once: there is no negotiation and no fallback.
 
@@ -563,8 +566,46 @@ one at once: there is no negotiation and no fallback.
 The client side and the whole procedure are in the
 [client README](../../../client/snr/README.md#blocks-0-and-1-with-the-ple).
 
+### Version 3: prefix with full attention
+
+`--blocks N --context C` runs the first `N` blocks, 1 to 4, with full attention in block 3.
+Versions 1 and 2 are unchanged, and a process still accepts one version only.
+
+**Status: not compiled or run when this section was written.** Neither the tests below nor
+the chain of four blocks on the real weights have a recorded result.
+
+- The version field is 3. The 32-byte header, the operations and the order are those of
+  version 2. A block from 4 on, or a position from 4,096 on, is refused in the frame.
+- `C` is the largest number of tokens of the connection, 1 to 4,096 and at most the context
+  length of the model. The worker allocates the cache of block 3 for it before the hello
+  response: at most about 9.3 MiB for the REDS model.
+- The hello response has six words: graph `0x51424c32`, the number of blocks, the same three
+  words as version 1, then `C`. The client refuses another number of blocks or another `C`
+  than its own.
+- A request at position `C` stops the worker before any computation. The client refuses it
+  too, before it sends anything.
+- Blocks 0 to 2 must be linear blocks and block 3 a full-attention one: the loaders refuse a
+  model that differs. Version 2 has no context, so it still refuses block 3.
+- The state stays on the worker: a recurrent state for each linear block, and the keys,
+  values and index keys of block 3. A connection is one sequence, so the frames hold no
+  sequence number: the ids and the positions detect a lost, repeated or foreign request.
+- **There is no rollback of a token across the blocks.** A failed stage leaves its own state
+  unchanged, but the earlier blocks have already advanced. The worker therefore stops at the
+  first error, which frees all the states, and the client publishes nothing. Start again with
+  a new connection.
+
+`snr_block_server` starts the real worker on a synthetic model of four small F32 blocks. It
+checks the choice of the stages, the state of each block, the agreement with versions 1 and
+2, a full context, wrong requests and refused models. It compares the worker with itself, not
+with a reference.
+
+The client side is in the
+[client README](../../../client/snr/README.md#first-four-blocks).
+
+### Tests of the protocol and of the worker
+
 The protocol test uses fake stages: frames, order, state across tokens and blocks, version
-mismatches, truncated streams and non-finite values. It also runs the client side on
+mismatches, contexts, truncated streams and non-finite values. It also runs the client side on
 recorded answers. It does not start the worker, so it covers neither
 its loading of a model nor the real weights. It needs no GGML:
 
@@ -575,15 +616,15 @@ find build-snr-block-protocol -name snr-block-protocol-test -type f -exec {} \;
 ```
 
 To build the worker, `LLAMA` is a llama.cpp tree at revision `489b7443`. `SNR_BLOCK`
-also enables the two stages and their tests:
+also enables the three stages and their tests:
 
 ```sh
 cmake -S src/server/snr -B build-snr-block -DCMAKE_BUILD_TYPE=Release \
     -DGGML_SOURCE_DIR="$LLAMA/ggml" -DSNR_BLOCK=ON
-cmake --build build-snr-block -j4 \
-    --target snr-block-server snr-block-protocol-test snr-linear-attn-test snr-moe-test
-ctest --test-dir build-snr-block -R '^snr_(block_protocol|linear_attn|moe)$' \
-    --output-on-failure --no-tests=error
+cmake --build build-snr-block -j4 --target snr-block-server snr-block-protocol-test \
+    snr-linear-attn-test snr-full-attn-test snr-moe-test
+ctest --test-dir build-snr-block --output-on-failure --no-tests=error \
+    -R '^snr_(block_protocol|block_server|linear_attn|full_attn|moe)$'
 ```
 
 ## Block-0 reference from the llama.cpp graph
@@ -699,6 +740,9 @@ build-snr-reference/snr-block-reference \
 - `--block1-f32 FILE` also writes `l_last-1`, the streams after the whole of block 1, from
   the same decodes. It needs the two PLE files: with embeddings, block 1 would have no
   meaning.
+- `--block2-f32 FILE` and `--block3-f32 FILE` write `l_last-2` and `l_last-3` in the same way.
+  Each of the three options can be given alone. The graph is not modified: the callback only
+  copies tensors that the graph already names. **These two options have not been run yet.**
 - Each output is 16 x 4 x 2048 FP32 values, 524,288 bytes, in the block-0 layout. The
   files are new, of mode 0600, and appear only after every decode succeeded.
 - As in the block-0 mode, everything runs on the CPU and the whole model is read.

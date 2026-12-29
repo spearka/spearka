@@ -13,6 +13,35 @@ import tempfile
 
 ROW_BYTES = 2048 * 4
 MAX_ROWS = 4096
+MAX_BLOCKS = 4
+MAX_CONTEXT = 4096
+
+
+def block_packages(options):
+	"""Return the HC package of each block, None for a missing one."""
+	return (options.hc_package, options.block1_hc_package, options.block2_hc_package,
+		options.block3_hc_package)
+
+
+def check_blocks(parser, options):
+	"""Check the blocks of block mode, and that the local packages are exactly theirs."""
+	if (options.block1_hc_package is None) != (options.ple_package is None):
+		parser.error("--block1-hc-package and --ple-package go together")
+	if (options.blocks is None) != (options.context is None):
+		parser.error("--blocks and --context go together")
+	if options.blocks is None:
+		blocks = 1 if options.ple_package is None else 2
+	else:
+		blocks = options.blocks
+		if not 1 <= blocks <= MAX_BLOCKS or not 1 <= options.context <= MAX_CONTEXT:
+			parser.error(f"the limits are {MAX_BLOCKS} blocks and a context of {MAX_CONTEXT}")
+
+	packages = block_packages(options)
+	if any((path is not None) != (layer < blocks) for layer, path in enumerate(packages)):
+		parser.error(f"give the HC packages of the {blocks} blocks to run, and no other")
+	for path in (*packages, options.ple_package):
+		if path is not None and not os.path.isfile(path):
+			parser.error("an HC or PLE package is not a regular file")
 
 
 def check_input(parser, options):
@@ -35,7 +64,8 @@ def parse_options():
 	parser = argparse.ArgumentParser(description=__doc__)
 	parser.add_argument("--mode", choices=("ffn", "block"), default="ffn",
 			    help="ffn: QFF1 shared expert (default); block: SNBK block 0, "
-			    "or blocks 0 and 1 with the two packages of block 1")
+			    "blocks 0 and 1 with the two packages of block 1, or the first "
+			    "blocks with --blocks and --context")
 	parser.add_argument("--host", required=True, help="operator-approved USER@HOST")
 	parser.add_argument("--client", required=True)
 	parser.add_argument("--worker", required=True, help="absolute path on REDS")
@@ -48,6 +78,14 @@ def parse_options():
 			    help="block: local hyper-connection weights, never sent")
 	parser.add_argument("--block1-hc-package", metavar="FILE",
 			    help="block: the same for block 1; the rows are then the PLE fixture")
+	parser.add_argument("--block2-hc-package", metavar="FILE",
+			    help="block: the same for block 2, with --blocks 3 or more")
+	parser.add_argument("--block3-hc-package", metavar="FILE",
+			    help="block: the same for block 3, with --blocks 4")
+	parser.add_argument("--blocks", type=int,
+			    help=f"block: run the first 1 to {MAX_BLOCKS} blocks over SNBK version 3")
+	parser.add_argument("--context", type=int,
+			    help="block: with --blocks, largest number of tokens on the worker")
 	parser.add_argument("--ple-package", metavar="FILE",
 			    help="block: local PLE weights, with --block1-hc-package; never sent")
 	parser.add_argument("--input-f32", metavar="FILE", help="local native FP32 rows")
@@ -56,22 +94,17 @@ def parse_options():
 
 	if (options.input_f32 is None) != (options.output_f32 is None):
 		parser.error("--input-f32 and --output-f32 go together")
-	if (options.block1_hc_package is None) != (options.ple_package is None):
-		parser.error("--block1-hc-package and --ple-package go together")
 	if options.mode == "block":
 		if options.rounds is not None or options.verify:
 			parser.error("--rounds and --verify do not exist in block mode")
 		if options.input_f32 is None or options.hc_package is None:
 			parser.error("block mode needs --hc-package, --input-f32 and --output-f32")
-		if not os.path.isfile(options.hc_package):
-			parser.error("the HC package is not a regular file")
-		if options.ple_package is not None and \
-		   not all(map(os.path.isfile, (options.block1_hc_package, options.ple_package))):
-			parser.error("a package of block 1 is not a regular file")
+		check_blocks(parser, options)
 		if not os.path.isdir(os.path.dirname(os.path.abspath(options.output_f32))):
 			parser.error("the directory of the FP32 output does not exist")
-	elif options.hc_package is not None or options.ple_package is not None:
-		parser.error("the HC and PLE packages need --mode block")
+	elif any(value is not None for value in (*block_packages(options), options.ple_package,
+						 options.blocks, options.context)):
+		parser.error("the HC and PLE packages, --blocks and --context need --mode block")
 
 	if options.backend is None:
 		options.backend = "cpu" if options.mode == "block" else "cuda"
@@ -149,10 +182,17 @@ def run_block(options):
 	worker = [options.worker, "--backend", options.backend]
 	client = [options.client, "--stdio", "--hc-package", options.hc_package,
 		  "--input-f32", options.input_f32]
-	if options.ple_package is not None:
+	if options.blocks is not None:
+		prefix = ("--blocks", str(options.blocks), "--context", str(options.context))
+		worker.extend(prefix)
+		client.extend(prefix)
+	elif options.ple_package is not None:
 		worker.extend(("--blocks", "2"))
-		client.extend(("--block1-hc-package", options.block1_hc_package,
-			       "--ple-package", options.ple_package))
+	for layer, path in enumerate(block_packages(options)):
+		if layer and path is not None:
+			client.extend((f"--block{layer}-hc-package", path))
+	if options.ple_package is not None:
+		client.extend(("--ple-package", options.ple_package))
 	for path in options.shard:
 		worker.extend(("--shard", path))
 

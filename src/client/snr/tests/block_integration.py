@@ -30,15 +30,18 @@ EPSILON = 1e-12
 
 MAGIC = 0x534E424B
 QFF1_MAGIC = 0x534E5231
-VERSION, CHAIN_VERSION = 1, 2
+VERSION, CHAIN_VERSION, PREFIX_VERSION = 1, 2, 3
 HELLO, ATTENTION, MOE = 1, 2, 3
 RESPONSE = 0x80000000
-CAPABILITIES = {VERSION: (0x51424C30, 0, HIDDEN, 1, 1),
-		CHAIN_VERSION: (0x51424C31, 2, HIDDEN, 1, 1)}
 
-# Version 2 adds the block and the position.
-HEADERS = {VERSION: struct.Struct(">IIIIQ"), CHAIN_VERSION: struct.Struct(">IIIIQII")}
+# Version 2 adds the block and the position, and version 3 keeps them.
+HEADERS = {VERSION: struct.Struct(">IIIIQ"), CHAIN_VERSION: struct.Struct(">IIIIQII"),
+	   PREFIX_VERSION: struct.Struct(">IIIIQII")}
 WIRE_ROW = struct.Struct(f">{HIDDEN}f")
+
+# Version 3: the largest prefix, and a context of exactly the fixture tokens.
+MAX_BLOCKS = 4
+CONTEXT = 16
 
 # One magnitude per row, a power of two: the RMSNorm of such a row is exact.
 SCALES = (0.5, 1.0, 4.0)
@@ -101,14 +104,23 @@ def combine(streams, scatter, block):
 		for stream, weight in zip(streams, scatter)]
 
 
+def capabilities(version, blocks, context):
+	"""Return the body of the hello answer of a CPU worker."""
+	if version == VERSION:
+		return struct.pack(">5I", 0x51424C30, 0, HIDDEN, 1, 1)
+	if version == CHAIN_VERSION:
+		return struct.pack(">5I", 0x51424C31, blocks, HIDDEN, 1, 1)
+	return struct.pack(">6I", 0x51424C32, blocks, HIDDEN, 1, 1, context)
+
+
 class Scenario:
 	"""The exact requests, answers and files of one valid run."""
 
-	def __init__(self, version):
+	def __init__(self, version, blocks=1, context=0):
 		self.version = version
 		self.header = HEADERS[version]
 		self.requests = [(HELLO, 1, 0, 0, b"")]
-		self.answers = [struct.pack(">5I", *CAPABILITIES[version])]
+		self.answers = [capabilities(version, blocks, context)]
 		self.inputs = []
 		self.outputs = []
 
@@ -188,7 +200,7 @@ def chain_scenario():
 	MoE of block 0 compensates it, so that block 1 also gets a power of two. A wrong
 	token, history or order then changes the requests of block 1.
 	"""
-	scenario = Scenario(CHAIN_VERSION)
+	scenario = Scenario(CHAIN_VERSION, 2)
 	eos, tokens = fixture_tokens()
 	rows = ple_rows(eos, tokens)
 	require(len(set(rows)) > 2, "the tokens select too few PLE rows")
@@ -207,6 +219,36 @@ def chain_scenario():
 		streams = scenario.run_block(1, position, streams,
 					     (scaled(-1.5 * wanted), moe_answer(position)),
 					     (ATTENTION_SCATTER, MOE_SCATTER))
+		scenario.finish_row(values, streams)
+	return scenario
+
+
+def prefix_scenario(blocks, context=CONTEXT):
+	"""The first blocks over version 3, with the PLE once, before block 1.
+
+	The mock MoE of each block but the last one gives the next block a power of two, as
+	in chain_scenario(). The residual streams add up all the answers, so that a missing
+	block or PLE changes the output.
+	"""
+	scenario = Scenario(PREFIX_VERSION, blocks, context)
+	for position, selected in enumerate(ple_rows(*fixture_tokens())):
+		scale = SCALES[position % len(SCALES)]
+		values = scaled(scale)
+		streams = [values] * STREAMS
+		for layer in range(blocks):
+			if layer == 1:
+				streams = [[value + more for value, more in
+					    zip(stream, scaled(selected + 1))] for stream in streams]
+			require(streams == [scaled(scale)] * STREAMS, "inconsistent prefix fixture")
+
+			wanted = SCALES[(position + layer + 1) % len(SCALES)]
+			added = selected + 1 if layer == 0 else 0
+			experts = moe_answer(position) if layer == blocks - 1 else \
+				  scaled(wanted - added + 0.5 * scale)
+			streams = scenario.run_block(layer, position, streams,
+						     (scaled(-1.5 * scale), experts),
+						     (EQUAL_SCATTER, EQUAL_SCATTER))
+			scale = wanted
 		scenario.finish_row(values, streams)
 	return scenario
 
@@ -348,13 +390,13 @@ def receive(peer, size, allow_eof=False):
 def answer(scenario, number):
 	"""Return the correct answer to a request: the fields of its header, then the body.
 
-	The fields are magic, version, operation, size and id, then layer and position in
-	version 2.
+	The fields are magic, version, operation, size and id, then layer and position from
+	version 2 on.
 	"""
 	operation, _, layer, position, _ = scenario.requests[number - 1]
 	body = scenario.answers[number - 1]
 	fields = [MAGIC, scenario.version, operation | RESPONSE, len(body), number]
-	if scenario.version == CHAIN_VERSION:
+	if scenario.version != VERSION:
 		fields += [layer, position]
 	return [*fields, body]
 
@@ -382,6 +424,8 @@ def spoil(frame, fault):
 		frame[-1] = struct.pack(">I", QFF1_MAGIC) + frame[-1][4:]
 	elif fault == "blocks":
 		frame[-1] = frame[-1][:4] + struct.pack(">I", 3) + frame[-1][8:]
+	elif fault == "context":
+		frame[-1] = frame[-1][:20] + struct.pack(">I", CONTEXT + 1)
 	elif fault == "old worker":
 		header = HEADERS[VERSION]
 		frame = [MAGIC, VERSION, *frame[2:5], frame[-1]]
@@ -428,10 +472,15 @@ def fake_ssh(log, status, arguments):
 	"""Stand in for ssh: record the arguments, serve the socket, exit with the status."""
 	with open(log, "w", encoding="utf-8") as file:
 		json.dump(arguments, file)
-	chain = "--blocks" in shlex.split(arguments[-1])
+	worker = shlex.split(arguments[-1])
+	if "--context" in worker:
+		scenario = prefix_scenario(int(worker[worker.index("--blocks") + 1]),
+					   int(worker[worker.index("--context") + 1]))
+	else:
+		scenario = chain_scenario() if "--blocks" in worker else block_scenario()
 	with socket.socket(fileno=os.dup(0)) as peer:
 		peer.settimeout(TIMEOUT)
-		serve(peer, chain_scenario() if chain else block_scenario())
+		serve(peer, scenario)
 	return int(status)
 
 
@@ -467,6 +516,24 @@ class Checker:
 		with open(self.chain_files["chain.f32"], "wb") as file:
 			file.write(self.chain.input_bytes())
 		self.chain.options = self.chain_options()
+
+		# Version 3 reuses the rows, the PLE and the block 0 of the chain.
+
+		self.prefix_packages = [self.chain_files["hc0.gguf"]]
+		for layer in range(1, MAX_BLOCKS):
+			self.prefix_packages.append(os.path.join(directory, f"prefix{layer}.gguf"))
+			write_package(self.prefix_packages[layer], layer, (EQUAL_SCATTER, EQUAL_SCATTER))
+
+	def prefix_options(self, blocks, context=CONTEXT, packages=None):
+		"""Return the client options of version 3, by default with the right packages."""
+		packages = self.prefix_packages[:blocks] if packages is None else packages
+		options = ["--blocks", str(blocks), "--context", str(context),
+			   "--hc-package", packages[0], "--input-f32", self.chain_files["chain.f32"]]
+		for layer, path in enumerate(packages[1:], 1):
+			options += [f"--block{layer}-hc-package", path]
+		if len(packages) > 1:
+			options += ["--ple-package", self.chain_files["ple.gguf"]]
+		return options
 
 	def chain_options(self, **replaced):
 		"""Return the client options of the chain, with other files for some of them."""
@@ -601,6 +668,64 @@ class Checker:
 			self.check_refused(f"chain files: {reason}", status, errors, reason)
 			require(not requests, f"chain files: {reason}: a request was sent")
 
+	def check_prefix(self):
+		"""Check the first 1 to 4 blocks over version 3."""
+		for blocks in range(1, MAX_BLOCKS + 1):
+			scenario = prefix_scenario(blocks)
+			status, errors, requests = self.run_client(scenario=scenario,
+								   options=self.prefix_options(blocks))
+			require(status == 0, f"{blocks} blocks: client exited with {status}: {errors}")
+			self.check_requests(requests, scenario)
+			require(("SNBK step=ple " in errors) == (blocks > 1),
+				f"{blocks} blocks: wrong PLE report: {errors}")
+			for layer in range(1, MAX_BLOCKS):
+				require((f"SNBK step=block{layer}_moe_cut " in errors) == (layer < blocks),
+					f"{blocks} blocks: wrong report of block {layer}: {errors}")
+			self.check_published(errors, scenario)
+
+	def check_prefix_refusals(self):
+		"""Check the wrong answers and the wrong local options of version 3."""
+		scenario = prefix_scenario(MAX_BLOCKS)
+		options = self.prefix_options(MAX_BLOCKS)
+
+		# Request 8 is the attention of block 3.
+
+		for fault, faulty, reason in (
+				("old worker", 1, "unsupported SNBK protocol"),
+				("version", 1, "unsupported SNBK protocol"),
+				("blocks", 1, "unexpected SNBK capabilities"),
+				("context", 1, "unexpected SNBK capabilities"),
+				("layer", 8, "answer to another request"),
+				("position", 8, "answer to another request"),
+				("id", 8, "answer to another request"),
+				("nan", 8, "non-finite"),
+				("disconnect", 8, "closed the connection")):
+			status, errors, requests = self.run_client(fault, faulty, scenario=scenario,
+								   options=options)
+			self.check_refused(f"prefix {fault}@{faulty}", status, errors, reason)
+			require(requests == scenario.requests[:faulty],
+				f"prefix {fault}@{faulty}: wrong requests")
+
+		packages = self.prefix_packages
+		swapped = [*packages[:3], packages[2]]
+		unmatched = "does not match the"
+		for wrong, reason in (
+				(self.prefix_options(4, packages=packages[:3]), unmatched),
+				(self.prefix_options(3, packages=packages), unmatched),
+				(self.prefix_options(1, packages=packages[:2]), unmatched),
+				(self.chain_options() + ["--block2-hc-package", packages[2]], unmatched),
+				(self.prefix_options(4, packages=swapped), "holds block 2, not 3"),
+				(self.prefix_options(5, packages=packages), "outside permitted range"),
+				(self.prefix_options(4, context=0), "outside permitted range"),
+				(self.prefix_options(4, context=4097), "outside permitted range"),
+				(self.prefix_options(4, context=CONTEXT - 1), "exceed the context"),
+				(self.chain_options() + ["--blocks", "2"], "go together"),
+				(self.chain_options() + ["--context", "16"], "go together"),
+				(options[:-2], "go together")):
+			status, errors, requests = self.run_client(scenario=scenario, options=wrong)
+			self.check_refused(f"prefix options: {reason}", status, errors, reason)
+			require(not requests, f"prefix options: {reason}: a request was sent")
+
 	def check_refusals(self):
 		"""Check that a bad answer stops the client without output or further request."""
 		for fault, faulty, reason in (
@@ -670,6 +795,21 @@ class Checker:
 		self.check_remote([WORKER, "--backend", "cpu", "--blocks", "2", "--shard", SHARD])
 		self.check_published(result.stderr, self.chain)
 
+		# An explicit prefix selects version 3 on both sides.
+
+		block = ["--mode", "block", "--client", self.client, "--output-f32", self.output]
+		result = self.run_wrapper(0, [*block, *self.prefix_options(4)])
+		require(result.returncode == 0, f"prefix wrapper: {result.returncode}: {result.stderr}")
+		self.check_remote([WORKER, "--backend", "cpu", "--blocks", "4", "--context", "16",
+				   "--shard", SHARD])
+		self.check_published(result.stderr, prefix_scenario(4))
+
+		for wrong in (self.prefix_options(4, packages=self.prefix_packages[:3]),
+			      self.prefix_options(5), self.prefix_options(4, context=4097)):
+			result = self.run_wrapper(0, [*block, *wrong])
+			require(result.returncode == 2, f"wrong prefix: {result.returncode}: {result.stderr}")
+			require(not os.path.exists(self.log), "wrong prefix: ssh was started")
+
 		# The report proves that the client itself succeeded.
 
 		result = self.run_wrapper(3, arguments)
@@ -716,6 +856,7 @@ def main():
 			checker = Checker(sys.argv[1], sys.argv[2], directory)
 			for check in (checker.check_client, checker.check_refusals,
 				      checker.check_chain, checker.check_chain_refusals,
+				      checker.check_prefix, checker.check_prefix_refusals,
 				      checker.check_wrapper, checker.check_qff1):
 				check()
 				print(f"{check.__name__}: ok", flush=True)

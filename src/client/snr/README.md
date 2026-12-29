@@ -15,7 +15,7 @@ inference adapter: no program here generates text. Worker, tests and architectur
 | `snr-hc-verify` | [Checks `snrhc` on real weights](#real-weight-verification-snr-hc-verify) | Private weight package and local FP32 rows | On request, with `SNR_TOKENIZER_ROOT` |
 | `snr_ple`, `snr-ple-test` | [N-gram hash embedding](#n-gram-hash-embedding-snr_ple) of block 1: library and its test | Synthetic | On request, with `SNR_TOKENIZER_ROOT`; the test only in a standalone client build |
 | `snr-ple-verify` | [Runs `snr_ple` on real weights](#real-weight-validation-snr-ple-verify), for a comparison with the llama.cpp graph | Private packages and the output of `snr-block-client` | On request, with `SNR_TOKENIZER_ROOT` |
-| `snr-block-client` | [Block 0](#block-0-client-snr-block-client), or [blocks 0 and 1 with the PLE](#blocks-0-and-1-with-the-ple): local hyper-connections and PLE, remote attention and MoE | Private weight packages and local FP32 rows | On request, with `SNR_TOKENIZER_ROOT` |
+| `snr-block-client` | [Block 0](#block-0-client-snr-block-client), [blocks 0 and 1 with the PLE](#blocks-0-and-1-with-the-ple), or the [first four blocks](#first-four-blocks): local hyper-connections and PLE, remote attention and MoE | Private weight packages and local FP32 rows | On request, with `SNR_TOKENIZER_ROOT` |
 
 `snr_ssh.py` connects a client to its remote worker over one SSH session: `snr-ffn-client` and
 `snr-ffn-server` by default, `snr-block-client` and `snr-block-server` with `--mode block`. Shared
@@ -130,7 +130,7 @@ one:
 It also needs, copied from the model, `general.architecture`,
 `qwen4exp.embedding_length` (2048), `qwen4exp.hyper_connection.count` (4),
 `qwen4exp.hyper_connection.low_rank` (256) and `qwen4exp.attention.layer_norm_rms_epsilon`.
-`snr-hc-verify` uses block 0 only, and `snr-block-client` blocks 0 and 1. The tensors of block `N`, for `MODULE` = `attn` (before the token mixer) and `ffn` (before the MoE), with
+`snr-hc-verify` uses block 0 only, and `snr-block-client` blocks 0 to 3. The tensors of block `N`, for `MODULE` = `attn` (before the token mixer) and `ffn` (before the MoE), with
 GGML dimensions, fastest first:
 
 | Tensor | Dimensions | Type |
@@ -405,6 +405,68 @@ python3 src/server/snr/reference/compare_block.py --max-abs 0 \
 If step 5 is not exact, first run the [PLE validation](#real-weight-validation-snr-ple-verify), which
 compares block 0 and the PLE separately.
 
+### First four blocks
+
+**Status: not compiled or run when this section was written.** No result exists on the real
+weights beyond block 1.
+
+`--blocks N --context C` runs the first `N` blocks, 1 to 4, over
+[SNBK version 3](../../server/snr/docs/QWEN4_FFN.md#version-3-prefix-with-full-attention).
+Without these two options, which go together, the client works as described above.
+
+- Give exactly the HC packages of the `N` blocks: `--hc-package`, then `--block1-hc-package`,
+  `--block2-hc-package` and `--block3-hc-package`. From two blocks on, `--ple-package` is also
+  required. `snr-hc-export --layer` writes each package. Any other set is refused.
+- All the hyper-connections run locally. The PLE runs locally, once per token, before block 1.
+- `C`, 1 to 4096, is the largest number of tokens on the worker. Both sides must have the same
+  value, which `snr_ssh.py` gives to both. The input may not have more than `C` rows.
+- From two blocks on, the input is the 16 fixture rows, as for
+  [blocks 0 and 1](#blocks-0-and-1-with-the-ple). No text or token ID is sent.
+- The output holds the streams after block `N - 1`. The steps of block `n` have the prefix
+  `blockn_`.
+- An error at any point closes the connection and publishes nothing. The sequence cannot go on.
+
+```bash
+# 1. where the shards are: the packages of blocks 2 and 3, then copy them to the laptop
+snr-hc-export --layer 2 hc2.gguf SHARD1 SHARD2 SHARD3
+snr-hc-export --layer 3 hc3.gguf SHARD1 SHARD2 SHARD3
+
+# 2. laptop: the chain, with the rows written by snr-ple-verify embed
+python3 src/client/snr/snr_ssh.py --mode block --host USER@REDS_HOST \
+    --client ./build-snr-block-client/snr-block-client \
+    --worker /absolute/remote/snr-block-server \
+    --shard /absolute/model-00001-of-00003.gguf \
+    --shard /absolute/model-00002-of-00003.gguf \
+    --shard /absolute/model-00003-of-00003.gguf \
+    --blocks 4 --context 16 \
+    --hc-package hc.gguf --block1-hc-package hc1.gguf \
+    --block2-hc-package hc2.gguf --block3-hc-package hc3.gguf --ple-package ple.gguf \
+    --input-f32 ple-rows.f32 --output-f32 block3.f32
+
+# 3. where the shards are: the reference, then copy block2-reference.f32 and
+#    block3-reference.f32 to the laptop
+build-snr-reference/snr-block-reference --model /absolute/model-00001-of-00003.gguf \
+    --ple-before-f32 ple-before.f32 --ple-after-f32 ple-after.f32 \
+    --block1-f32 block1-reference.f32 --block2-f32 block2-reference.f32 \
+    --block3-f32 block3-reference.f32 --threads 2
+
+# 4. laptop
+python3 src/server/snr/reference/compare_block.py --max-abs 0 \
+    --reason 'same GGML revision and kernels' block3-reference.f32 block3.f32
+```
+
+- The reference uses 2 threads, the default of the worker, so that both sides split the work in
+  the same way.
+- If step 4 is not exact, run step 2 with `--blocks 3`, without `--block3-hc-package` and with
+  another output, and compare with `block2-reference.f32`. This separates the full attention
+  from the linear blocks.
+- **16 tokens do not test the QSA selection**: on the real model, the first 2,051 tokens are all
+  selected.
+- The worker needs about four times the memory of block 0, plus the small cache of block 3.
+
+`snr_block_client`, described above, also covers one to four blocks with exact synthetic values,
+the wrong answers and the refused options.
+
 ## Reproducing the tests
 
 These are procedures, not results; recorded results are in
@@ -471,7 +533,10 @@ Still missing:
   graph exactly after block 1, on the 16 synthetic fixture tokens: see the
   [blocks 0 and 1 result](../../server/snr/docs/QWEN4_FFN.md#observed-laptopreds-blocks-0-and-1-2026-12-29).
   Other inputs, longer sequences and CUDA have not been compared.
-- **Text generation.** Only blocks 0 and 1 of the 40 blocks can be distributed. Full attention, needed
-  from block 3 on, is not implemented. There is no output head, sampling or detokenization either.
+- **Blocks 2 and 3 on the real weights.** The [chain of four blocks](#first-four-blocks) exists in the
+  code, but has no recorded run. The QSA selection of block 3 needs more than 2,051 tokens, and the
+  chain has 16.
+- **Text generation.** At most the first 4 of the 40 blocks can be distributed. There is no output head,
+  sampling or detokenization either.
 - **Confidentiality.** Keeping text and token IDs local does not stop a worker from inferring them
   from activations, and this has not been evaluated. Send only synthetic data.

@@ -5,6 +5,7 @@
 #include <common/snr/block.h>
 #include <common/snr/ffn.h>
 #include <common/sp_app.h>
+#include <server/snr/full_attn.h>
 #include <server/snr/linear_attn.h>
 #include <server/snr/moe.h>
 
@@ -18,15 +19,25 @@
 #include <unistd.h>
 #include <cstdio>
 #include <cstring>
+#include <deque>
 #include <string>
 
 namespace snr::block {
 
-/** @brief The two stages of one block and its own recurrent state. */
+static_assert(max_context <= attention::max_positions);
+
+/**
+ * @brief The two stages of one block and its own state.
+ *
+ * A linear block uses mixer and state, a full-attention one full and cache.
+ */
 
 struct BlockStages {
 	linear::RecurrentStage mixer = {};
 	linear::RecurrentState state = {};
+	attention::Stage full = {};
+	attention::Sequence cache;
+	bool cached = false;
 	moe::Stage mixture = {};
 };
 
@@ -34,24 +45,29 @@ struct BlockStages {
 
 class BlockWorker final : public Stages
 {
-	std::vector<BlockStages> blocks;
+	/* A cache points to its stage, so the blocks must not move. */
+
+	std::deque<BlockStages> blocks;
 	moe::Result scratch;
+
+	int create_mixer(BlockStages *block, ggml_backend_t backend,
+			 const std::vector<std::string> &paths, uint32_t layer, const Mode &mode);
 
 public:
 	/**
 	 * @brief Loads the stages and starts the sequence. Call close() even on failure.
 	 *
-	 * @param count  Number of blocks, from block 0.
+	 * @param mode  Blocks to load, from block 0, and the size of the attention cache.
 	 * @return 0, or -1 with pending error.
-	 * @exception ValueError if the model does not match the protocol, or if a block has
-	 *                       full attention or is not a main block.
+	 * @exception ValueError if the model does not match the protocol, or if a block does
+	 *                       not have the attention of the mode or is not a main block.
 	 * @exception OSError if a shard cannot be read.
-	 * @exception RuntimeError if GGML cannot allocate the weights.
+	 * @exception RuntimeError if GGML cannot allocate the weights or the cache.
 	 */
 
-	int create(ggml_backend_t backend, const std::vector<std::string> &paths, uint32_t count);
+	int create(ggml_backend_t backend, const std::vector<std::string> &paths, const Mode &mode);
 
-	/** @brief Releases the weights, not the backend. */
+	/** @brief Releases the states and the weights, not the backend. */
 
 	void close(void);
 
@@ -61,23 +77,49 @@ public:
 		    std::vector<float> *result) override;
 };
 
+/**
+ * @brief Loads the token mixer of a block and starts its state.
+ *
+ * Only version 3 has a full-attention block, because only it bounds the cache. Each
+ * loader refuses a block of the other kind.
+ *
+ * @return 0, or -1 with pending error. The errors are those of create().
+ */
+
+int BlockWorker::create_mixer(BlockStages *block, ggml_backend_t backend,
+			      const std::vector<std::string> &paths, uint32_t layer, const Mode &mode)
+{
+	block->cached = mode.version == prefix_version && layer == full_block;
+	if (block->cached) {
+		if (attention::Stage::create(&block->full, backend, paths, layer) < 0)
+			return -1;
+
+		return block->full.open(&block->cache, mode.context);
+	}
+
+	if (linear::RecurrentStage::create(&block->mixer, backend, paths, layer) < 0)
+		return -1;
+	block->mixer.reset(&block->state);
+
+	return 0;
+}
+
 int BlockWorker::create(ggml_backend_t backend, const std::vector<std::string> &paths,
-			uint32_t count)
+			const Mode &mode)
 {
 	uint32_t layer;
+	int64_t width;
 
-	blocks.resize(count);
-	for (layer = 0; layer < count; layer++) {
-		BlockStages &block = blocks[layer];
+	for (layer = 0; layer < mode.blocks; layer++) {
+		BlockStages &block = blocks.emplace_back();
 
-		if (linear::RecurrentStage::create(&block.mixer, backend, paths, layer) < 0 ||
+		if (create_mixer(&block, backend, paths, layer, mode) < 0 ||
 		    moe::Stage::create(&block.mixture, backend, paths, layer) < 0)
 			return -1;
 
-		if (block.mixer.stage().hidden != hidden || block.mixture.hidden != hidden)
+		width = block.cached ? block.full.hidden : block.mixer.stage().hidden;
+		if (width != hidden || block.mixture.hidden != hidden)
 			return SP_RAISE_INT(&ValueError, "SNBK needs a model of hidden size %u", hidden);
-
-		block.mixer.reset(&block.state);
 	}
 
 	return 0;
@@ -87,6 +129,8 @@ void BlockWorker::close(void)
 {
 	for (BlockStages &block : blocks) {
 		block.mixture.close();
+		block.cache.close();
+		block.full.close();
 		block.mixer.close();
 	}
 }
@@ -96,7 +140,8 @@ int BlockWorker::attention(uint32_t layer, const std::vector<float> &row,
 {
 	BlockStages &block = blocks[layer];
 
-	return block.mixer.run(row, &block.state, result);
+	return block.cached ? block.full.run(row, &block.cache, result) :
+			      block.mixer.run(row, &block.state, result);
 }
 
 int BlockWorker::experts(uint32_t layer, const std::vector<float> &row,
@@ -125,7 +170,7 @@ struct Options {
 static int block_options(int argc, char **argv, Options *opts)
 {
 	const char *key, *value;
-	unsigned blocks;
+	unsigned blocks = 0, context = 0;
 	int i;
 
 	for (i = 1; i < argc; i += 2) {
@@ -142,8 +187,9 @@ static int block_options(int argc, char **argv, Options *opts)
 		} else if (!strcmp(key, "--blocks")) {
 			if (ffn::FfnProtocol::number(value, 1, main_blocks, &blocks) < 0)
 				return -1;
-			opts->mode.version = chain_version;
-			opts->mode.blocks = blocks;
+		} else if (!strcmp(key, "--context")) {
+			if (ffn::FfnProtocol::number(value, 1, max_context, &context) < 0)
+				return -1;
 		} else if (!strcmp(key, "--threads")) {
 			if (ffn::FfnProtocol::number(value, 1, 32, &opts->threads) < 0)
 				return -1;
@@ -156,8 +202,12 @@ static int block_options(int argc, char **argv, Options *opts)
 	}
 	if (opts->paths.empty())
 		return SP_RAISE_INT(&ValueError, "provide the ordered GGUF shards");
+	if (context && !blocks)
+		return SP_RAISE_INT(&ValueError, "--context needs --blocks");
+	if (blocks)
+		opts->mode = {context ? prefix_version : chain_version, blocks, context};
 
-	return 0;
+	return BlockProtocol::check_mode(opts->mode);
 }
 
 /**
@@ -220,10 +270,11 @@ static int block_run(const Options &opts, int out)
 	if (!backend)
 		return -1;
 
-	rc = worker.create(backend, opts.paths, opts.mode.blocks);
+	rc = worker.create(backend, opts.paths, opts.mode);
 	if (!rc) {
-		fprintf(stderr, "SNBK ready backend=%s version=%u blocks=%u\n",
-			opts.cuda ? "cuda" : "cpu", opts.mode.version, opts.mode.blocks);
+		fprintf(stderr, "SNBK ready backend=%s version=%u blocks=%u context=%u\n",
+			opts.cuda ? "cuda" : "cpu", opts.mode.version, opts.mode.blocks,
+			opts.mode.context);
 		rc = BlockProtocol::serve(STDIN_FILENO, out, opts.cuda ? backend_cuda : backend_cpu,
 					  &worker, opts.mode);
 	}
@@ -236,7 +287,7 @@ static int block_run(const Options &opts, int out)
 
 }
 
-/** @brief Runs the worker: version 1 with block 0, or version 2 with --blocks. */
+/** @brief Runs the worker: version 1, version 2 with --blocks, or 3 with --context too. */
 
 SP_PROGRAM int main(int argc, char **argv)
 {
@@ -245,7 +296,7 @@ SP_PROGRAM int main(int argc, char **argv)
 
 	sp_init();
 	if (argc == 2 && !strcmp(argv[1], "--help")) {
-		printf("snr-block-server --shard FILE ... [--blocks N] [--backend cpu|cuda] "
+		printf("snr-block-server --shard FILE ... [--blocks N [--context N]] [--backend cpu|cuda] "
 		       "[--device N] [--threads N]\n");
 		return 0;
 	}

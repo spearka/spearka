@@ -1,6 +1,6 @@
 /* SPDX-License-Identifier: Apache-2.0 */
 /* Copyright (c) 2026 REDS Institute (HEIG-VD), Author: daniel.rossier@heig-vd.ch */
-/* Reference for blocks 0 and 1 and for the PLE between them, captured in the llama.cpp graph. */
+/* Reference for blocks 0 to 3 and for the PLE of block 1, captured in the llama.cpp graph. */
 
 #include <common/sp_core.h>
 #include <common/sp_app.h>
@@ -15,6 +15,7 @@
 #include <unistd.h>
 #include <cerrno>
 #include <cmath>
+#include <string>
 #include <vector>
 
 typedef std::vector<float> floats;
@@ -25,20 +26,26 @@ constexpr size_t residual_values = hidden * streams;
 constexpr size_t max_rows = 8;
 constexpr int max_threads = 8;
 
-/* Name given by the qwen4exp graph to the residual streams after block 0. */
+/* Names given by the qwen4exp graph to the residual streams after each block. */
 
-static const char *const captured_name = "l_last-0";
+constexpr size_t captured_blocks = 4;
 
-/* The same after block 1, whose first operation is the PLE. */
+static const char *const residual_names[captured_blocks] = {
+	"l_last-0", "l_last-1", "l_last-2", "l_last-3"
+};
 
-static const char *const next_name = "l_last-1";
+/* The options of their files. Block 0 has none: it is --output-f32 or --ple-before-f32. */
+
+static const char *const residual_options[captured_blocks] = {
+	NULL, "--block1-f32", "--block2-f32", "--block3-f32"
+};
 
 /* The two terms that build_ple() adds to these streams at the start of block 1. */
 
 static const char *const gated_name = "ple_gated_value-1";
 static const char *const conv_name = "ple_conv_out-1";
 
-/** @brief Parsed options: either the block-0 files, or the PLE files and optionally block 1. */
+/** @brief Parsed options: the block-0 files, or the PLE files and optionally the next blocks. */
 
 struct Options {
 	const char *model = NULL;
@@ -46,7 +53,7 @@ struct Options {
 	const char *output = NULL;
 	const char *ple_before = NULL;
 	const char *ple_after = NULL;
-	const char *block1 = NULL;
+	const char *blocks[captured_blocks] = {};
 	int threads = 4;
 };
 
@@ -63,14 +70,13 @@ struct Capture {
 	const char *problem = NULL;
 };
 
-/** @brief The tensors to observe. The second one only in PLE mode, the last one on request. */
+/** @brief The tensors to observe: block 0 always, the PLE in its mode, the others on request. */
 
 struct Observer {
-	Capture block;
+	Capture blocks[captured_blocks];
 	Capture ple;
-	Capture next;
+	bool with_block[captured_blocks] = {true};
 	bool with_ple = false;
-	bool with_next = false;
 };
 
 /** @brief Owns the libllama objects. */
@@ -118,15 +124,16 @@ public:
 	 *
 	 * @param token     Token id.
 	 * @param position  Position in the sequence, from 0. The context keeps the state.
-	 * @param before    Receives residual_values more values: the input of the module.
-	 * @param after     Receives residual_values more values: its output.
-	 * @param next      Receives residual_values more values: the streams after block 1.
-	 *                  Unchanged if the options did not ask for them.
+	 * @param after     Receives residual_values more values: the output of the module.
+	 * @param residual  One vector for each of the captured_blocks. Each receives
+	 *                  residual_values more values: the streams after its block. Those of
+	 *                  block 0 are the input of the module. A block that the options did not
+	 *                  ask for is unchanged.
 	 * @return 0, or -1 with pending error.
 	 * @exception RuntimeError if the decode or a capture is not complete.
 	 */
 
-	int run_token(int32_t token, size_t position, floats *before, floats *after, floats *next);
+	int run_token(int32_t token, size_t position, floats *after, floats *residual);
 };
 
 /** @brief Copies the captured tensor after checking its exact layout. */
@@ -182,7 +189,7 @@ static bool is_ple_output(const ggml_tensor *tensor)
 {
 	const ggml_tensor *sum;
 
-	if (tensor->op != GGML_OP_ADD || strcmp(tensor->src[0]->name, captured_name))
+	if (tensor->op != GGML_OP_ADD || strcmp(tensor->src[0]->name, residual_names[0]))
 		return false;
 	sum = tensor->src[1];
 
@@ -194,12 +201,13 @@ static bool is_ple_output(const ggml_tensor *tensor)
 
 static Capture *capture_target(const ggml_tensor *tensor, Observer *observer)
 {
-	if (!strcmp(tensor->name, captured_name))
-		return &observer->block;
+	size_t i;
+
+	for (i = 0; i < captured_blocks; i++)
+		if (observer->with_block[i] && !strcmp(tensor->name, residual_names[i]))
+			return &observer->blocks[i];
 	if (observer->with_ple && is_ple_output(tensor))
 		return &observer->ple;
-	if (observer->with_next && !strcmp(tensor->name, next_name))
-		return &observer->next;
 
 	return NULL;
 }
@@ -245,6 +253,7 @@ int ReferenceModel::create(const Options &opts)
 	llama_context_params params = llama_context_default_params();
 	static ggml_backend_dev_t no_device[1] = {NULL};
 	char architecture[32];
+	size_t i;
 
 	/* An empty device list also keeps a CUDA build of libllama on the CPU. Without
 	 * the extra buffer types, the mapped weights are used as stored, not repacked.
@@ -276,7 +285,8 @@ int ReferenceModel::create(const Options &opts)
 		return SP_RAISE_INT(&ValueError, "unexpected RoPE type");
 
 	observer.with_ple = opts.ple_before != NULL;
-	observer.with_next = opts.block1 != NULL;
+	for (i = 1; i < captured_blocks; i++)
+		observer.with_block[i] = opts.blocks[i] != NULL;
 	if (observer.with_ple && check_ple() < 0)
 		return -1;
 
@@ -346,15 +356,13 @@ int ReferenceModel::decode(int32_t index, const llama_pos *positions, size_t pos
 {
 	int32_t status;
 
+	observer.ple = {};
+	for (Capture &capture : observer.blocks)
+		capture = {};
+
 	if (index != 0 || !llama_batch_ext_set_pos(batch, index, positions) ||
 	    !llama_batch_ext_set_output_logits(batch, index, true))
 		return SP_RAISE_INT(&RuntimeError, "libllama refused input %zu", position);
-
-	for (Capture *capture : {&observer.block, &observer.ple, &observer.next}) {
-		capture->values.clear();
-		capture->count = 0;
-		capture->problem = NULL;
-	}
 
 	status = llama_process(context, LLAMA_PROCESS_TYPE_DECODE, batch);
 	if (status)
@@ -365,7 +373,7 @@ int ReferenceModel::decode(int32_t index, const llama_pos *positions, size_t pos
 
 	llama_synchronize(context);
 
-	return take_capture(observer.block, captured_name, position, residual);
+	return take_capture(observer.blocks[0], residual_names[0], position, residual);
 }
 
 int ReferenceModel::run(const float *row, size_t position, floats *residual)
@@ -384,21 +392,26 @@ int ReferenceModel::run(const float *row, size_t position, floats *residual)
 	return decode(llama_batch_ext_add_embd(batch, 0, embedding), positions, position, residual);
 }
 
-int ReferenceModel::run_token(int32_t token, size_t position, floats *before, floats *after,
-			      floats *next)
+int ReferenceModel::run_token(int32_t token, size_t position, floats *after, floats *residual)
 {
 	/* A token entry has a single position. */
 
 	const llama_pos time = static_cast<llama_pos>(position);
+	size_t i;
 
 	llama_batch_ext_clear(batch);
-	if (decode(llama_batch_ext_add_token(batch, 0, token), &time, position, before) < 0)
+	if (decode(llama_batch_ext_add_token(batch, 0, token), &time, position, &residual[0]) < 0)
 		return -1;
 
 	if (take_capture(observer.ple, "PLE output", position, after) < 0)
 		return -1;
 
-	return observer.with_next ? take_capture(observer.next, next_name, position, next) : 0;
+	for (i = 1; i < captured_blocks; i++)
+		if (observer.with_block[i] &&
+		    take_capture(observer.blocks[i], residual_names[i], position, &residual[i]) < 0)
+			return -1;
+
+	return 0;
 }
 
 /**
@@ -474,11 +487,25 @@ static int save_rows(const char *path, const floats &rows)
 	return rc;
 }
 
+/** @brief Gives the block, from 1, whose file an option names, or 0 for another option. */
+
+static size_t block_option(const char *name)
+{
+	size_t i;
+
+	for (i = 1; i < captured_blocks; i++)
+		if (!strcmp(name, residual_options[i]))
+			return i;
+
+	return 0;
+}
+
 /** @brief Parses the arguments. @exception ValueError on invalid options. */
 
 static int parse_options(int argc, char **argv, Options *opts)
 {
 	const char *value;
+	bool later = false;
 	int i;
 
 	for (i = 1; i < argc; i += 2) {
@@ -496,8 +523,9 @@ static int parse_options(int argc, char **argv, Options *opts)
 			opts->ple_before = value;
 		} else if (!strcmp(argv[i], "--ple-after-f32")) {
 			opts->ple_after = value;
-		} else if (!strcmp(argv[i], "--block1-f32")) {
-			opts->block1 = value;
+		} else if (block_option(argv[i])) {
+			opts->blocks[block_option(argv[i])] = value;
+			later = true;
 		} else if (!strcmp(argv[i], "--threads")) {
 			if (strlen(value) != 1 || value[0] < '1' || value[0] > '0' + max_threads)
 				return SP_RAISE_INT(&ValueError, "--threads must be 1 to %d", max_threads);
@@ -507,9 +535,12 @@ static int parse_options(int argc, char **argv, Options *opts)
 		}
 	}
 
-	/* Block 1 needs real tokens, hence the PLE mode: an embedding would hash a placeholder. */
+	/*
+	 * From block 1 on, the streams need real tokens, hence the PLE mode: an embedding
+	 * would hash a placeholder.
+	 */
 
-	if (opts->ple_before || opts->ple_after || opts->block1) {
+	if (opts->ple_before || opts->ple_after || later) {
 		if (!opts->model || !opts->ple_before || !opts->ple_after || opts->input || opts->output)
 			return SP_RAISE_INT(&ValueError, "the PLE mode needs --model, --ple-before-f32 and "
 					    "--ple-after-f32, without the block-0 files");
@@ -555,8 +586,34 @@ static int run_reference(const Options &opts, ReferenceModel *reference)
 		return -1;
 
 	fprintf(stderr, "SNR reference tensor=%s rows=%zu shape=%zux%zu threads=%d backend=cpu "
-		"llama=%s bytes=%zu\n", captured_name, count, hidden, streams, opts.threads,
+		"llama=%s bytes=%zu\n", residual_names[0], count, hidden, streams, opts.threads,
 		llama_version(), residual.size() * sizeof(float));
+
+	return 0;
+}
+
+/** @brief One file to publish. */
+
+struct Output {
+	const char *path;
+	const floats *values;
+};
+
+/** @brief Publishes all the files, or none. @return 0, or -1 with pending error. */
+
+static int save_all(const std::vector<Output> &outputs)
+{
+	size_t i;
+
+	for (i = 0; i < outputs.size(); i++) {
+		if (!save_rows(outputs[i].path, *outputs[i].values))
+			continue;
+
+		while (i--)
+			unlink(outputs[i].path);
+
+		return -1;
+	}
 
 	return 0;
 }
@@ -564,45 +621,47 @@ static int run_reference(const Options &opts, ReferenceModel *reference)
 /**
  * @brief Runs the fixture tokens in order, then publishes the streams around the PLE module.
  *
- * With --block1-f32, it also publishes the streams after block 1, from the same decodes.
+ * It also publishes the streams after the blocks that the options ask for, from the same
+ * decodes.
  *
  * @return 0, or -1 with pending error and no output.
  */
 
 static int run_ple_reference(const Options &opts, ReferenceModel *reference)
 {
-	floats before, after, next;
+	floats after, residual[captured_blocks];
+	std::vector<Output> outputs = {{opts.ple_before, &residual[0]}, {opts.ple_after, &after}};
+	std::string names = "ple-1";
 	size_t i;
 
-	if (check_output(opts.ple_before) < 0 || check_output(opts.ple_after) < 0 ||
-	    (opts.block1 && check_output(opts.block1) < 0) || reference->create(opts) < 0)
+	for (i = 1; i < captured_blocks; i++) {
+		if (!opts.blocks[i])
+			continue;
+		outputs.push_back({opts.blocks[i], &residual[i]});
+		names += std::string(",") + residual_names[i];
+	}
+
+	for (const Output &output : outputs)
+		if (check_output(output.path) < 0)
+			return -1;
+	if (reference->create(opts) < 0)
 		return -1;
 
 	for (i = 0; i < snr::ple_fixture::count; i++)
-		if (reference->run_token(snr::ple_fixture::tokens[i], i, &before, &after, &next) < 0)
+		if (reference->run_token(snr::ple_fixture::tokens[i], i, &after, residual) < 0)
 			return -1;
 
-	if (save_rows(opts.ple_before, before) < 0)
+	if (save_all(outputs) < 0)
 		return -1;
-	if (save_rows(opts.ple_after, after) < 0) {
-		unlink(opts.ple_before);
-		return -1;
-	}
-	if (opts.block1 && save_rows(opts.block1, next) < 0) {
-		unlink(opts.ple_before);
-		unlink(opts.ple_after);
-		return -1;
-	}
 
-	fprintf(stderr, "SNR reference tensor=ple-1%s%s tokens=%zu shape=%zux%zu threads=%d backend=cpu "
-		"llama=%s bytes=%dx%zu\n", opts.block1 ? "," : "", opts.block1 ? next_name : "",
-		snr::ple_fixture::count, hidden, streams, opts.threads, llama_version(),
-		opts.block1 ? 3 : 2, after.size() * sizeof(float));
+	fprintf(stderr, "SNR reference tensor=%s tokens=%zu shape=%zux%zu threads=%d backend=cpu "
+		"llama=%s bytes=%zux%zu\n", names.c_str(), snr::ple_fixture::count, hidden, streams,
+		opts.threads, llama_version(), outputs.size(), after.size() * sizeof(float));
 
 	return 0;
 }
 
-/** @brief Writes the reference streams of block 0, or those around the PLE and after block 1. */
+/** @brief Writes the reference streams of block 0, or those around the PLE and after blocks 1 to 3. */
 
 SP_PROGRAM int main(int argc, char **argv)
 {
@@ -615,7 +674,8 @@ SP_PROGRAM int main(int argc, char **argv)
 		printf("snr-block-reference --model FIRST_SHARD --input-f32 FILE --output-f32 FILE "
 		       "[--threads 1..%d]\n"
 		       "snr-block-reference --model FIRST_SHARD --ple-before-f32 FILE "
-		       "--ple-after-f32 FILE [--block1-f32 FILE] [--threads 1..%d]\n",
+		       "--ple-after-f32 FILE [--block1-f32 FILE] [--block2-f32 FILE] "
+		       "[--block3-f32 FILE] [--threads 1..%d]\n",
 		       max_threads, max_threads);
 		return 0;
 	}

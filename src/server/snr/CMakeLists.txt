@@ -118,7 +118,7 @@ if(TARGET snr_ple AND SNR_BUILD_TESTS AND (CMAKE_SOURCE_DIR STREQUAL CMAKE_CURRE
   set_tests_properties(snr_ple_export PROPERTIES TIMEOUT 60)
 endif()
 
-# The block worker needs both stages below, so it also enables them.
+# The block worker needs the three stages below, so it also enables them.
 option(SNR_BLOCK "Build the experimental worker of the first blocks" OFF)
 
 # Only the block worker uses these stages, so the default build and tests leave
@@ -126,7 +126,7 @@ option(SNR_BLOCK "Build the experimental worker of the first blocks" OFF)
 option(SNR_LINEAR_ATTN "Build the experimental linear-attention stages" OFF)
 option(SNR_MOE "Build the experimental mixture-of-experts stage" OFF)
 
-# No program uses this stage yet. It needs a GGML that provides ggml_top_k_mask().
+# Also for the block worker. It needs a GGML that provides ggml_top_k_mask().
 option(SNR_FULL_ATTN "Build the experimental full-attention (QSA) stage" OFF)
 
 # The stages find their block in the model metadata in the same way.
@@ -154,7 +154,7 @@ if(SNR_LINEAR_ATTN OR SNR_BLOCK)
   endif()
 endif()
 
-if(SNR_FULL_ATTN)
+if(SNR_FULL_ATTN OR SNR_BLOCK)
   add_library(snrfullattn STATIC full_attn.cpp weight_shards.cpp)
   target_compile_features(snrfullattn PUBLIC cxx_std_20)
   target_compile_options(snrfullattn PRIVATE -Wall -Wextra -Wno-unused-parameter)
@@ -191,7 +191,7 @@ if(SNR_BLOCK)
   target_compile_features(snr-block-server PRIVATE cxx_std_20)
   set_target_properties(snr-block-server PROPERTIES CXX_EXTENSIONS OFF)
   target_compile_options(snr-block-server PRIVATE -Wall -Wextra -Wpedantic -Wconversion -Wshadow)
-  target_link_libraries(snr-block-server PRIVATE snrblockprotocol snrlinear snrmoe)
+  target_link_libraries(snr-block-server PRIVATE snrblockprotocol snrlinear snrfullattn snrmoe)
   if(SNR_CUDA)
     target_compile_definitions(snr-block-server PRIVATE SNR_CUDA=1)
   endif()
@@ -203,5 +203,8 @@ if(SNR_BLOCK)
   if(SNR_BUILD_TESTS AND (CMAKE_SOURCE_DIR STREQUAL CMAKE_CURRENT_SOURCE_DIR OR SPEARKA_BUILD_TESTS))
     add_test(NAME snr_block_protocol COMMAND snr-block-protocol-test)
     set_tests_properties(snr_block_protocol PROPERTIES TIMEOUT 30)
+    add_test(NAME snr_block_server COMMAND "${Python3_EXECUTABLE}"
+      "${CMAKE_CURRENT_SOURCE_DIR}/tests/block_server_test.py" "$<TARGET_FILE:snr-block-server>")
+    set_tests_properties(snr_block_server PROPERTIES TIMEOUT 120)
   endif()
 endif()

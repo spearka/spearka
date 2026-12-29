@@ -22,13 +22,20 @@ static_assert(protocol_magic != ffn::protocol_magic && graph_id != ffn::graph_id
 
 static_assert(row_size <= ffn::max_bytes);
 
+/** @brief Tells whether the header of a version has the block and the position. */
+
+static bool block_located(uint32_t version)
+{
+	return version == chain_version || version == prefix_version;
+}
+
 Session::Session(const Mode &selected) : mode(selected)
 {
 }
 
 int Session::accept(const Header &header)
 {
-	const uint32_t token = mode.version == chain_version ? position : 0;
+	const uint32_t token = block_located(mode.version) ? position : 0;
 	uint32_t expected;
 
 	switch (phase) {
@@ -52,6 +59,10 @@ int Session::accept(const Header &header)
 	if (header.version != mode.version || header.op != expected || header.id != last + 1) {
 		phase = Phase::FAILED;
 		return SP_RAISE_INT(&ValueError, "SNBK request out of order");
+	}
+	if (mode.context && position >= mode.context) {
+		phase = Phase::FAILED;
+		return SP_RAISE_INT(&ValueError, "SNBK context full: %u tokens", mode.context);
 	}
 	if (header.layer != layer || header.position != token) {
 		phase = Phase::FAILED;
@@ -91,7 +102,7 @@ void Session::fail(void)
 	phase = Phase::FAILED;
 }
 
-int BlockProtocol::body_size(uint32_t op)
+int BlockProtocol::body_size(uint32_t op, uint32_t version)
 {
 	switch (op) {
 
@@ -99,7 +110,7 @@ int BlockProtocol::body_size(uint32_t op)
 		return 0;
 
 	case hello_op | response_bit:
-		return static_cast<int>(caps_size);
+		return static_cast<int>(version == prefix_version ? prefix_caps_size : caps_size);
 
 	case attention_op:
 	case attention_op | response_bit:
@@ -114,18 +125,21 @@ int BlockProtocol::body_size(uint32_t op)
 
 int BlockProtocol::check_mode(const Mode &mode)
 {
-	if (mode.version == protocol_version && mode.blocks == 1)
+	if (mode.version == protocol_version && mode.blocks == 1 && !mode.context)
 		return 0;
-	if (mode.version == chain_version && mode.blocks && mode.blocks <= main_blocks)
+	if (mode.version == chain_version && mode.blocks && mode.blocks <= main_blocks && !mode.context)
+		return 0;
+	if (mode.version == prefix_version && mode.blocks && mode.blocks <= prefix_blocks &&
+	    mode.context && mode.context <= max_context)
 		return 0;
 
-	return SP_RAISE_INT(&ValueError, "SNBK version %u cannot run %u blocks", mode.version,
-			    mode.blocks);
+	return SP_RAISE_INT(&ValueError, "SNBK version %u cannot run %u blocks with a context of %u",
+			    mode.version, mode.blocks, mode.context);
 }
 
 size_t BlockProtocol::header_length(uint32_t version)
 {
-	return version == chain_version ? chain_header_size : header_size;
+	return block_located(version) ? chain_header_size : header_size;
 }
 
 /** @brief Checks the first two words of a header. @exception ValueError if one is different. */
@@ -145,16 +159,18 @@ static int block_identity(const uint8_t *in, uint32_t version)
 
 static int block_check(const Header &header)
 {
-	const int size = BlockProtocol::body_size(header.op);
+	const int size = BlockProtocol::body_size(header.op, header.version);
 	const bool hello = (header.op & ~response_bit) == hello_op;
+	const bool prefix = header.version == prefix_version;
 
 	if (size < 0)
 		return -1;
 	if (!header.id || header.size != static_cast<uint32_t>(size))
 		return SP_RAISE_INT(&ValueError, "invalid SNBK id or body size");
-	if ((hello || header.version != chain_version) && (header.layer || header.position))
+	if ((hello || !block_located(header.version)) && (header.layer || header.position))
 		return SP_RAISE_INT(&ValueError, "SNBK block or position in a frame that has none");
-	if (header.layer >= main_blocks || header.position > max_position)
+	if (header.layer >= (prefix ? prefix_blocks : main_blocks) ||
+	    header.position > (prefix ? max_context - 1 : max_position))
 		return SP_RAISE_INT(&ValueError, "SNBK block %u or position %u out of range",
 				    header.layer, header.position);
 
@@ -169,7 +185,7 @@ void BlockProtocol::pack(const Header &header, uint8_t *out)
 	FfnProtocol::put32(out + 12, header.size);
 	FfnProtocol::put32(out + 16, static_cast<uint32_t>(header.id >> 32));
 	FfnProtocol::put32(out + 20, static_cast<uint32_t>(header.id));
-	if (header.version == chain_version) {
+	if (block_located(header.version)) {
 		FfnProtocol::put32(out + 24, header.layer);
 		FfnProtocol::put32(out + 28, header.position);
 	}
@@ -177,7 +193,7 @@ void BlockProtocol::pack(const Header &header, uint8_t *out)
 
 int BlockProtocol::parse(const uint8_t *in, Header *header, uint32_t version)
 {
-	const bool chain = version == chain_version;
+	const bool located = block_located(version);
 
 	if (block_identity(in, version) < 0)
 		return -1;
@@ -187,8 +203,8 @@ int BlockProtocol::parse(const uint8_t *in, Header *header, uint32_t version)
 	header->id = (static_cast<uint64_t>(FfnProtocol::get32(in + 16)) << 32) |
 		     FfnProtocol::get32(in + 20);
 	header->version = version;
-	header->layer = chain ? FfnProtocol::get32(in + 24) : 0;
-	header->position = chain ? FfnProtocol::get32(in + 28) : 0;
+	header->layer = located ? FfnProtocol::get32(in + 24) : 0;
+	header->position = located ? FfnProtocol::get32(in + 28) : 0;
 
 	return block_check(*header);
 }
@@ -251,19 +267,26 @@ int BlockProtocol::send_row(int fd, const Header &header, const std::vector<floa
 /**
  * @brief Gives the capabilities of a mode, which both sides must agree on.
  *
- * The second word is the block in version 1, and the number of blocks in version 2.
+ * The second word is the block in version 1, and the number of blocks in the others.
+ * Version 3 adds the context.
  */
 
 static std::vector<uint8_t> block_caps(const Mode &mode, uint32_t backend)
 {
-	const bool chain = mode.version == chain_version;
-	std::vector<uint8_t> caps(caps_size);
+	const bool prefix = mode.version == prefix_version;
+	std::vector<uint8_t> caps(prefix ? prefix_caps_size : caps_size);
+	uint32_t graph = graph_id;
 
-	FfnProtocol::put32(caps.data(), chain ? chain_graph_id : graph_id);
-	FfnProtocol::put32(caps.data() + 4, chain ? mode.blocks : model_block);
+	if (block_located(mode.version))
+		graph = prefix ? prefix_graph_id : chain_graph_id;
+
+	FfnProtocol::put32(caps.data(), graph);
+	FfnProtocol::put32(caps.data() + 4, block_located(mode.version) ? mode.blocks : model_block);
 	FfnProtocol::put32(caps.data() + 8, hidden);
 	FfnProtocol::put32(caps.data() + 12, frame_tokens);
 	FfnProtocol::put32(caps.data() + 16, backend);
+	if (prefix)
+		FfnProtocol::put32(caps.data() + 20, mode.context);
 
 	return caps;
 }
@@ -379,7 +402,7 @@ int BlockClient::reply(const Header &asked)
 int BlockClient::hello(unsigned seconds, uint32_t *backend)
 {
 	const Header header = {hello_op, 0, last + 1, mode.version};
-	std::vector<uint8_t> caps(caps_size);
+	std::vector<uint8_t> caps(mode.version == prefix_version ? prefix_caps_size : caps_size);
 
 	if (BlockProtocol::check_mode(mode) < 0 || request(header, {}) < 0 ||
 	    block_wait(in, seconds) < 0 || reply(header) < 0 ||
@@ -404,7 +427,7 @@ int BlockClient::exchange(uint32_t op, uint32_t layer, uint32_t position,
 			  const std::vector<float> &row, std::vector<float> *result)
 {
 	const Header header = {op, static_cast<uint32_t>(row_size), last + 1, mode.version, layer,
-			       mode.version == chain_version ? position : 0};
+			       block_located(mode.version) ? position : 0};
 	std::vector<uint8_t> body;
 
 	if (FfnProtocol::encode(row, &body) < 0 || request(header, body) < 0 || reply(header) < 0 ||

@@ -2,8 +2,8 @@
 /* Copyright (c) 2026 REDS Institute (HEIG-VD), Author: daniel.rossier@heig-vd.ch */
 /*
  * Qwen4exp block 0 on local rows: hyper-connections here, attention and MoE on the worker.
- * The chain adds the PLE, computed here from the fixture tokens, then block 1 on the same
- * connection.
+ * The chain adds the PLE, computed here from the fixture tokens, then the next blocks on
+ * the same connection.
  */
 
 #include <client/snr/hc.h>
@@ -22,6 +22,7 @@
 #include <chrono>
 #include <cinttypes>
 #include <cmath>
+#include <string>
 #include <vector>
 
 namespace snr::block {
@@ -36,7 +37,7 @@ constexpr size_t residual_values = hidden * streams;
 
 constexpr unsigned setup_seconds = 600;
 
-/* The chain: block 0, the PLE that starts block 1, then block 1. */
+/* Without an explicit prefix, the chain is block 0, the PLE that starts block 1, then block 1. */
 
 constexpr uint32_t chain_blocks = 2;
 constexpr uint32_t ple_layer = 1;
@@ -57,14 +58,20 @@ static const char *const step_names[STEP_COUNT] = {
 	"hc_attn_pre", "attention_cut", "hc_attn_post", "hc_ffn_pre", "moe_cut", "hc_ffn_post"
 };
 
-/** @brief Parsed client options. The last two go together and select the chain. */
+/** @brief The option of the HC package of each block. */
+
+static const char *const package_options[prefix_blocks] = {
+	"--hc-package", "--block1-hc-package", "--block2-hc-package", "--block3-hc-package"
+};
+
+/** @brief Parsed client options. The mode has as many blocks as there are HC packages. */
 
 struct Options {
-	const char *package = NULL;
+	const char *packages[prefix_blocks] = {};
 	const char *input = NULL;
 	const char *output = NULL;
-	const char *next_package = NULL;
 	const char *ple_package = NULL;
+	Mode mode;
 	bool stdio = false;
 };
 
@@ -226,17 +233,17 @@ void BlockRunner::report(const char *prefix)
 }
 
 /**
- * @brief The local work of one sequence: block 0, then the PLE and block 1 in the chain.
+ * @brief The local work of one sequence: block 0, then the PLE and the next blocks in the chain.
  *
  * The tokens of the chain are those of the fixture. Only the PLE reads them, here.
  */
 
 class ModelRunner
 {
-	BlockRunner blocks[chain_blocks];
+	BlockRunner blocks[prefix_blocks];
+	uint32_t count = 0;
 	ple::PleStage memory = {};
 	ple::SequenceState history = {};
-	bool chain = false;
 	std::vector<double> init_times;
 	std::vector<double> ple_times;
 	std::vector<double> row_times;
@@ -254,10 +261,6 @@ public:
 	/** @brief Releases the weights. */
 
 	void close(void);
-
-	/** @brief Gives the protocol version and the blocks that the worker must have. */
-
-	Mode mode(void) const;
 
 	/**
 	 * @brief Runs the next row and appends the residual streams after the last block.
@@ -277,14 +280,16 @@ public:
 
 int ModelRunner::create(const Options &opts)
 {
-	if (blocks[0].create(opts.package, 0) < 0)
-		return -1;
-	if (!opts.ple_package)
+	uint32_t layer;
+
+	count = opts.mode.blocks;
+	for (layer = 0; layer < count; layer++)
+		if (blocks[layer].create(opts.packages[layer], layer) < 0)
+			return -1;
+	if (count <= ple_layer)
 		return 0;
 
-	chain = true;
-	if (blocks[1].create(opts.next_package, 1) < 0 ||
-	    ple::PleStage::create(&memory, opts.ple_package, ple_layer) < 0)
+	if (ple::PleStage::create(&memory, opts.ple_package, ple_layer) < 0)
 		return -1;
 	if (memory.hidden != static_cast<int64_t>(hidden) ||
 	    memory.streams != static_cast<int64_t>(streams))
@@ -305,38 +310,36 @@ void ModelRunner::close(void)
 	memory.close();
 }
 
-Mode ModelRunner::mode(void) const
-{
-	return chain ? Mode{chain_version, chain_blocks} : Mode{};
-}
-
 int ModelRunner::run(BlockClient *client, uint32_t position, const floats &row, floats *residual)
 {
-	floats input, output;
+	floats current, next;
 	double mark = block_now();
 	double start = mark;
+	uint32_t layer;
 
-	if (blocks[0].init(row, &input) < 0)
+	if (blocks[0].init(row, &current) < 0)
 		return -1;
 	block_lap(&init_times, &mark);
 
-	if (blocks[0].run(client, position, input, &output) < 0)
-		return -1;
+	for (layer = 0; layer < count; layer++) {
+		if (layer == ple_layer) {
+			mark = block_now();
+			if (memory.run({ple_fixture::tokens[position]}, position, current, &history,
+				       &next) < 0)
+				return -1;
+			block_lap(&ple_times, &mark);
+			current.swap(next);
+		}
 
-	if (chain) {
-		mark = block_now();
-		if (memory.run({ple_fixture::tokens[position]}, position, output, &history, &input) < 0)
+		if (blocks[layer].run(client, position, current, &next) < 0)
 			return -1;
-		block_lap(&ple_times, &mark);
-
-		if (blocks[1].run(client, position, input, &output) < 0)
-			return -1;
+		current.swap(next);
 	}
 
-	if (output.size() != residual_values)
+	if (current.size() != residual_values)
 		return SP_RAISE_INT(&ValueError, "unexpected residual size");
 
-	residual->insert(residual->end(), output.begin(), output.end());
+	residual->insert(residual->end(), current.begin(), current.end());
 	block_lap(&row_times, &start);
 
 	return 0;
@@ -344,12 +347,14 @@ int ModelRunner::run(BlockClient *client, uint32_t position, const floats &row, 
 
 void ModelRunner::report(void)
 {
+	uint32_t layer;
+
 	block_report("", "hc_init", &init_times);
 	blocks[0].report("");
-	if (chain) {
+	if (count > ple_layer)
 		block_report("", "ple", &ple_times);
-		blocks[1].report("block1_");
-	}
+	for (layer = 1; layer < count; layer++)
+		blocks[layer].report(("block" + std::to_string(layer) + "_").c_str());
 	block_report("", "row_end_to_end", &row_times);
 }
 
@@ -428,10 +433,73 @@ static int block_save(const char *path, const floats &rows)
 	return rc;
 }
 
+/**
+ * @brief Selects the protocol version, and checks that each block has its package.
+ *
+ * Without an explicit prefix, the packages select version 1 or 2, as they did before
+ * version 3.
+ *
+ * @param blocks   Value of --blocks, or NULL.
+ * @param context  Value of --context, or NULL.
+ * @return 0, or -1 with pending ValueError.
+ */
+
+static int block_mode(const char *blocks, const char *context, Options *opts)
+{
+	uint32_t layer;
+
+	if (!opts->packages[ple_layer] != !opts->ple_package)
+		return SP_RAISE_INT(&ValueError, "--block1-hc-package and --ple-package go together");
+	if (!blocks != !context)
+		return SP_RAISE_INT(&ValueError, "--blocks and --context go together");
+
+	if (blocks) {
+		opts->mode.version = prefix_version;
+		if (ffn::FfnProtocol::number(blocks, 1, prefix_blocks, &opts->mode.blocks) < 0 ||
+		    ffn::FfnProtocol::number(context, 1, max_context, &opts->mode.context) < 0)
+			return -1;
+	} else if (opts->ple_package) {
+		opts->mode = {chain_version, chain_blocks};
+	}
+
+	for (layer = 0; layer < prefix_blocks; layer++)
+		if ((opts->packages[layer] != NULL) != (layer < opts->mode.blocks))
+			return SP_RAISE_INT(&ValueError, "%s does not match the %u blocks to run",
+					    package_options[layer], opts->mode.blocks);
+
+	return 0;
+}
+
+/** @brief Gives the place of the value of an option, or NULL if the option is unknown. */
+
+static const char **block_value(const char *name, const char **blocks, const char **context,
+				Options *opts)
+{
+	uint32_t layer;
+
+	for (layer = 0; layer < prefix_blocks; layer++)
+		if (!strcmp(name, package_options[layer]))
+			return &opts->packages[layer];
+
+	if (!strcmp(name, "--input-f32"))
+		return &opts->input;
+	if (!strcmp(name, "--output-f32"))
+		return &opts->output;
+	if (!strcmp(name, "--ple-package"))
+		return &opts->ple_package;
+	if (!strcmp(name, "--blocks"))
+		return blocks;
+	if (!strcmp(name, "--context"))
+		return context;
+
+	return NULL;
+}
+
 /** @brief Parses the arguments. @exception ValueError on invalid options. */
 
 static int block_options(int argc, char **argv, Options *opts)
 {
+	const char *blocks = NULL, *context = NULL;
 	const char **value;
 	int i;
 
@@ -441,30 +509,19 @@ static int block_options(int argc, char **argv, Options *opts)
 			continue;
 		}
 
-		if (!strcmp(argv[i], "--hc-package"))
-			value = &opts->package;
-		else if (!strcmp(argv[i], "--input-f32"))
-			value = &opts->input;
-		else if (!strcmp(argv[i], "--output-f32"))
-			value = &opts->output;
-		else if (!strcmp(argv[i], "--block1-hc-package"))
-			value = &opts->next_package;
-		else if (!strcmp(argv[i], "--ple-package"))
-			value = &opts->ple_package;
-		else
+		value = block_value(argv[i], &blocks, &context, opts);
+		if (!value)
 			return SP_RAISE_INT(&ValueError, "invalid client option");
 
 		if (++i >= argc)
 			return SP_RAISE_INT(&ValueError, "missing client option value");
 		*value = argv[i];
 	}
-	if (!opts->stdio || !opts->package || !opts->input || !opts->output)
+	if (!opts->stdio || !opts->packages[0] || !opts->input || !opts->output)
 		return SP_RAISE_INT(&ValueError, "--stdio, --hc-package, --input-f32 and --output-f32 "
 				    "are required");
-	if (!opts->next_package != !opts->ple_package)
-		return SP_RAISE_INT(&ValueError, "--block1-hc-package and --ple-package go together");
 
-	return 0;
+	return block_mode(blocks, context, opts);
 }
 
 /**
@@ -517,6 +574,9 @@ static int block_run(const Options &opts, ModelRunner *runner)
 	if (opts.ple_package && count != ple_fixture::count)
 		return SP_RAISE_INT(&ValueError, "the chain needs one row for each of the %zu fixture tokens",
 				    ple_fixture::count);
+	if (opts.mode.context && count > opts.mode.context)
+		return SP_RAISE_INT(&ValueError, "%zu rows exceed the context of %u tokens", count,
+				    opts.mode.context);
 	if (runner->create(opts) < 0)
 		return -1;
 	setup.load = block_now() - mark;
@@ -525,7 +585,7 @@ static int block_run(const Options &opts, ModelRunner *runner)
 	if (out < 0)
 		return -1;
 
-	BlockClient client(STDIN_FILENO, out, runner->mode());
+	BlockClient client(STDIN_FILENO, out, opts.mode);
 
 	mark = block_now();
 	if (client.hello(setup_seconds, &backend) < 0)
@@ -564,7 +624,7 @@ static int block_run(const Options &opts, ModelRunner *runner)
 
 }
 
-/** @brief Runs the laptop side of block 0, or of the chain of blocks 0 and 1. */
+/** @brief Runs the laptop side of block 0, or of the chain of the first blocks. */
 
 SP_PROGRAM int main(int argc, char **argv)
 {
@@ -575,7 +635,10 @@ SP_PROGRAM int main(int argc, char **argv)
 	sp_init();
 	if (argc == 2 && !strcmp(argv[1], "--help")) {
 		printf("snr-block-client --stdio --hc-package FILE --input-f32 FILE "
-		       "--output-f32 FILE [--block1-hc-package FILE --ple-package FILE]\n");
+		       "--output-f32 FILE [--block1-hc-package FILE --ple-package FILE]\n"
+		       "    [--blocks 1..%u --context 1..%u [--block2-hc-package FILE "
+		       "[--block3-hc-package FILE]]]\n", snr::block::prefix_blocks,
+		       snr::block::max_context);
 		return 0;
 	}
 

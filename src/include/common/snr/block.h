@@ -27,6 +27,19 @@ constexpr uint32_t graph_id = 0x51424c30;
 constexpr uint32_t chain_version = 2;
 constexpr uint32_t chain_graph_id = 0x51424c31;
 
+/*
+ * Version 3, graph "QBL2", runs the first 1 to prefix_blocks blocks: linear attention,
+ * except in full_block, which has full attention. The cache of that block has a fixed
+ * size, so the two sides must agree on the largest number of tokens. The header is that
+ * of version 2.
+ */
+
+constexpr uint32_t prefix_version = 3;
+constexpr uint32_t prefix_graph_id = 0x51424c32;
+constexpr uint32_t prefix_blocks = 4;
+constexpr uint32_t full_block = 3;
+constexpr uint32_t max_context = 4096;
+
 /* The reference model has 40 main blocks. The MTP blocks, after them, have no place here. */
 
 constexpr uint32_t main_blocks = 40;
@@ -47,17 +60,20 @@ constexpr uint32_t backend_cuda = 2;
 constexpr size_t header_size = 24;
 constexpr size_t chain_header_size = 32;
 constexpr size_t caps_size = 20;
+constexpr size_t prefix_caps_size = 24;
 constexpr size_t row_size = hidden * frame_tokens * sizeof(float);
 
 /**
  * @brief What a peer runs on one connection: the blocks 0 to blocks - 1.
  *
- * The default is version 1, which has block 0 only.
+ * The default is version 1, which has block 0 only. The context is the largest number of
+ * tokens of the sequence in version 3, and 0 in the others, which do not state a limit.
  */
 
 struct Mode {
 	uint32_t version = protocol_version;
 	uint32_t blocks = 1;
+	uint32_t context = 0;
 };
 
 /** @brief Decoded SNBK frame header. The layer and the position are 0 in version 1. */
@@ -75,8 +91,9 @@ struct Header {
  * @brief Order of the requests of one connection.
  *
  * A hello, then for each token an attention and a MoE request for each block, in
- * block order. The first id is 1 and each request adds 1. In version 2, the
- * position is that of the token, from 0. The first refusal is final.
+ * block order. The first id is 1 and each request adds 1. From version 2 on, the
+ * position is that of the token, from 0. In version 3, it stays below the context.
+ * The first refusal is final.
  */
 
 class Session
@@ -102,7 +119,7 @@ public:
 	/**
 	 * @brief Accepts the next request and advances.
 	 * @return 0, or -1 with pending error.
-	 * @exception ValueError if a field is not the expected one.
+	 * @exception ValueError if a field is not the expected one, or if the context is full.
 	 */
 
 	int accept(const Header &header);
@@ -151,14 +168,19 @@ class BlockProtocol
 public:
 	/**
 	 * @brief Gives the only body size allowed for an operation, request or response.
+	 * @param version  Only the size of the hello response depends on it.
 	 * @return The size, or -1 with pending error.
 	 * @exception ValueError if the operation is unknown.
 	 */
 
-	static int body_size(uint32_t op);
+	static int body_size(uint32_t op, uint32_t version = protocol_version);
 
 	/**
-	 * @brief Checks a mode: version 1 with one block, or version 2 with 1 to main_blocks.
+	 * @brief Checks a mode.
+	 *
+	 * Version 1 has one block, version 2 has 1 to main_blocks, and version 3 has 1 to
+	 * prefix_blocks with a context of 1 to max_context tokens.
+	 *
 	 * @return 0, or -1 with pending error.
 	 * @exception ValueError if the mode is another one.
 	 */
@@ -262,7 +284,7 @@ public:
 	/**
 	 * @brief Sends the hello and checks the capabilities.
 	 *
-	 * The worker must hold exactly the blocks of the mode.
+	 * The worker must hold exactly the blocks of the mode, with the same context.
 	 *
 	 * @param seconds  Longest wait for the answer: the worker loads its weights first.
 	 * @param backend  Receives backend_cpu or backend_cuda.
