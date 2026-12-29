@@ -142,8 +142,9 @@ uint64_t WeightShards::bytes(const std::string &prefix) const
 
 	for (const Shard &shard : shards)
 		for (id = 0; id < gguf_get_n_tensors(shard.meta); id++)
-			if (!strncmp(gguf_get_tensor_name(shard.meta, id), prefix.c_str(), prefix.size()))
-				sum += gguf_get_tensor_size(shard.meta, id);
+			if (!strncmp(gguf_get_tensor_name(shard.meta, id), prefix.c_str(), prefix.size()) &&
+			    __builtin_add_overflow(sum, gguf_get_tensor_size(shard.meta, id), &sum))
+				return UINT64_MAX;
 
 	return sum;
 }

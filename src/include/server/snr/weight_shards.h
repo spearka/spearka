@@ -87,7 +87,10 @@ public:
 
 	const ggml_tensor *find(const std::string &name) const;
 
-	/** @brief Sums the sizes of the tensors whose name starts with a prefix, without padding. */
+	/**
+	 * @brief Sums the sizes of the tensors whose name starts with a prefix, without padding.
+	 * @return The sum, or UINT64_MAX if it does not fit.
+	 */
 
 	uint64_t bytes(const std::string &prefix) const;
 

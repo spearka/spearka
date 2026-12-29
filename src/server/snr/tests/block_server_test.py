@@ -164,7 +164,7 @@ def input_row(token, layer, operation):
 class Worker:
 	"""One worker process and its connection."""
 
-	def __init__(self, program, model, blocks=None, context=None, options=()):
+	def __init__(self, program, model, blocks=None, context=None, options=(), env=None):
 		command = [program, "--shard", model, *options]
 		if blocks is not None:
 			command += ["--blocks", str(blocks)]
@@ -176,7 +176,7 @@ class Worker:
 		self.number = 0
 		self.errors = tempfile.TemporaryFile()
 		self.process = subprocess.Popen(command, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
-						stderr=self.errors, bufsize=0)
+						stderr=self.errors, bufsize=0, env=env)
 
 	def __enter__(self):
 		return self
@@ -356,6 +356,27 @@ class Checker:
 			worker.hello()
 			worker.finish(0)
 
+	def check_cuda_refusals(self):
+		"""Check what stops a CUDA worker before it uses a device. No case goes further."""
+		name = "GGML_CUDA_ENABLE_UNIFIED_MEMORY"
+		large, small = ("--memory-limit", "8192"), ("--memory-limit", "1")
+		for blocks, context, limit, unified, reason in (
+				(BLOCKS, TOKENS, (), None, "needs an explicit --memory-limit"),
+				(None, None, (), None, "needs an explicit --memory-limit"),
+				(BLOCKS + 1, TOKENS, large, None, "at most 4 blocks"),
+				(ALL_BLOCKS, TOKENS, large, None, "at most 4 blocks"),
+				(BLOCKS, TOKENS, large, "1", f"unset {name}"),
+				(BLOCKS, TOKENS, small, "0", "over the limit of 1 MiB"),
+				(BLOCKS, TOKENS, small, None, "over the limit of 1 MiB")):
+			env = {key: value for key, value in os.environ.items() if key != name}
+			if unified is not None:
+				env[name] = unified
+			with Worker(self.program, self.large, blocks, context,
+				    ("--backend", "cuda", *limit), env) as worker:
+				worker.finish(1, reason)
+				require("SNBK device" not in worker.stderr(), "a device was used")
+				require("loaded " not in worker.stderr(), "weights were loaded")
+
 	def check_context(self):
 		"""Check that the worker stops at a token over the context, without an answer."""
 		with Worker(self.program, self.model, BLOCKS, 2) as worker:
@@ -413,7 +434,8 @@ def main():
 			checker = Checker(sys.argv[1], directory)
 			for check in (checker.check_states, checker.check_versions,
 				      checker.check_all_blocks, checker.check_roster,
-				      checker.check_memory, checker.check_context,
+				      checker.check_memory, checker.check_cuda_refusals,
+				      checker.check_context,
 				      checker.check_order, checker.check_startup):
 				check()
 				print(f"{check.__name__}: ok", flush=True)

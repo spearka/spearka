@@ -9,15 +9,6 @@
 
 namespace snr::block {
 
-constexpr uint64_t mebibyte = 1024 * 1024;
-
-/*
- * The host copy of the attention weights of one block while they load, the graph of one
- * stage, and the padding. The largest dimensions that the stages accept need less.
- */
-
-constexpr uint64_t working_memory = 256 * mebibyte;
-
 /* The full-attention stage pads its cache to this number of tokens. */
 
 constexpr uint64_t cache_padding = 256;
@@ -42,12 +33,35 @@ static const ggml_tensor *plan_weight(const WeightShards &shards, uint32_t layer
 	return tensor;
 }
 
-/** @brief Adds an upper bound of the state of a block. @exception ValueError if a weight is missing. */
+int BlockPlan::add(uint64_t *sum, uint64_t bytes)
+{
+	if (__builtin_add_overflow(*sum, bytes, sum))
+		return SP_RAISE_INT(&OverflowError, "the memory of the blocks does not fit in 64 bits");
+
+	return 0;
+}
+
+/** @brief Multiplies a size. @return 0, or -1 with pending OverflowError. */
+
+static int plan_scale(uint64_t *bytes, uint64_t factor)
+{
+	if (__builtin_mul_overflow(*bytes, factor, bytes))
+		return SP_RAISE_INT(&OverflowError, "the state of a block does not fit in 64 bits");
+
+	return 0;
+}
+
+/**
+ * @brief Adds an upper bound of the state of a block.
+ * @return 0, or -1 with pending error.
+ * @exception ValueError if a weight is missing.
+ * @exception OverflowError if the sum does not fit in 64 bits.
+ */
 
 int BlockPlan::add_state(const WeightShards &shards, uint32_t layer, const Mode &mode)
 {
 	const ggml_tensor *first, *second, *conv;
-	uint64_t cells;
+	uint64_t bytes, cells;
 
 	if (full[layer]) {
 		first = plan_weight(shards, layer, "attn_k.weight");
@@ -63,10 +77,11 @@ int BlockPlan::add_state(const WeightShards &shards, uint32_t layer, const Mode 
 		 */
 
 		cells = (mode.context + cache_padding - 1) / cache_padding * cache_padding;
-		states += cells * 2 * sizeof(ggml_fp16_t) *
-			  static_cast<uint64_t>(first->ne[1] + second->ne[1]);
+		bytes = static_cast<uint64_t>(first->ne[1]) + static_cast<uint64_t>(second->ne[1]);
+		if (plan_scale(&bytes, cells * 2 * sizeof(ggml_fp16_t)) < 0)
+			return -1;
 
-		return 0;
+		return add(&states, bytes);
 	}
 
 	first = plan_weight(shards, layer, "ssm_norm.weight");
@@ -81,10 +96,12 @@ int BlockPlan::add_state(const WeightShards &shards, uint32_t layer, const Mode 
 
 	/* The delta state, then the convolution history, one row shorter than its FP32 kernel. */
 
-	states += static_cast<uint64_t>(first->ne[0]) * static_cast<uint64_t>(second->ne[0]) *
-		  sizeof(float) + ggml_nbytes(conv);
+	bytes = static_cast<uint64_t>(first->ne[0]);
+	if (plan_scale(&bytes, static_cast<uint64_t>(second->ne[0])) < 0 ||
+	    plan_scale(&bytes, sizeof(float)) < 0 || add(&states, bytes) < 0)
+		return -1;
 
-	return 0;
+	return add(&states, ggml_nbytes(conv));
 }
 
 /** @brief Reads the plan from opened shards. The errors are those of create(). */
@@ -93,6 +110,7 @@ int BlockPlan::read(const WeightShards &shards, const Mode &mode)
 {
 	const gguf_context *meta = shards.metadata();
 	BlockRoster roster;
+	uint64_t sum = working_memory;
 	uint32_t layer;
 	bool linear;
 
@@ -105,10 +123,16 @@ int BlockPlan::read(const WeightShards &shards, const Mode &mode)
 
 		full.push_back(!linear);
 		for (const char *prefix : stage_prefixes)
-			weights += shards.bytes(BlockRoster::name(layer, prefix));
+			if (add(&weights, shards.bytes(BlockRoster::name(layer, prefix))) < 0)
+				return -1;
 		if (add_state(shards, layer, mode) < 0)
 			return -1;
 	}
+
+	/* total() can then add them without a check. */
+
+	if (add(&sum, weights) < 0 || add(&sum, states) < 0)
+		return -1;
 
 	return 0;
 }
@@ -124,6 +148,11 @@ int BlockPlan::create(BlockPlan *self, const std::vector<std::string> &paths, co
 	shards.close();
 
 	return rc;
+}
+
+uint64_t BlockPlan::round_up(uint64_t bytes)
+{
+	return bytes / mebibyte + (bytes % mebibyte ? 1 : 0);
 }
 
 uint64_t BlockPlan::total(void) const
@@ -154,16 +183,14 @@ static int plan_available(uint64_t *bytes)
 	return 0;
 }
 
-int BlockPlan::check_memory(uint64_t limit, bool host) const
+int BlockPlan::check_memory(uint64_t limit) const
 {
-	const unsigned long long needed = (total() + mebibyte - 1) / mebibyte;
+	const unsigned long long needed = round_up(total());
 	uint64_t available;
 
 	if (limit && needed > limit)
 		return SP_RAISE_INT(&MemoryError, "the blocks need %llu MiB, over the limit of %llu MiB",
 				    needed, static_cast<unsigned long long>(limit));
-	if (!host)
-		return 0;
 
 	if (plan_available(&available) < 0)
 		return -1;

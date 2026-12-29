@@ -14,6 +14,15 @@
 
 namespace snr::block {
 
+constexpr uint64_t mebibyte = 1024 * 1024;
+
+/*
+ * The host copy of the attention weights of one block while they load, the graph of one
+ * stage, and the padding. The largest dimensions that the stages accept need less.
+ */
+
+constexpr uint64_t working_memory = 256 * mebibyte;
+
 /** @brief The kinds of the blocks 0 to n - 1, and upper bounds of their memory in bytes. */
 
 class BlockPlan
@@ -46,25 +55,33 @@ public:
 	 *                       not give its kind, if a version without a context has a
 	 *                       full-attention block, or if a shard is invalid.
 	 * @exception OSError if a shard cannot be opened.
+	 * @exception OverflowError if the total does not fit in 64 bits.
 	 */
 
 	static int create(BlockPlan *self, const std::vector<std::string> &paths, const Mode &mode);
+
+	/** @brief Adds bytes to a sum. @return 0, or -1 with pending OverflowError. */
+
+	static int add(uint64_t *sum, uint64_t bytes);
+
+	/** @brief Gives a size in MiB, rounded up. */
+
+	static uint64_t round_up(uint64_t bytes);
 
 	/** @brief Gives the memory of the worker: weights, states and a fixed working part. */
 
 	uint64_t total(void) const;
 
 	/**
-	 * @brief Checks the total against a limit and the available memory of the host.
+	 * @brief Checks the total of a CPU worker against a limit and the memory of the host.
 	 *
 	 * @param limit  Limit in MiB, or 0 for none.
-	 * @param host   Whether the weights go to the memory of the host.
 	 * @return 0, or -1 with pending error.
 	 * @exception MemoryError if the total is larger.
 	 * @exception OSError if the available memory cannot be read.
 	 */
 
-	int check_memory(uint64_t limit, bool host) const;
+	int check_memory(uint64_t limit) const;
 };
 
 }

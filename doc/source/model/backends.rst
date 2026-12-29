@@ -552,6 +552,8 @@ the CPU by default.
   ``SPEARKA_SNR_BACKEND``. If they differ, it stops before it sends any
   activation.
 - A device or a memory limit without ``cuda`` is refused.
+- **The CUDA worker accepts at most 4 blocks for now**, and a turn needs all the
+  main blocks. With a 40-block model, ``SPEARKA_SNR_BACKEND=cuda`` therefore fails.
 - With ``SPEARKA_SNR_HEAD_BACKEND=cuda``, only the output projection runs on the
   local device. The tokenizer, the embedding, the hyper-connections, the PLE and
   the choice of the token stay on the CPU. ``snr-generate-client`` must be built

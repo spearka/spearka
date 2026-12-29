@@ -6,6 +6,7 @@
 #include <common/snr/ffn.h>
 #include <common/sp_app.h>
 #include <server/snr/block_plan.h>
+#include <server/snr/device_preflight.h>
 #include <server/snr/full_attn.h>
 #include <server/snr/linear_attn.h>
 #include <server/snr/moe.h>
@@ -19,6 +20,7 @@
 #include <fcntl.h>
 #include <unistd.h>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <deque>
 #include <string>
@@ -218,29 +220,103 @@ static int block_options(int argc, char **argv, Options *opts)
 	if (blocks)
 		opts->mode = {context ? prefix_version : chain_version, blocks, context};
 
-	return BlockProtocol::check_mode(opts->mode);
+	if (BlockProtocol::check_mode(opts->mode) < 0)
+		return -1;
+	if (!opts->cuda)
+		return 0;
+
+	return DevicePreflight::check_options(opts->mode, opts->memory_limit,
+					      getenv("GGML_CUDA_ENABLE_UNIFIED_MEMORY"));
 }
+
+#ifdef SNR_CUDA
+
+/** @brief The answers of the CUDA backend. The device index is below count(). */
+
+class CudaProbe final : public DeviceProbe
+{
+public:
+	unsigned count(void) override
+	{
+		const int devices = ggml_backend_cuda_get_device_count();
+
+		return devices > 0 ? static_cast<unsigned>(devices) : 0;
+	}
+
+	bool dedicated(unsigned device) override
+	{
+		return ggml_backend_dev_type(ggml_backend_reg_dev_get(ggml_backend_cuda_reg(), device)) ==
+		       GGML_BACKEND_DEVICE_TYPE_GPU;
+	}
+
+	/* This starts the CUDA context, so the free memory already excludes it. */
+
+	void memory(unsigned device, uint64_t *available, uint64_t *total) override
+	{
+		size_t free_bytes = 0, all_bytes = 0;
+
+		ggml_backend_dev_memory(ggml_backend_reg_dev_get(ggml_backend_cuda_reg(), device),
+					&free_bytes, &all_bytes);
+		*available = free_bytes;
+		*total = all_bytes;
+	}
+};
+
+/** @brief Checks the memory of the device, then opens it. @return The backend, or NULL with pending error. */
+
+static ggml_backend_t block_cuda(const Options &opts, uint64_t needed)
+{
+	CudaProbe probe;
+	ggml_backend_t backend;
+
+	if (DevicePreflight::check_device(&probe, opts.device, needed) < 0)
+		return NULL;
+
+	backend = ggml_backend_cuda_init(static_cast<int>(opts.device));
+	if (backend && (!ggml_backend_is_cuda(backend) || ggml_backend_get_device(backend) !=
+			ggml_backend_reg_dev_get(ggml_backend_cuda_reg(), opts.device))) {
+		ggml_backend_free(backend);
+		backend = NULL;
+	}
+	if (!backend)
+		sp_raise(&RuntimeError, "requested backend unavailable");
+
+	return backend;
+}
+
+#else
+
+/** @brief Refuses the CUDA backend. @return NULL with pending RuntimeError. */
+
+static ggml_backend_t block_cuda(const Options &, uint64_t)
+{
+	sp_raise(&RuntimeError, "requested backend unavailable: this worker was built without CUDA");
+
+	return NULL;
+}
+
+#endif
 
 /**
  * @brief Starts exactly the requested backend, without a fallback.
- * @return The backend, or NULL with pending RuntimeError.
+ *
+ * @param needed  Device memory of the plan in bytes, for CUDA only.
+ * @return The backend, or NULL with pending error.
+ * @exception MemoryError if the free memory of the CUDA device is too small.
+ * @exception RuntimeError if the backend or the device is not available.
  */
 
-static ggml_backend_t block_backend(const Options &opts)
+static ggml_backend_t block_backend(const Options &opts, uint64_t needed)
 {
-	ggml_backend_t backend = NULL;
+	ggml_backend_t backend;
 
-	if (opts.cuda) {
-#ifdef SNR_CUDA
-		if (opts.device < static_cast<unsigned>(ggml_backend_cuda_get_device_count()))
-			backend = ggml_backend_cuda_init(static_cast<int>(opts.device));
-#endif
-	} else {
-		backend = ggml_backend_cpu_init();
-		if (backend)
-			ggml_backend_cpu_set_n_threads(backend, static_cast<int>(opts.threads));
-	}
-	if (!backend)
+	if (opts.cuda)
+		return block_cuda(opts, needed);
+
+	backend = ggml_backend_cpu_init();
+	if (backend)
+		ggml_backend_cpu_set_n_threads(backend, static_cast<int>(opts.threads));
+	else
 		sp_raise(&RuntimeError, "requested backend unavailable");
 
 	return backend;
@@ -270,11 +346,13 @@ static int block_output(void)
 }
 
 /**
- * @brief Reads the plan of the blocks, prints it and checks its memory.
- * @return 0, or -1 with pending error. The errors are those of BlockPlan.
+ * @brief Reads the plan of the blocks, prints it and checks its memory, without the device.
+ *
+ * @param needed  Receives the device memory of the plan in bytes, for CUDA only.
+ * @return 0, or -1 with pending error. The errors are those of BlockPlan and DevicePreflight.
  */
 
-static int block_prepare(const Options &opts, BlockPlan *plan)
+static int block_prepare(const Options &opts, BlockPlan *plan, uint64_t *needed)
 {
 	size_t full = 0;
 
@@ -289,7 +367,10 @@ static int block_prepare(const Options &opts, BlockPlan *plan)
 		static_cast<unsigned long long>(plan->states),
 		static_cast<unsigned long long>(plan->total()));
 
-	return plan->check_memory(opts.memory_limit, !opts.cuda);
+	if (opts.cuda)
+		return DevicePreflight::check_plan(*plan, opts.memory_limit, needed);
+
+	return plan->check_memory(opts.memory_limit);
 }
 
 /** @brief Loads the model, then serves the connection. @return 0, or -1 with pending error. */
@@ -299,14 +380,15 @@ static int block_run(const Options &opts, int out)
 	ggml_backend_t backend;
 	BlockPlan plan;
 	BlockWorker worker;
+	uint64_t needed = 0;
 	int rc;
 
-	/* A run that cannot succeed must not take the memory of the host first. */
+	/* A run that cannot succeed must not take the memory of the host or of the device first. */
 
-	if (block_prepare(opts, &plan) < 0)
+	if (block_prepare(opts, &plan, &needed) < 0)
 		return -1;
 
-	backend = block_backend(opts);
+	backend = block_backend(opts, needed);
 	if (!backend)
 		return -1;
 

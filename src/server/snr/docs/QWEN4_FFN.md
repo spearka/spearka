@@ -638,6 +638,7 @@ SNBK plan blocks=N linear=N full=N weights_bytes=N states_bytes=N total_bytes=N
   host, set `--memory-limit` to what can really be spared. The limits of a cgroup or container
   are not read either.
 - The check is not a reservation: memory taken by another process during the load is not seen.
+- The CUDA backend has [its own checks](#checks-before-a-cuda-run), on the memory of the device.
 
 ```sh
 snr-block-server --blocks 40 --context 16 --memory-limit 1 \
@@ -662,31 +663,125 @@ At revision `489b7443`:
 | Full attention | `FLASH_ATTN_EXT` has kernels for heads of 256 values, those of the model |
 | Unsupported operation | Each stage asks the backend about every operation before it computes, and stops with an error |
 | Working memory | Each request allocates and frees its buffer on the device: bounded, but slow |
-| Memory check | `--memory-limit` applies, but **the worker does not compare its total with the free memory of the device** |
+| Memory check | See the [checks before a CUDA run](#checks-before-a-cuda-run) |
 | CUDA runtime error | GGML aborts the worker; the client sees the end of the stream |
 
-A small prefix is the first step, because the memory left on the shared REDS GPU cannot hold the model. At
-about 855 MiB of weights per block, 4 blocks need about 3.6 GiB, and contain the first full-attention block:
+#### Checks before a CUDA run
+
+The worker makes these checks in this order. The first failure stops it with status 1, before it allocates
+a buffer on the device, loads a weight or answers the hello. It never continues on the CPU.
+
+1. **Options.** `--memory-limit` is required, and `--blocks` is at most 4. This bound is provisional, for the
+   first runs on a shared device. The CPU still accepts 40 blocks without a limit.
+2. **Unified memory.** The worker refuses any value of `GGML_CUDA_ENABLE_UNIFIED_MEMORY` but `0` or an empty
+   one, and does not change the variable. Managed memory can move to the host, and GGML would then report the
+   memory of the host as free.
+3. **Plan against the limit**, from the headers of the shards. The sums are checked for overflow. The need is
+   the `total_bytes` of the [plan](#memory-of-the-worker), plus the first two parts below.
+4. **Device.** It must exist and have its own memory. Its free memory must hold the need and the margin.
+
+| Part | Size | Nature |
+|---|---|---|
+| Padding of the tensors and rounding of the three buffers | 16 MiB per block | Upper bound, if the driver rounds a buffer to 2 MiB |
+| Scratch pool, cuBLAS workspace, code of the kernels | 512 MiB | Estimate, never measured |
+| Margin left free for the other processes | 1024 MiB | Choice. `--memory-limit` does not include it |
+
+Step 4 prints one more line:
+
+```text
+SNBK device=N needed_bytes=N margin_bytes=N free_bytes=N device_bytes=N
+```
+
+What the checks do not guarantee:
+
+- **They reserve nothing.** A neighbour can take the memory after the reading, and the margin only makes this
+  less likely. A buffer that cannot be allocated is an error. A scratch pool that cannot grow aborts the worker.
+- **Reading the free memory starts the CUDA context**, which takes memory of its own. `free_bytes` already
+  excludes it, but this happens before the comparison. Steps 1 to 3 do not use the device.
+- The 1024 MiB protect a neighbour only if it needs less than that. An inference service can grow by more.
+- **The operations are not checked here.** Each stage asks the backend just before it computes, so an
+  unsupported one stops the worker at the first request, after the load. An earlier check needs graphs
+  without weights, hence loaders split in two.
+
+`snr_device_preflight` runs these checks with fixed answers instead of a driver. `snr_block_server` checks that
+the real worker stops at steps 1 to 3. Neither uses a device, even in a CUDA build.
+
+#### Isolated CUDA build
+
+The toolkit and the host are not known in advance: check them first. The expected case is CUDA 13.1 and a
+Blackwell GPU of compute capability 12.0.
 
 ```sh
-# on REDS, in a new build directory; 120 is the architecture of the RTX PRO 6000 Blackwell
-cmake -S src/server/snr -B build-snr-block-cuda -DCMAKE_BUILD_TYPE=Release \
-    -DGGML_SOURCE_DIR="$LLAMA/ggml" -DSNR_BLOCK=ON -DSNR_CUDA=ON \
-    -DCMAKE_CUDA_COMPILER=/usr/local/cuda-13.1/bin/nvcc -DCMAKE_CUDA_ARCHITECTURES=120
-cmake --build build-snr-block-cuda -j4 --target snr-block-server
+# read-only: the device, the toolkits, the host compiler and CMake
+nvidia-smi --query-gpu=index,name,compute_cap,driver_version,memory.free --format=csv
+ls -d /usr/local/cuda*; command -v nvcc
+c++ --version; cmake --version
 
-# read the exact total, without loading a weight, then the free memory
-build-snr-block-cuda/snr-block-server --blocks 4 --context 16 --memory-limit 1 \
+# set these from the answers
+CUDA=/usr/local/cuda-13.1
+LLAMA=/absolute/llama.cpp-489b7443
+"$CUDA/bin/nvcc" --version
+
+# new directories only; the first build gives the common library
+cmake -S . -B build-snr-common -DCMAKE_BUILD_TYPE=Release
+cmake --build build-snr-common --target spearkacommon -j4
+cmake -S src/server/snr -B build-snr-block-cuda -DCMAKE_BUILD_TYPE=Release \
+    -DSNR_COMMON_LIBRARY="$PWD/build-snr-common/src/common/libspearkacommon.a" \
+    -DGGML_SOURCE_DIR="$LLAMA/ggml" -DSNR_BLOCK=ON -DSNR_CUDA=ON -DGGML_NATIVE=OFF \
+    -DCUDAToolkit_ROOT="$CUDA" -DCMAKE_CUDA_COMPILER="$CUDA/bin/nvcc" \
+    -DCMAKE_CUDA_ARCHITECTURES=120
+cmake --build build-snr-block-cuda -j4 --target snr-block-server snr-device-preflight-test
+ctest --test-dir build-snr-block-cuda -R '^snr_(device_preflight|block_server)$' \
+    --output-on-failure --no-tests=error
+ldd build-snr-block-cuda/snr-block-server | grep -E 'ggml|cuda|cublas'
+```
+
+- The output of CMake must name the chosen toolkit. GGML replaces the architecture `120` by `120a`, which a
+  Blackwell GPU needs; the code then runs on no other architecture.
+- If `nvcc` refuses the host compiler, give it a supported one with `-DCMAKE_CUDA_HOST_COMPILER=`. Do not
+  force it.
+- With `GGML_NATIVE=OFF`, GGML does not adapt its CPU kernels to the host. Use the usual CPU build for the
+  reference and for CPU runs.
+- `LLAMA` must be the unmodified tree at revision `489b7443`. An unpacked archive has no Git revision to
+  check: compare its digest with the one recorded when it was downloaded.
+- The build uses no GPU, but it takes CPU and memory from the services of the host: lower `-j` if needed.
+
+#### Progressive runs, 1 to 4 blocks
+
+The memory left on the shared REDS GPU cannot hold the 40 blocks: they need about 35 GiB, and 7,683 MiB were
+free at the last measurement. **Measure again before each run, and stop no service to make room.**
+
+These figures use the average block of the [40-block plan](#observed-laptopreds-all-40-main-blocks-2026-12-29).
+They are estimates: the worker prints the exact ones.
+
+| `--blocks` | Need | Free memory required, with the margin |
+|---|---|---|
+| 1 | about 1,641 MiB | about 2,665 MiB |
+| 2 | about 2,513 MiB | about 3,537 MiB |
+| 3 | about 3,386 MiB | about 4,410 MiB |
+| 4, with the first full-attention block | about 4,258 MiB | about 5,282 MiB |
+
+```sh
+# exact need of N blocks, without using the device: the error gives it in MiB
+build-snr-block-cuda/snr-block-server --backend cuda --blocks N --context 16 --memory-limit 1 \
     --shard SHARD1 --shard SHARD2 --shard SHARD3 < /dev/null
 nvidia-smi --query-gpu=index,memory.free --format=csv
 ```
 
-- Continue only if the total leaves a margin in the free memory, and stop no other process to make room.
-- Then run the [four blocks](../../../client/snr/README.md#first-four-blocks) from the laptop, with
-  `--backend cuda --device N --memory-limit MIB` added to `snr_ssh.py`, and compare with the reference
-  after block 3. The limit 0 of the CPU does not apply: record the differences first, then choose a limit.
-- If the values are wrong, `GGML_CUDA_DISABLE_GRAPHS=1` in the environment of the worker turns off the
-  recorded CUDA graphs, which separates them from the kernels.
+For `N` = 1, 2, 3, then 4, and only if the previous run passed:
+
+1. Set `--memory-limit` to the exact need, rounded up slightly, not to the free memory.
+2. Run the [prefix](../../../client/snr/README.md#first-four-blocks) from the laptop on the synthetic rows, with
+   `--blocks N --context 16 --backend cuda --device D --memory-limit MIB` for `snr_ssh.py`.
+3. During the run, note the largest memory of the worker given by `nvidia-smi`. Compare it with `needed_bytes`:
+   this is the first measurement of the 512 MiB.
+4. Compare the output with the CPU reference after block `N - 1`. The limit 0 of the CPU does not apply:
+   record the differences first, then choose a limit.
+5. Check that the memory is free again and that the other services still answer.
+
+- Stop at the first unsupported operation, abort, or need above the plan.
+- `GGML_CUDA_GRAPHS` is off by default in this build, which takes GGML without llama.cpp. If it is turned on,
+  `GGML_CUDA_DISABLE_GRAPHS=1` in the environment of the worker separates the graphs from the kernels.
 - A prefix that passes says nothing about the 36 other blocks, longer contexts or the QSA selection.
 
 ### Tests of the protocol and of the worker
@@ -709,9 +804,9 @@ also enables the three stages and their tests:
 cmake -S src/server/snr -B build-snr-block -DCMAKE_BUILD_TYPE=Release \
     -DGGML_SOURCE_DIR="$LLAMA/ggml" -DSNR_BLOCK=ON
 cmake --build build-snr-block -j4 --target snr-block-server snr-block-protocol-test \
-    snr-linear-attn-test snr-full-attn-test snr-moe-test
+    snr-device-preflight-test snr-linear-attn-test snr-full-attn-test snr-moe-test
 ctest --test-dir build-snr-block --output-on-failure --no-tests=error \
-    -R '^snr_(block_protocol|block_server|linear_attn|full_attn|moe)$'
+    -R '^snr_(block_protocol|block_server|device_preflight|linear_attn|full_attn|moe)$'
 ```
 
 ## Block-0 reference from the llama.cpp graph

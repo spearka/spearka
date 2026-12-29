@@ -187,11 +187,18 @@ if(SNR_MOE OR SNR_BLOCK)
 endif()
 
 if(SNR_BLOCK)
-  add_executable(snr-block-server block_server.cpp block_plan.cpp)
+  # The memory plan and the checks of a CUDA run, without CUDA, so that a test can run them.
+  add_library(snrblockplan STATIC block_plan.cpp device_preflight.cpp)
+  target_compile_features(snrblockplan PUBLIC cxx_std_20)
+  set_target_properties(snrblockplan PROPERTIES CXX_EXTENSIONS OFF)
+  target_compile_options(snrblockplan PRIVATE -Wall -Wextra -Wpedantic -Wconversion -Wshadow)
+  target_link_libraries(snrblockplan PUBLIC snrblockprotocol snrfullattn)
+
+  add_executable(snr-block-server block_server.cpp)
   target_compile_features(snr-block-server PRIVATE cxx_std_20)
   set_target_properties(snr-block-server PROPERTIES CXX_EXTENSIONS OFF)
   target_compile_options(snr-block-server PRIVATE -Wall -Wextra -Wpedantic -Wconversion -Wshadow)
-  target_link_libraries(snr-block-server PRIVATE snrblockprotocol snrlinear snrfullattn snrmoe)
+  target_link_libraries(snr-block-server PRIVATE snrblockplan snrlinear snrmoe)
   if(SNR_CUDA)
     target_compile_definitions(snr-block-server PRIVATE SNR_CUDA=1)
   endif()
@@ -206,5 +213,11 @@ if(SNR_BLOCK)
     add_test(NAME snr_block_server COMMAND "${Python3_EXECUTABLE}"
       "${CMAKE_CURRENT_SOURCE_DIR}/tests/block_server_test.py" "$<TARGET_FILE:snr-block-server>")
     set_tests_properties(snr_block_server PROPERTIES TIMEOUT 120)
+
+    # Fixed answers replace the driver: this test uses no device, even in a CUDA build.
+    add_executable(snr-device-preflight-test tests/device_preflight_test.cpp)
+    target_compile_options(snr-device-preflight-test PRIVATE -Wall -Wextra)
+    target_link_libraries(snr-device-preflight-test PRIVATE snrblockplan)
+    add_test(NAME snr_device_preflight COMMAND snr-device-preflight-test)
   endif()
 endif()
