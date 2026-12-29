@@ -539,7 +539,7 @@ the first wrong block by bisection.
 ## Output head (snrhead)
 
 `snrhead` is a static library. `src/include/client/snr/head.h` gives the last step of the model, on the
-local CPU: from the 4 residual streams after block 39 to one logit per vocabulary entry. It follows the
+local CPU, or with its [projection on a local GPU](#projection-on-a-local-gpu): from the 4 residual streams after block 39 to one logit per vocabulary entry. It follows the
 end of the `qwen4exp.cpp` graph, with the GGML of `SNR_TOKENIZER_ROOT`. The
 [operations](../../server/snr/docs/QWEN4_FFN.md#output-head) are in the server documentation.
 
@@ -615,6 +615,74 @@ python3 src/server/snr/reference/compare_logits.py --max-abs 0 \
 - If step 4 is not exact, see the [limits](../../server/snr/docs/QWEN4_FFN.md#comparison-of-the-logits)
   before giving another one.
 
+### Projection on a local GPU
+
+`OutputHead::place` can copy the output projection to a CUDA device. `output.weight` is almost the whole
+head: 540 MB of Q8_0 for the REDS model. The norm, the gate and the mean of the streams stay on the CPU, with
+the same operations. Each row then sends 2048 values to the device and reads `V` logits back.
+
+**Status: run on the real weights on a laptop RTX 4060, within the chosen limits on one 16-token test.** The
+logits are close to those of the CPU, not identical. See the
+[recorded result](../../server/snr/docs/QWEN4_FFN.md#observed-local-cuda-projection-2026-12-29). No text has
+been generated with it. The CPU remains the default.
+
+The CUDA library comes from a second build of the same llama.cpp tree. The CPU build in `build` is neither
+modified nor replaced, and still provides every CPU operation:
+
+```bash
+# 1. the CUDA library only, in a new directory; 89 is the architecture of an RTX 4060.
+#    The host compiler is the one of the recorded build, with CUDA 12.0: adapt it to the toolkit
+cmake -S "$LLAMA" -B "$LLAMA/build-cuda" -DCMAKE_BUILD_TYPE=Release -DBUILD_SHARED_LIBS=ON \
+  -DGGML_CUDA=ON -DGGML_NATIVE=OFF -DGGML_BACKEND_DL=OFF -DCMAKE_CUDA_ARCHITECTURES=89 \
+  -DCMAKE_CUDA_HOST_COMPILER=/usr/bin/g++-12
+cmake --build "$LLAMA/build-cuda" --target ggml-cuda -j4
+
+# 2. the client, in a new directory too
+cmake -S src/client/snr -B build-snr-head-cuda -DCMAKE_BUILD_TYPE=Release \
+  -DSNR_TOKENIZER_ROOT="$LLAMA" -DSNR_HEAD_CUDA_BUILD="$LLAMA/build-cuda"
+cmake --build build-snr-head-cuda --target snr-head-test snr-generate-client
+ctest --test-dir build-snr-head-cuda -R '^snr_head(_cuda)?$' --output-on-failure --no-tests=error
+
+# 3. libggml-base and libggml-cpu must come from build, only libggml-cuda from build-cuda
+ldd build-snr-head-cuda/snr-head-verify | grep ggml
+
+# 4. the same rows as on the CPU
+build-snr-head-cuda/snr-head-verify --head-package head.gguf \
+    --input-f32 block39.f32 --output-f32 logits-cuda.f32 --threads 2 \
+    --backend cuda --device 0 --memory-limit 1024
+
+# 5. the errors against the CPU reference; a limit and its reason come after, see below
+python3 src/server/snr/reference/compare_logits.py logits-reference.f32 logits-cuda.f32
+```
+
+- `SNR_HEAD_CUDA_BUILD` is empty by default. CMake refuses the CPU build itself, and a build of another
+  source directory. It does not detect sources changed between the two builds.
+- The `ggml commit` line of the configuration is not a proof of the GGML revision: for an unpacked archive
+  inside the SPEARKA checkout, it gives the SPEARKA commit.
+- **The separate build isolates libraries, nothing else.** It is not a security boundary: the CUDA library and
+  the driver run in the process of the client, with its rights and its private data.
+- `total_ms` of `snr-head-verify` is the time of all the rows: the CPU part of the head, the projection, and
+  the reading, writing and `fsync` of the files. It excludes the opening of the package and the copy of the
+  weights to the device.
+- **There is no fallback to the CPU.** A program built without CUDA, a missing device, an unsupported type or
+  too little memory is an error, before any row.
+- The weights are copied once. The input, the output and the graph are allocated with them and serve every
+  row. Closing the head frees them.
+- The memory check counts this buffer and 256 MiB for the kernels of the backend, against
+  `--memory-limit` if it is given, and always against the free memory of the device. The 256 MiB are an
+  estimate, not a measurement. The CUDA context may take memory of its own.
+- The mean stream is checked before it is sent, and the logits after they are read. A refused row leaves the
+  results unchanged.
+- **An error of the CUDA runtime ends the program**, because GGML aborts. No output gets its final name, but a
+  temporary file `.snr-head-*` or `.snr-*` may remain beside it, and it holds private values: delete it.
+- The kernels round differently from the CPU, so `--max-abs 0` does not apply: see the
+  [limits](../../server/snr/docs/QWEN4_FFN.md#logits-of-a-projection-on-cuda).
+
+`snr_head_cuda` compares F32, BF16 and Q8_0 products with scalar ones, over nine rows, and checks that the
+mean stream is exactly that of the CPU. It exists only with `SNR_HEAD_CUDA_BUILD`, uses
+the device `SNR_HEAD_TEST_DEVICE` (default 0), and is reported as skipped if there is none. `snr_head` needs
+no device.
+
 ## Greedy generation (snr-generate-client)
 
 The client generates text from one prompt, with all the main blocks. For each token, prompt included,
@@ -688,7 +756,12 @@ python3 src/server/snr/reference/compare_generation.py reference.tokens client.t
 - **Packages**: one `--hc-package` for each main block, in order. A shorter prefix is refused, as are
   packages whose PLE EOS or dimensions differ from those of the client package, and a tied head.
 - **Worker**: the block worker, unchanged, over SNBK version 3. `snr_ssh.py` starts it with the number
-  of HC packages and the same context. `--backend` is `cpu` by default.
+  of HC packages and the same context.
+- **Backends**: `snr_ssh.py --backend cpu|cuda` selects that of the worker, `cpu` by default, and `--device N`
+  its CUDA device. The client gets it as `--worker-backend`, compares it with the hello response, and stops
+  before any activation if they differ. `snr-block-client` does the same. `--head-backend cpu|cuda`,
+  `--head-device N` and `--head-memory-limit MIB` select the
+  [local projection](#projection-on-a-local-gpu), on the CPU by default. They are never sent to the worker.
 
 The outputs are optional, but at least one is required:
 
@@ -766,8 +839,8 @@ spearka-chat --provider snr --system-file system.txt
 spearka-chat eval snr-turn --prompt-file prompt.txt --output-text answer.txt
 ```
 
-The chat uses [`--chat`](#conversations---chat), so it needs a client built from this version: an older one
-answers `invalid client option`.
+Both need a client built from this version, for `--worker-backend` and [`--chat`](#conversations---chat): an
+older one answers `invalid client option`.
 
 The settings, a full example and the limits are in
 [the model backends page](../../../doc/source/model/backends.rst), section "The SNR backend".
@@ -856,8 +929,13 @@ Still missing:
 - **The provider of SPEARKA beyond one raw turn.** `eval snr-turn` ran once with the real weights, and gave the
   text of the client run by hand: see the
   [native turn](../../server/snr/docs/QWEN4_FFN.md#observed-native-spearka-turn-2026-12-29).
-- **The chat on the real model.** [`--provider snr`](#use-from-spearka) has no recorded conversation. Its
-  tests use a mock `ssh`, and a mock client or a synthetic model.
+- **The chat beyond one conversation.** [`--provider snr`](#use-from-spearka) ran two synthetic turns on the real
+  model, with the CPU worker, without a comparison with the original model: see the
+  [chat](../../server/snr/docs/QWEN4_FFN.md#observed-native-spearka-chat-2026-12-29).
+- **The output projection on a local GPU beyond one test.** On a laptop RTX 4060, it gives the largest logit of
+  the CPU on the 16 fixture rows, with small errors: see the
+  [CUDA projection result](../../server/snr/docs/QWEN4_FFN.md#observed-local-cuda-projection-2026-12-29). No
+  generation has used it.
 - **The SPEARKA agent.** There is no tool call, retrieval, streaming or sampling other than greedy: the chat of
   this provider is separate from the agentic session.
 - **Confidentiality.** Keeping text and token IDs local does not stop a worker from inferring them

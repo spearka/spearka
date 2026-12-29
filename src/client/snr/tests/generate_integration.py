@@ -115,7 +115,9 @@ class Worker:
 	The plan gives, for each position, the columns that share the largest logit.
 	"""
 
-	def __init__(self, plan, context, fault=None, faulty=0, vocabulary=len(VOCABULARY)):
+	def __init__(self, plan, context, fault=None, faulty=0, vocabulary=len(VOCABULARY),
+		     backend=block.CPU):
+		self.backend = backend
 		self.plan = plan
 		self.context = context
 		self.vocabulary = vocabulary
@@ -156,7 +158,7 @@ class Worker:
 	def answer(self, operation, layer, position, body):
 		"""Check the body of a request and return that of its answer."""
 		if operation == HELLO:
-			return block.capabilities(PREFIX_VERSION, BLOCKS, self.context)
+			return block.capabilities(PREFIX_VERSION, BLOCKS, self.context, self.backend)
 		row = WIRE_ROW.unpack(body)
 		result = [0.0] * HIDDEN
 		if layer == 0 and operation == ATTENTION:
@@ -436,6 +438,37 @@ class Checker:
 			"existing output: the directory changed")
 		os.unlink(self.outputs["logits"])
 
+	def check_backends(self):
+		"""Check the backend of the worker, and the options of the local head."""
+		options = [*self.model_options(), *self.run_options(SIMPLE)]
+		for backend, expected, reason in (
+				(block.CUDA, [], "runs on cuda, but cpu was requested"),
+				(block.CPU, ["--worker-backend", "cuda"], "runs on cpu, but cuda was requested")):
+			worker = Worker(SIMPLE.plan, SIMPLE.context, backend=backend)
+			self.check_refused("backend", self.run_client(worker, [*options, *expected]), reason)
+			require(worker.requests == 1, "backend: an activation was sent")
+
+		worker = Worker(SIMPLE.plan, SIMPLE.context, backend=block.CUDA)
+		status, errors = self.run_client(worker, [*options, "--worker-backend", "cuda",
+							  "--head-backend", "cpu"])
+		require(status == 0 and "SNBK backend=cuda " in errors and
+			"SNR head backend=cpu device_bytes=0\n" in errors, f"cuda worker: {status}: {errors}")
+		self.check_published(SIMPLE, errors)
+		self.clear()
+
+		# The last device does not exist, or the client has no CUDA support: never the CPU instead.
+
+		for wrong, reason in (
+				(["--head-backend", "gpu"], "cpu or cuda"),
+				(["--head-device", "0"], "needs the cuda head backend"),
+				(["--head-backend", "cpu", "--head-memory-limit", "1"],
+				 "needs the cuda head backend"),
+				(["--head-backend", "cuda", "--head-device", "64"], "outside permitted range"),
+				(["--head-backend", "cuda", "--head-device", "63"], "CUDA")):
+			worker = Worker([], SIMPLE.context)
+			self.check_refused(f"head {wrong}", self.run_client(worker, [*options, *wrong]), reason)
+			require(not worker.requests, f"head {wrong}: a request was sent")
+
 	def run_wrapper(self, ssh_status, arguments):
 		"""Run snr_ssh.py with the fake ssh first in PATH."""
 		if os.path.exists(self.log):
@@ -481,6 +514,10 @@ class Checker:
 				("sampling", ["--mode", "generate", *self.model_options(),
 					      *self.run_options(SIMPLE, ())]),
 				("other mode", arguments[2:]),
+				("device of a CPU worker", [*arguments, "--device", "0"]),
+				("device of a CPU head", [*arguments, "--head-device", "0"]),
+				("limit of a CPU head", [*arguments, "--head-memory-limit", "1024"]),
+				("head limit", [*arguments, "--head-backend", "cuda", "--head-memory-limit", "0"]),
 				("same outputs", [*arguments, "--output-text", self.outputs["tokens"]])):
 			result = self.run_wrapper(0, wrong)
 			require(result.returncode == 2, f"{name}: {result.returncode}: {result.stderr}")
@@ -556,7 +593,7 @@ def main():
 		with tempfile.TemporaryDirectory(prefix="snr-generate-test-") as directory:
 			checker = Checker(*sys.argv[1:], directory)
 			for check in (checker.check_generation, checker.check_faults,
-				      checker.check_refusals, checker.check_wrapper,
+				      checker.check_refusals, checker.check_backends, checker.check_wrapper,
 				      checker.check_comparator):
 				check()
 				print(f"{check.__name__}: ok", flush=True)

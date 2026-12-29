@@ -51,6 +51,7 @@ struct Options {
 	const char *named[named_blocks] = {};
 	const char *input = NULL;
 	const char *output = NULL;
+	const char *worker_backend = NULL;
 	Mode mode;
 	bool stdio = false;
 };
@@ -231,6 +232,8 @@ static const char **block_value(const char *name, const char **blocks, const cha
 		return &opts->output;
 	if (!strcmp(name, "--ple-package"))
 		return &opts->packages.ple;
+	if (!strcmp(name, "--worker-backend"))
+		return &opts->worker_backend;
 	if (!strcmp(name, "--blocks"))
 		return blocks;
 	if (!strcmp(name, "--context"))
@@ -318,7 +321,7 @@ static int block_run(const Options &opts, ModelRunner *runner)
 	BlockClient client(STDIN_FILENO, out, opts.mode);
 
 	mark = now_ms();
-	if (client.hello(setup_seconds, &backend) < 0)
+	if (hello_backend(&client, opts.worker_backend, &backend) < 0)
 		return -1;
 	setup.hello = now_ms() - mark;
 	setup_sent = client.sent;
@@ -350,7 +353,7 @@ static int block_run(const Options &opts, ModelRunner *runner)
 		setup.close, setup.save, setup_sent, setup_received);
 	runner->report();
 	fprintf(stderr, "SNBK rows=%zu backend=%s sent_bytes=%" PRIu64 " received_bytes=%" PRIu64
-		"\n", count, backend == backend_cuda ? "cuda" : "cpu", client.sent - setup_sent,
+		"\n", count, backend_name(backend), client.sent - setup_sent,
 		client.received - setup_received);
 
 	return 0;
@@ -372,8 +375,11 @@ SP_PROGRAM int main(int argc, char **argv)
 		       "--output-f32 FILE [--block1-hc-package FILE --ple-package FILE]\n"
 		       "    [--blocks 1..%u --context 1..%u [--block2-hc-package FILE "
 		       "[--block3-hc-package FILE]]]\n"
+		       "    [--worker-backend cpu|cuda]\n"
 		       "Instead of the --blockN-hc-package options, --hc-package may be repeated, once "
-		       "for each block, in order.\n", snr::block::main_blocks, snr::block::max_context);
+		       "for each block, in order.\n"
+		       "The client stops if the worker does not run on --worker-backend (default: cpu).\n",
+		       snr::block::main_blocks, snr::block::max_context);
 		return 0;
 	}
 

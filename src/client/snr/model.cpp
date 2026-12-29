@@ -41,6 +41,27 @@ int claim_stdout(void)
 	return out;
 }
 
+const char *backend_name(uint32_t backend)
+{
+	return backend == backend_cuda ? "cuda" : "cpu";
+}
+
+int hello_backend(BlockClient *client, const char *expected, uint32_t *backend)
+{
+	if (!expected)
+		expected = backend_name(backend_cpu);
+	if (strcmp(expected, backend_name(backend_cpu)) && strcmp(expected, backend_name(backend_cuda)))
+		return SP_RAISE_INT(&ValueError, "the worker backend is cpu or cuda");
+
+	if (client->hello(setup_seconds, backend) < 0)
+		return -1;
+	if (strcmp(expected, backend_name(*backend)))
+		return SP_RAISE_INT(&ValueError, "the worker runs on %s, but %s was requested",
+				    backend_name(*backend), expected);
+
+	return 0;
+}
+
 /** @brief Records the time since the mark and moves the mark. */
 
 static void block_lap(std::vector<double> *timings, double *mark)

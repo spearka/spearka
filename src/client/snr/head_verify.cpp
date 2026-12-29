@@ -32,6 +32,10 @@ struct Options {
 	const char *embedding = NULL;
 	const char *input = NULL;
 	const char *output = NULL;
+	const char *backend = NULL;
+	const char *device = NULL;
+	const char *memory_limit = NULL;
+	snr::head::Placement placement;
 	int threads = default_threads;
 };
 
@@ -55,6 +59,12 @@ static int parse_options(int argc, char **argv, Options *opts)
 			opts->input = value;
 		} else if (!strcmp(argv[i], "--output-f32") && !opts->output) {
 			opts->output = value;
+		} else if (!strcmp(argv[i], "--backend") && !opts->backend) {
+			opts->backend = value;
+		} else if (!strcmp(argv[i], "--device") && !opts->device) {
+			opts->device = value;
+		} else if (!strcmp(argv[i], "--memory-limit") && !opts->memory_limit) {
+			opts->memory_limit = value;
 		} else if (!strcmp(argv[i], "--threads")) {
 			if (strlen(value) != 1 || value[0] < '1' || value[0] > '0' + snr::head::max_threads)
 				return SP_RAISE_INT(&ValueError, "--threads must be 1 to %d",
@@ -69,7 +79,7 @@ static int parse_options(int argc, char **argv, Options *opts)
 		return SP_RAISE_INT(&ValueError,
 				    "--head-package, --input-f32 and --output-f32 are required");
 
-	return 0;
+	return opts->placement.parse(opts->backend, opts->device, opts->memory_limit);
 }
 
 /**
@@ -167,7 +177,7 @@ static int verify(const Options &opts, OutputHead *head, FILE **input)
 		return -1;
 	rows = open_input(opts.input, static_cast<size_t>(head->hidden * head->streams) * sizeof(float),
 			  input);
-	if (rows < 0)
+	if (rows < 0 || head->place(opts.placement) < 0)
 		return -1;
 
 	const auto start = std::chrono::steady_clock::now();
@@ -179,8 +189,10 @@ static int verify(const Options &opts, OutputHead *head, FILE **input)
 		std::chrono::steady_clock::now() - start;
 
 	fprintf(stderr, "SNR head: rows=%zd vocabulary=%lld tied=%d projection=%s threads=%d "
-		"total_ms=%.3f\n", rows, static_cast<long long>(head->vocabulary), head->tied,
-		ggml_type_name(head->projection_type()), opts.threads, elapsed.count());
+		"total_ms=%.3f backend=%s device_bytes=%zu\n", rows,
+		static_cast<long long>(head->vocabulary), head->tied,
+		ggml_type_name(head->projection_type()), opts.threads, elapsed.count(),
+		opts.placement.cuda ? "cuda" : "cpu", head->device_bytes());
 
 	return 0;
 }
@@ -196,8 +208,10 @@ SP_PROGRAM int main(int argc, char **argv)
 	if (argc == 2 && !strcmp(argv[1], "--help")) {
 		printf("snr-head-verify --head-package GGUF [--client-package GGUF] --input-f32 FILE "
 		       "--output-f32 FILE [--threads 1..%d]\n"
-		       "The client package is required only if the model ties its output.\n",
-		       snr::head::max_threads);
+		       "    [--backend cpu|cuda [--device 0..%u] [--memory-limit MIB]]\n"
+		       "The client package is required only if the model ties its output.\n"
+		       "--backend cuda: the output projection runs on a local device, the rest on the CPU.\n",
+		       snr::head::max_threads, snr::head::max_device);
 		return 0;
 	}
 

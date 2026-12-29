@@ -21,6 +21,8 @@
 #define MAX_BLOCKS 40
 #define MAX_SHARDS 32
 #define MAX_MEMORY_MIB 16777216
+#define MAX_DEVICE 63
+#define MAX_HEAD_MEMORY_MIB 1048576
 #define MAX_TIMEOUT 86400
 #define DEFAULT_TIMEOUT "3600"
 
@@ -171,6 +173,62 @@ static int add_file_setting(Strv *command, const char *option, const char *name)
 }
 
 /**
+ * @brief Reads an optional backend setting.
+ *
+ * @param name     Name of the variable.
+ * @param backend  Receives "cpu", the default, or "cuda".
+ * @return 0, or -1 with a pending error.
+ * @exception ModelBackendConfigurationError on another value.
+ */
+
+static int backend_setting(const char *name, const char **backend)
+{
+	*backend = sp_strip(sp_env_get(name, ""));
+
+	if (sp_empty(*backend))
+		*backend = "cpu";
+
+	if (!sp_streq(*backend, "cpu") && !sp_streq(*backend, "cuda"))
+		return SP_RAISE_INT(&ModelBackendConfigurationError, "%s must be cpu or cuda", name);
+
+	return 0;
+}
+
+/**
+ * @brief Adds an option and the number of an optional setting that only cuda has.
+ *
+ * @param command  The command to extend; unchanged when the setting is not set.
+ * @param option   The option.
+ * @param name     Name of the variable.
+ * @param backend  The backend the setting belongs to.
+ * @param min      Smallest accepted value.
+ * @param max      Largest accepted value.
+ * @return 0, or -1 with a pending error.
+ * @exception ModelBackendConfigurationError when it is out of bounds, or set for the CPU.
+ */
+
+static int add_cuda_number(Strv *command, const char *option, const char *name, const char *backend,
+			   int64_t min, int64_t max)
+{
+	const char *text = sp_strip(sp_env_get(name, ""));
+	int64_t value;
+
+	if (sp_empty(text))
+		return 0;
+
+	if (!sp_streq(backend, "cuda"))
+		return SP_RAISE_INT(&ModelBackendConfigurationError, "%s needs the cuda backend", name);
+
+	if (bounded(name, text, min, max, &value) < 0)
+		return -1;
+
+	command->push(option);
+	command->push(sp_fmt("%lld", (long long)value));
+
+	return 0;
+}
+
+/**
  * @brief Adds the remote side: the host, the worker, its shards and its limits.
  *
  * @param command  The command to extend.
@@ -183,6 +241,7 @@ static int add_remote(Strv *command)
 	const char *host;
 	const char *worker;
 	const char *list;
+	const char *backend;
 	int64_t memory;
 	Strv *shards;
 	size_t i;
@@ -190,7 +249,8 @@ static int add_remote(Strv *command)
 	if (required("SPEARKA_SNR_HOST", &host) < 0 ||
 	    required("SPEARKA_SNR_WORKER", &worker) < 0 ||
 	    required("SPEARKA_SNR_SHARDS", &list) < 0 ||
-	    required_number("SPEARKA_SNR_MEMORY_LIMIT", 1, MAX_MEMORY_MIB, &memory) < 0)
+	    required_number("SPEARKA_SNR_MEMORY_LIMIT", 1, MAX_MEMORY_MIB, &memory) < 0 ||
+	    backend_setting("SPEARKA_SNR_BACKEND", &backend) < 0)
 		return -1;
 
 	if (!Re::fullmatch_p(HOST_PATTERN, 0, host))
@@ -201,8 +261,12 @@ static int add_remote(Strv *command)
 		return SP_RAISE_INT(&ModelBackendConfigurationError,
 				    "SPEARKA_SNR_WORKER must be an absolute remote path");
 
-	command->extend(Strv::of("--host", host, "--worker", worker, "--backend", "cpu",
+	command->extend(Strv::of("--host", host, "--worker", worker, "--backend", backend,
 				 "--memory-limit", sp_fmt("%lld", (long long)memory), NULL));
+
+	if (add_cuda_number(command, "--device", "SPEARKA_SNR_DEVICE", backend, 0, MAX_DEVICE) < 0)
+		return -1;
+
 	shards = sp_split(list, ":");
 
 	if (shards->len > MAX_SHARDS)
@@ -223,7 +287,7 @@ static int add_remote(Strv *command)
 }
 
 /**
- * @brief Adds the local side: the client program and its weight packages.
+ * @brief Adds the local side: the client program, its weight packages and where its head runs.
  *
  * @param command  The command to extend.
  * @return 0, or -1 with a pending error.
@@ -233,6 +297,7 @@ static int add_remote(Strv *command)
 static int add_local(Strv *command)
 {
 	const char *directory;
+	const char *head;
 	int64_t blocks;
 	int64_t i;
 
@@ -241,7 +306,17 @@ static int add_local(Strv *command)
 	    add_file_setting(command, "--head-package", "SPEARKA_SNR_HEAD_PACKAGE") < 0 ||
 	    add_file_setting(command, "--ple-package", "SPEARKA_SNR_PLE_PACKAGE") < 0 ||
 	    required("SPEARKA_SNR_HC_DIR", &directory) < 0 ||
-	    required_number("SPEARKA_SNR_BLOCKS", MIN_BLOCKS, MAX_BLOCKS, &blocks) < 0)
+	    required_number("SPEARKA_SNR_BLOCKS", MIN_BLOCKS, MAX_BLOCKS, &blocks) < 0 ||
+	    backend_setting("SPEARKA_SNR_HEAD_BACKEND", &head) < 0)
+		return -1;
+
+	command->push("--head-backend");
+	command->push(head);
+
+	if (add_cuda_number(command, "--head-device", "SPEARKA_SNR_HEAD_DEVICE", head, 0,
+			    MAX_DEVICE) < 0 ||
+	    add_cuda_number(command, "--head-memory-limit", "SPEARKA_SNR_HEAD_MEMORY_LIMIT", head, 1,
+			    MAX_HEAD_MEMORY_MIB) < 0)
 		return -1;
 
 	for (i = 0; i < blocks; i++) {

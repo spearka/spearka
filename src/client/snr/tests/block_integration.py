@@ -33,6 +33,7 @@ QFF1_MAGIC = 0x534E5231
 VERSION, CHAIN_VERSION, PREFIX_VERSION = 1, 2, 3
 HELLO, ATTENTION, MOE = 1, 2, 3
 RESPONSE = 0x80000000
+CPU, CUDA = 1, 2
 
 # Version 2 adds the block and the position, and version 3 keeps them.
 HEADERS = {VERSION: struct.Struct(">IIIIQ"), CHAIN_VERSION: struct.Struct(">IIIIQII"),
@@ -106,13 +107,13 @@ def combine(streams, scatter, block):
 		for stream, weight in zip(streams, scatter)]
 
 
-def capabilities(version, blocks, context):
-	"""Return the body of the hello answer of a CPU worker."""
+def capabilities(version, blocks, context, backend=CPU):
+	"""Return the body of the hello answer of a worker."""
 	if version == VERSION:
-		return struct.pack(">5I", 0x51424C30, 0, HIDDEN, 1, 1)
+		return struct.pack(">5I", 0x51424C30, 0, HIDDEN, 1, backend)
 	if version == CHAIN_VERSION:
-		return struct.pack(">5I", 0x51424C31, blocks, HIDDEN, 1, 1)
-	return struct.pack(">6I", 0x51424C32, blocks, HIDDEN, 1, 1, context)
+		return struct.pack(">5I", 0x51424C31, blocks, HIDDEN, 1, backend)
+	return struct.pack(">6I", 0x51424C32, blocks, HIDDEN, 1, backend, context)
 
 
 class Scenario:
@@ -433,6 +434,8 @@ def spoil(frame, fault):
 		frame[-1] = frame[-1][:4] + struct.pack(">I", 3) + frame[-1][8:]
 	elif fault == "context":
 		frame[-1] = frame[-1][:20] + struct.pack(">I", CONTEXT + 1)
+	elif fault == "cuda":
+		frame[-1] = frame[-1][:16] + struct.pack(">I", CUDA) + frame[-1][20:]
 	elif fault == "old worker":
 		header = HEADERS[VERSION]
 		frame = [MAGIC, VERSION, *frame[2:5], frame[-1]]
@@ -817,6 +820,31 @@ class Checker:
 		status, errors, _ = self.run_client(at_end=trailing)
 		self.check_refused("trailing", status, errors, "after the last answer")
 
+	def check_backend(self):
+		"""Check that a worker on another backend gets no activation, in all the versions."""
+		for scenario, options in ((self.block, self.block.options),
+					  (self.chain, self.chain.options),
+					  (prefix_scenario(4), self.prefix_options(4))):
+			for fault, expected, reason in (
+					("cuda", [], "runs on cuda, but cpu was requested"),
+					("cuda", ["--worker-backend", "cpu"], "runs on cuda, but cpu was requested"),
+					(None, ["--worker-backend", "cuda"], "runs on cpu, but cuda was requested")):
+				status, errors, requests = self.run_client(fault, 1, scenario=scenario,
+									   options=[*options, *expected])
+				self.check_refused("backend", status, errors, reason)
+				require(requests == scenario.requests[:1], "backend: an activation was sent")
+
+		status, errors, requests = self.run_client(
+			options=[*self.block.options, "--worker-backend", "gpu"])
+		self.check_refused("unknown backend", status, errors, "cpu or cuda")
+		require(not requests, "unknown backend: a request was sent")
+
+		status, errors, requests = self.run_client(
+			"cuda", 1, options=[*self.block.options, "--worker-backend", "cuda"])
+		require(status == 0 and " backend=cuda " in errors, f"cuda worker: {status}: {errors}")
+		self.check_requests(requests, self.block)
+		os.unlink(self.output)
+
 	def check_refused(self, name, status, errors, reason):
 		"""Check an ordinary error exit, for the right reason and without any file."""
 		require(status == 1, f"{name}: status {status}: {errors}")
@@ -892,6 +920,20 @@ class Checker:
 			require(result.returncode == 2, f"wrong prefix: {result.returncode}: {result.stderr}")
 			require(not os.path.exists(self.log), "wrong prefix: ssh was started")
 
+		# The mock worker always announces the CPU, whatever the remote command asks for.
+
+		result = self.run_wrapper(0, [*arguments, "--backend", "cuda", "--device", "1"])
+		require(result.returncode == 1 and "cuda was requested" in result.stderr,
+			f"other backend: {result.returncode}: {result.stderr}")
+		self.check_remote([WORKER, "--backend", "cuda", "--device", "1", "--shard", SHARD])
+		require(not os.listdir(self.results), "other backend: a file was published or left")
+
+		for wrong in (["--device", "0"], ["--backend", "cuda", "--device", "64"],
+			      ["--head-backend", "cpu"]):
+			result = self.run_wrapper(0, [*arguments, *wrong])
+			require(result.returncode == 2, f"{wrong}: {result.returncode}: {result.stderr}")
+			require(not os.path.exists(self.log), f"{wrong}: ssh was started")
+
 		# The report proves that the client itself succeeded.
 
 		result = self.run_wrapper(3, arguments)
@@ -940,7 +982,7 @@ def main():
 				      checker.check_chain, checker.check_chain_refusals,
 				      checker.check_prefix, checker.check_prefix_refusals,
 				      checker.check_all_blocks, checker.check_all_refusals,
-				      checker.check_wrapper, checker.check_qff1):
+				      checker.check_backend, checker.check_wrapper, checker.check_qff1):
 				check()
 				print(f"{check.__name__}: ok", flush=True)
 	except (OSError, ValueError, subprocess.SubprocessError) as error:

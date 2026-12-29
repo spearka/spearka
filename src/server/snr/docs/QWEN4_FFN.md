@@ -646,6 +646,49 @@ snr-block-server --blocks 40 --context 16 --memory-limit 1 \
     --shard /absolute/model-00003-of-00003.gguf < /dev/null
 ```
 
+### CUDA backend of the block worker
+
+**Status: never run. What follows comes from reading the sources, not from a GPU.** A worker built with
+`-DSNR_CUDA=ON` accepts `--backend cuda --device N`. It has no fallback, and announces its backend in the hello
+response, which the client [checks](../../../client/snr/README.md#greedy-generation-snr-generate-client).
+
+At revision `489b7443`:
+
+| Subject | Finding |
+|---|---|
+| Weights | F32, BF16 and Q8_0 products are supported |
+| Linear attention | `SSM_CONV` needs a number of channels that is a multiple of 128. `GATED_DELTA_NET` needs contiguous states and gates |
+| Index of the full attention | `LIGHTNING_INDEXER` needs heads of 128 values, and 4, 16, 32 or 64 of them. The model has 4 heads of 128 |
+| Full attention | `FLASH_ATTN_EXT` has kernels for heads of 256 values, those of the model |
+| Unsupported operation | Each stage asks the backend about every operation before it computes, and stops with an error |
+| Working memory | Each request allocates and frees its buffer on the device: bounded, but slow |
+| Memory check | `--memory-limit` applies, but **the worker does not compare its total with the free memory of the device** |
+| CUDA runtime error | GGML aborts the worker; the client sees the end of the stream |
+
+A small prefix is the first step, because the memory left on the shared REDS GPU cannot hold the model. At
+about 855 MiB of weights per block, 4 blocks need about 3.6 GiB, and contain the first full-attention block:
+
+```sh
+# on REDS, in a new build directory; 120 is the architecture of the RTX PRO 6000 Blackwell
+cmake -S src/server/snr -B build-snr-block-cuda -DCMAKE_BUILD_TYPE=Release \
+    -DGGML_SOURCE_DIR="$LLAMA/ggml" -DSNR_BLOCK=ON -DSNR_CUDA=ON \
+    -DCMAKE_CUDA_COMPILER=/usr/local/cuda-13.1/bin/nvcc -DCMAKE_CUDA_ARCHITECTURES=120
+cmake --build build-snr-block-cuda -j4 --target snr-block-server
+
+# read the exact total, without loading a weight, then the free memory
+build-snr-block-cuda/snr-block-server --blocks 4 --context 16 --memory-limit 1 \
+    --shard SHARD1 --shard SHARD2 --shard SHARD3 < /dev/null
+nvidia-smi --query-gpu=index,memory.free --format=csv
+```
+
+- Continue only if the total leaves a margin in the free memory, and stop no other process to make room.
+- Then run the [four blocks](../../../client/snr/README.md#first-four-blocks) from the laptop, with
+  `--backend cuda --device N --memory-limit MIB` added to `snr_ssh.py`, and compare with the reference
+  after block 3. The limit 0 of the CPU does not apply: record the differences first, then choose a limit.
+- If the values are wrong, `GGML_CUDA_DISABLE_GRAPHS=1` in the environment of the worker turns off the
+  recorded CUDA graphs, which separates them from the kernels.
+- A prefix that passes says nothing about the 36 other blocks, longer contexts or the QSA selection.
+
 ### Tests of the protocol and of the worker
 
 The protocol test uses fake stages: frames, order, state across tokens and blocks, version
@@ -923,6 +966,26 @@ means that no limit was given. With a limit, every row must also have the same i
   If it is not, the graph or the setup differs: do not raise the limit.
 - **An error below half the margin cannot change the index** of that row. This is what greedy
   decoding needs, but it is not a proof that the graph is right.
+
+### Logits of a projection on CUDA
+
+The client can compute `P mixed` on a
+[local GPU](../../../client/snr/README.md#projection-on-a-local-gpu). `mixed` still comes from the CPU,
+bit for bit. The product does not: the CUDA kernels round the input of a Q8_0 product, and add the terms,
+in another way. A limit of 0 is therefore not expected to hold.
+
+**Status: run on a laptop RTX 4060, within the limits below on the 16 fixture rows.** See the
+[recorded result](#observed-local-cuda-projection-2026-12-29).
+
+1. Run `compare_logits.py` without a limit, with the independent CPU reference first. Status 3 is then
+   normal. Check that the index of the largest logit is the same on all 16 rows, and record the errors.
+2. Choose `--max-abs` from these errors and from the smallest margin, then run it again with a
+   `--reason`. The smallest margin of the 16 recorded rows is 0.0531: below 0.0265, no index can
+   change.
+3. If the errors are larger than that, do not raise the limit. Run `snr_head_cuda`, then compare again
+   with `GGML_CUDA_DISABLE_GRAPHS=1`, which turns off the recorded CUDA graphs.
+
+A pass covers the projection on these rows only. It validates neither the CUDA worker nor a generated text.
 
 ## Greedy generation reference
 
@@ -1300,6 +1363,84 @@ Limits of this result:
 - This is not cryptographic confidentiality: the worker receives the activations in
   clear.
 
+## Observed local CUDA projection, 2026-12-29
+
+The output head ran on the laptop with its projection on the local GPU, on the 16 synthetic fixture rows
+and the real weights. **The logits are within the chosen limits of the original CPU ones, with the same
+largest logit in every row. They are not identical.** The procedure is in the
+[client README](../../../client/snr/README.md#projection-on-a-local-gpu).
+
+| Item | Value |
+|---|---|
+| Code | SPEARKA commit `2c8c39dc` with uncommitted changes; SHA-256 of `projection.cpp`: `601ea65cd4eb5d8e68d6ac10ad713f8cac1c378720c982b242d1ba1ef5dad844`, of `projection.h`: `a54b987c5dd831d8608bc8c20c788cd413f19adc0d1ecda6455d3c984e157ecd` |
+| Device | NVIDIA GeForce RTX 4060 Laptop GPU, compute capability 8.9, 7,807 MiB; 7,794 MiB free before the run, as noted by the operator |
+| Candidate | `snr-head-verify --backend cuda`, 2 CPU threads, exit status 0: norm, gate and mean on the CPU, product with the Q8_0 `output.weight` on the device |
+| Reference | The [original llama.cpp logits](#observed-local-output-head-and-logits-2026-12-29), computed on the CPU |
+| Artifacts | `build/snr-phase4-489b7443/cuda-head-prep-2c8c39dc` and `head-cuda-build` beside it, on the laptop only |
+
+Build, in two new directories. The existing CPU build of llama.cpp was kept:
+
+| Part | Configuration |
+|---|---|
+| GGML | llama.cpp pinned at revision `489b7443`, target `ggml-cuda` only, in `llama/build-cuda` |
+| Options | `Release`, `BUILD_SHARED_LIBS=ON`, `GGML_CUDA=ON`, `GGML_NATIVE=OFF`, `GGML_BACKEND_DL=OFF`, `CMAKE_CUDA_ARCHITECTURES=89`; `GGML_CUDA_GRAPHS` is `ON`, the default of that tree |
+| Compilers | CUDA 12.0.140 (`/usr/bin/nvcc`) with GCC 12.4.0 as its host compiler (`CMAKE_CUDA_HOST_COMPILER=/usr/bin/g++-12`); GCC 13.3.0 for C and C++ |
+| Client | `Release`, `SNR_TOKENIZER_ROOT` on the llama.cpp tree, `SNR_HEAD_CUDA_BUILD` on `llama/build-cuda` |
+| Libraries, from `ldd` | `libggml-base` and `libggml-cpu` from `llama/build`, only `libggml-cuda` from `llama/build-cuda` |
+
+Numerical result:
+
+- The output has 16 x 248,320 FP32 values, 15,892,480 bytes, and mode 0600. Its SHA-256 is
+  `5bae20367679b978cb95406b0b801a158f9264b40edf0639504756b540ab5271`; that of the reference is
+  `2dd93c62a17a3f15c4a3cdc880f3a83299ed9403e87bd76f6ff2c95fff974c63`.
+- `compare_logits.py` gave `WITHIN_LIMITS`:
+
+| Measure | Value | Limit |
+|---|---|---|
+| Largest absolute error | 5.7220459e-06 | 0.0265 |
+| Largest normalized (L2) error of a row | 2.31229942e-07 | 0.005 |
+| RMS error | 4.06826906e-07 | None |
+| Same largest logit | 16 rows of 16 | All |
+| Different values | 3,337,891 of 3,973,120 | None |
+
+The absolute limit is below half the smallest margin of the reference, 0.0531044006: within it, no greedy
+choice can change on these rows. The relative one is a budget of 0.5 % for each row.
+
+Tests:
+
+- CUDA build, on the device: `snr_head` and `snr_head_cuda`, 2/2 passed, 2.23 s, none skipped.
+- CPU build of the client: 6/6 passed (`snr_block_client`, `snr_generation`, `snr_generate_client`,
+  `snr_conversation`, `snr_check_generation`, `snr_head`).
+- SPEARKA itself: 3/3 passed (`shell_snr_launcher`, `client_test_model_io`, `client_test_snr_backend`). The
+  last one made 528 checks, on mocks.
+
+Time and memory, for one run of 16 rows:
+
+| | CPU projection | CUDA projection |
+|---|---|---|
+| Whole head, `total_ms` | 492.728 ms | 85.679 ms |
+| Device buffer | None | 541,345,792 bytes |
+
+- The ratio is 5.75. **It is that of the output head alone, not of a generation**, where the blocks
+  and the network dominate. Both times include the CPU part of the head and the output file, and exclude
+  the opening of the package and the copy of the weights to the device.
+- The CPU time is that of the earlier run recorded above, by another build. Each one is a single run.
+- The buffer holds the weights, one input row and one row of logits. It does not include the CUDA context or
+  the working memory of the kernels, which were not measured.
+
+Limits of this result:
+
+- **One 16-token sequence, one device and one toolkit.** It guarantees nothing for other inputs, for a row
+  with a smaller margin, or for another architecture.
+- **No text was generated with CUDA.** `snr-generate-client` was built with it, but not run on the device.
+- **Nothing is shown for CUDA on REDS.** The input rows come from the CPU worker. The
+  [CUDA worker](#cuda-backend-of-the-block-worker) has still not run. No service was stopped.
+- The reference is the original model on the CPU: it validates this product on these rows, not the other CUDA
+  kernels.
+- **This is not a security result.** The separate build only separates libraries. The logits are as sensitive
+  as the text, and the clearing of the device memory after the run was not examined. With a remote worker,
+  the activations are still sent in clear.
+
 ## Observed laptop–REDS greedy generation, 2026-12-29
 
 `snr-generate-client` generated text from two synthetic prompts, with the 40 main blocks split between
@@ -1398,4 +1539,36 @@ Limits of this result:
 - **It is not an independent oracle.** Both texts come from the same client and worker. The original model
   still has not run on this prompt, for the reason given above.
 - One raw prompt, without a chat template, cut by the limit of 12 tokens.
-- The chat of `--provider snr` came later: this run says nothing about it.
+- The chat of `--provider snr` came later: this run says nothing about it. See the next section.
+
+## Observed native SPEARKA chat, 2026-12-29
+
+The text-only chat of `--provider snr` answered two turns on the real model, with the chat template of the
+local GGUF package, the 40 main blocks and the REDS CPU worker. **The answers were not compared with the
+original model.**
+
+| Item | Value |
+|---|---|
+| Code | SPEARKA commit `2c8c39dcb6081b1ff9de56f5962b3ee25754a4d1` |
+| Unit | `spearka-snr-chat-2c8c39dc`, invocation `fe3b6e7dfd4642bbad51fd4d775c2a33`: result success, `ExecMainStatus` 0, exit code 0 |
+| Controller | Complete at 14:34:04; the session was then resumed |
+| Setup | Context 256, worker on the REDS CPU |
+| Log | 590 bytes, mode 0600, SHA-256 `67b359f6e8881d33551b1ca4b6f546a7debb300bcd1957446b88bb3ed1015306` |
+
+| | Turn 1 | Turn 2, with the history |
+|---|---|---|
+| Input tokens | 28 | 54 |
+| Output tokens | 8 | 8 |
+| Subject of the synthetic question | France | Switzerland |
+| Answer | Names Paris | Truncated |
+
+What this shows: the template of the real package renders a conversation, and the second turn carries the
+history of the first one through the whole path.
+
+Limits of this result:
+
+- **It is not an independent oracle**, for the reason given for the
+  [greedy generation](#observed-laptopreds-greedy-generation-2026-12-29).
+- Two short synthetic turns, on CPU. The second answer is incomplete, so it cannot be judged.
+- CUDA, a full context and the QSA selection were not exercised.
+- The worker receives the activations in clear.

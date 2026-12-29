@@ -39,6 +39,10 @@ constexpr size_t q8_bytes = 34;
 
 constexpr float eps = 0.25f;
 
+/* The SKIP_RETURN_CODE of the test on a device. */
+
+constexpr int skip_status = 77;
+
 static int failures;
 static std::string root;
 
@@ -406,6 +410,114 @@ static void test_refusals(void)
 	head.close();
 }
 
+/** @brief Checks the settings of the projection, without any device. */
+
+static void test_placement(void)
+{
+	static const char *const refused[][3] = {
+		{"gpu", NULL, NULL}, {NULL, "0", NULL}, {NULL, NULL, "1"}, {"cpu", "0", NULL},
+		{"cuda", "64", NULL}, {"cuda", "-1", NULL}, {"cuda", NULL, "0"},
+	};
+	snr::head::Placement placement;
+
+	check(!placement.parse(NULL, NULL, NULL) && !placement.cuda, "the default is not the CPU");
+	check(!placement.parse("cpu", NULL, NULL) && !placement.cuda, "parse cpu");
+	check(!placement.parse("cuda", "3", "700") && placement.cuda && placement.device == 3 &&
+	      placement.memory_limit == 700, "parse cuda");
+
+	for (const auto &values : refused) {
+		snr::head::Placement other;
+
+		check(other.parse(values[0], values[1], values[2]) == -1 && sp_err_is(&ValueError),
+		      "parse accepts a wrong setting");
+		sp_err_clear();
+	}
+}
+
+/** @brief Checks that a device that cannot be used is an error, not a reason to use the CPU. */
+
+static void test_device_refused(const snr::head::Placement &placement, const sp_exc_type *type,
+				const char *what)
+{
+	OutputHead head = {};
+
+	write_packages({});
+	check(!OutputHead::create(&head, head_path().c_str(), NULL), "create for a refused device");
+	check(head.place(placement) == -1 && sp_err_is(type), what);
+	sp_err_clear();
+	head.close();
+}
+
+/**
+ * @brief Compares the projection of a device with the product of the same mean stream.
+ *
+ * The device rounds the input of BF16 and Q8_0 products in its own way. The bound is a little more
+ * than half a step of Q8_0 on each value, which is larger than the rounding of BF16.
+ */
+
+static void test_device(ggml_type type, bool tied, unsigned device)
+{
+	const std::string what = std::string("cuda ") + ggml_type_name(type) + (tied ? " tied" : " untied");
+	const Weights w = write_packages({.type = type, .tied = tied});
+	const std::string client = client_path();
+	const char *const embedding = tied ? client.c_str() : NULL;
+	OutputHead cpu = {}, cuda = {};
+	floats x, mixed, cpu_mixed, logits, cpu_logits;
+	doubles want;
+	double largest, weights, bound;
+	size_t t, i, h;
+
+	if (OutputHead::create(&cpu, head_path().c_str(), embedding) < 0 ||
+	    OutputHead::create(&cuda, head_path().c_str(), embedding) < 0 ||
+	    cuda.place({.cuda = true, .device = device}) < 0) {
+		check(false, what + " create");
+		cpu.close();
+		cuda.close();
+		return;
+	}
+	check(cuda.device_bytes() > 0 && !cpu.device_bytes(), what + " place");
+
+	/* The backend records a graph that it sees again: the later rows use the recorded one. */
+
+	for (t = 0; t < 3 * T; t++) {
+		x = pattern(HS, 20 + t, 1.0f + static_cast<float>(t % T));
+		check(!cpu.run(x, 2, &cpu_mixed, &cpu_logits), what + " CPU run");
+		check(!cuda.run(x, 2, &mixed, &logits), what + " run");
+		check(mixed == cpu_mixed, what + ": the mean stream is not that of the CPU");
+		if (mixed.size() != H || logits.size() != V) {
+			check(false, what + ": wrong size");
+			break;
+		}
+
+		want = product(w.projection, doubles(mixed.begin(), mixed.end()));
+		largest = 0;
+		for (float value : mixed)
+			largest = std::max(largest, std::fabs(static_cast<double>(value)));
+		for (i = 0; i < V; i++) {
+			weights = 0;
+			for (h = 0; h < H; h++)
+				weights += std::fabs(static_cast<double>(w.projection[i * H + h]));
+			bound = 2e-5 * (1.0 + std::fabs(want[i]));
+			if (type != GGML_TYPE_F32)
+				bound += weights * largest / 250.0;
+			if (!(std::fabs(logits[i] - want[i]) <= bound)) {
+				fprintf(stderr, "%s[%zu]: got %.9g, expected %.9g within %.3g\n", what.c_str(),
+					i, static_cast<double>(logits[i]), want[i], bound);
+				check(false, what + " logits");
+			}
+		}
+	}
+
+	x[0] = NAN;
+	cpu_logits = logits;
+	check(cuda.run(x, 2, &mixed, &logits) == -1 && sp_err_is(&ValueError), what + " accepts a NaN");
+	sp_err_clear();
+	check(logits == cpu_logits, what + ": a refused run changes its output");
+
+	cpu.close();
+	cuda.close();
+}
+
 static std::string read_file(const std::string &path)
 {
 	std::ifstream file(path, std::ios::binary);
@@ -469,6 +581,15 @@ static void test_program(const std::string &program)
 	check(read_file(output) == want, "an existing output changed");
 	std::filesystem::remove(output, error);
 
+	check(!run_program(program, client + " --backend cpu", input, output), "program status with cpu");
+	check(read_file(output) == want, "an explicit cpu backend changes the output");
+	std::filesystem::remove(output, error);
+	check(run_program(program, client + " --device 0", input, output) == 1,
+	      "the program accepts a device for the CPU");
+	check(run_program(program, client + " --backend cuda --device 63", input, output) == 1,
+	      "the program accepts a missing device");
+	check(std::filesystem::is_empty(directory, error), "a refused backend leaves a file");
+
 	std::filesystem::resize_file(input, rows.size() * sizeof(float) - 4, error);
 	check(run_program(program, client, input, output) == 1, "the program accepts an incomplete row");
 
@@ -482,14 +603,72 @@ static void test_program(const std::string &program)
 	check(std::filesystem::is_empty(directory, error), "a failed run leaves a file");
 }
 
+/** @brief Tells whether the device exists, for a build with CUDA support. */
+
+static bool device_exists(unsigned device)
+{
+	OutputHead head = {};
+	bool missing = false;
+
+	write_packages({});
+	if (OutputHead::create(&head, head_path().c_str(), NULL) < 0)
+		check(false, "create for the search of a device");
+	else if (head.place({.cuda = true, .device = device}) < 0)
+		missing = strstr(sp_err_format(), "no CUDA device") != NULL;
+	sp_err_clear();
+	head.close();
+
+	return !missing;
+}
+
+/** @brief Runs the program on a device. Its values are those of test_device(). */
+
+static void test_device_program(const std::string &program, unsigned device)
+{
+	const std::string input = root + "/device-streams.f32";
+	const std::string output = root + "/device-logits.f32";
+	const floats x = pattern(HS, 20, 1.0f);
+	std::error_code error;
+
+	write_packages({.type = GGML_TYPE_Q8_0});
+	std::ofstream(input, std::ios::binary)
+		.write(reinterpret_cast<const char *>(x.data()),
+		       static_cast<std::streamsize>(x.size() * sizeof(float)));
+	check(!run_program(program, "--backend cuda --device " + std::to_string(device), input, output),
+	      "program status on a device");
+	check(read_file(output).size() == V * sizeof(float), "program output on a device");
+	std::filesystem::remove(output, error);
+}
+
+/** @brief Runs the checks that need a device. @return false if there is none. */
+
+static bool test_cuda(const std::string &program, unsigned device)
+{
+	if (!device_exists(device))
+		return false;
+
+	for (ggml_type type : {GGML_TYPE_F32, GGML_TYPE_BF16, GGML_TYPE_Q8_0}) {
+		test_device(type, false, device);
+		test_device(type, true, device);
+	}
+	test_device_refused({.cuda = true, .device = device, .memory_limit = 1}, &MemoryError,
+			    "place ignores the memory limit");
+	test_device_program(program, device);
+
+	return true;
+}
+
 SP_PROGRAM int main(int argc, char **argv)
 {
 	char directory[] = "/tmp/snr-head-test-XXXXXX";
 	std::error_code error;
+	snr::head::Placement placement;
+	bool skipped = false;
 
 	sp_init();
-	if (argc != 2) {
-		fprintf(stderr, "usage: snr-head-test SNR_HEAD_VERIFY\n");
+	if ((argc != 2 && argc != 4) || (argc == 4 && (strcmp(argv[2], "--cuda") ||
+						       placement.parse("cuda", argv[3], NULL) < 0))) {
+		fprintf(stderr, "usage: snr-head-test SNR_HEAD_VERIFY [--cuda DEVICE]\n");
 		return 1;
 	}
 	if (!mkdtemp(directory)) {
@@ -498,15 +677,25 @@ SP_PROGRAM int main(int argc, char **argv)
 	}
 	root = directory;
 
-	for (ggml_type type : {GGML_TYPE_F32, GGML_TYPE_BF16, GGML_TYPE_Q8_0}) {
-		test_values(type, false);
-		test_values(type, true);
+	if (placement.cuda) {
+		skipped = !test_cuda(argv[1], placement.device);
+	} else {
+		for (ggml_type type : {GGML_TYPE_F32, GGML_TYPE_BF16, GGML_TYPE_Q8_0}) {
+			test_values(type, false);
+			test_values(type, true);
+		}
+		test_refusals();
+		test_placement();
+		test_device_refused({.cuda = true, .device = snr::head::max_device}, &RuntimeError,
+				    "place accepts a missing device");
+		test_program(argv[1]);
 	}
-	test_refusals();
-	test_program(argv[1]);
 
 	std::filesystem::remove_all(root, error);
-	fprintf(stderr, "SNR head: %d failure(s)\n", failures);
+	fprintf(stderr, "SNR head: %d failure(s)%s\n", failures,
+		skipped ? ", SKIPPED: no such CUDA device" : "");
+	if (failures)
+		return 1;
 
-	return failures ? 1 : 0;
+	return skipped ? skip_status : 0;
 }

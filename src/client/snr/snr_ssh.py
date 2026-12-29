@@ -17,6 +17,7 @@ MAX_ROWS = 4096
 MAX_BLOCKS = 40
 MAX_CONTEXT = 4096
 MAX_PROMPT_BYTES = 65536
+MAX_DEVICE = 63
 
 
 def named_packages(options):
@@ -74,7 +75,22 @@ def has_generation_options(options):
 	return bool(generation_outputs(options)) or options.parse_special or options.chat or \
 	       any(value is not None for value in (options.prompt_file, options.client_package,
 						   options.head_package, options.sampling,
-						   options.max_new_tokens))
+						   options.max_new_tokens, options.head_backend,
+						   options.head_device, options.head_memory_limit))
+
+
+def check_devices(parser, options):
+	"""Check the devices of the worker and of the local head. Each one needs its cuda backend."""
+	if options.device is not None and options.backend != "cuda":
+		parser.error("--device needs --backend cuda")
+	if options.head_backend != "cuda" and \
+	   (options.head_device is not None or options.head_memory_limit is not None):
+		parser.error("--head-device and --head-memory-limit need --head-backend cuda")
+	for device in (options.device, options.head_device):
+		if device is not None and not 0 <= device <= MAX_DEVICE:
+			parser.error(f"a device is 0 to {MAX_DEVICE}")
+	if options.head_memory_limit is not None and options.head_memory_limit < 1:
+		parser.error("--head-memory-limit is a positive number of MiB")
 
 
 def check_generation(parser, options):
@@ -140,7 +156,10 @@ def parse_options():
 	parser.add_argument("--worker", required=True, help="absolute path on REDS")
 	parser.add_argument("--shard", action="append", required=True)
 	parser.add_argument("--backend", choices=("cpu", "cuda"),
-			    help="worker backend (default: cuda for ffn, cpu for the others)")
+			    help="worker backend (default: cuda for ffn, cpu for the others); in the "
+			    "block and generate modes, the client stops if the worker runs on another one")
+	parser.add_argument("--device", type=int, metavar="N",
+			    help="CUDA device of the worker, with the cuda backend (default: 0)")
 	parser.add_argument("--rounds", type=int, help="ffn: synthetic requests (default: 20)")
 	parser.add_argument("--verify", action="store_true", help="ffn only")
 	parser.add_argument("--hc-package", metavar="FILE", action="append",
@@ -171,6 +190,13 @@ def parse_options():
 			    help="generate: local tokenizer and embedding; never sent")
 	parser.add_argument("--head-package", metavar="FILE",
 			    help="generate: local output head; never sent")
+	parser.add_argument("--head-backend", choices=("cpu", "cuda"),
+			    help="generate: where this machine computes the output projection "
+			    "(default: cpu)")
+	parser.add_argument("--head-device", type=int, metavar="N",
+			    help="generate: local CUDA device of the output projection (default: 0)")
+	parser.add_argument("--head-memory-limit", type=int, metavar="MIB",
+			    help="generate: the client refuses to use more memory on its device")
 	parser.add_argument("--sampling", choices=("greedy",), help="generate: the only mode")
 	parser.add_argument("--max-new-tokens", type=int, help="generate: largest number of new tokens")
 	parser.add_argument("--parse-special", action="store_true",
@@ -205,6 +231,7 @@ def parse_options():
 
 	if options.backend is None:
 		options.backend = "cuda" if options.mode == "ffn" else "cpu"
+	check_devices(parser, options)
 	if options.input_f32 is not None:
 		if options.rounds is not None:
 			parser.error("--rounds is incompatible with --input-f32")
@@ -253,9 +280,25 @@ def relay(options, worker, client):
 					child.wait()
 
 
+def worker_backend(options):
+	"""Return the options that select the backend and the device of the worker."""
+	device = [] if options.device is None else ["--device", str(options.device)]
+	return ["--backend", options.backend, *device]
+
+
+def head_backend(options):
+	"""Return the client options of the output projection. The client uses the CPU without them."""
+	selected = [] if options.head_backend is None else ["--head-backend", options.head_backend]
+	for name, value in (("--head-device", options.head_device),
+			    ("--head-memory-limit", options.head_memory_limit)):
+		if value is not None:
+			selected += [name, str(value)]
+	return selected
+
+
 def run_ffn(options):
 	"""Run the QFF1 pair; the client writes its own output."""
-	worker = [options.worker, "--stdio", "--backend", options.backend]
+	worker = [options.worker, "--stdio", *worker_backend(options)]
 	for path in options.shard:
 		worker.extend(("--shard", path))
 	client = [options.client, "--stdio"]
@@ -305,8 +348,8 @@ def relay_and_publish(options, worker, client, outputs):
 
 def run_snbk(options):
 	"""Run the block client or the generation client with the block worker."""
-	worker = [options.worker, "--backend", options.backend]
-	client = [options.client, "--stdio"]
+	worker = [options.worker, *worker_backend(options)]
+	client = [options.client, "--stdio", "--worker-backend", options.backend]
 	if options.mode == "generate":
 		outputs = generation_outputs(options)
 		worker.extend(("--blocks", str(options.blocks), "--context", str(options.context)))
@@ -314,7 +357,7 @@ def run_snbk(options):
 			       "--max-new-tokens", str(options.max_new_tokens),
 			       "--context", str(options.context),
 			       "--client-package", options.client_package,
-			       "--head-package", options.head_package))
+			       "--head-package", options.head_package, *head_backend(options)))
 		if options.parse_special:
 			client.append("--parse-special")
 		if options.chat:

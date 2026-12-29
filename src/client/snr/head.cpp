@@ -264,8 +264,19 @@ int OutputHead::create(OutputHead *self, const char *path, const char *embedding
 	return self->tied ? self->bind_embedding(embedding) : 0;
 }
 
+int OutputHead::place(const Placement &placement)
+{
+	return placement.cuda ? CudaProjection::create(&device, projection, placement) : 0;
+}
+
+size_t OutputHead::device_bytes(void) const
+{
+	return device.bytes();
+}
+
 void OutputHead::close(void)
 {
+	device.close();
 	package_close(&package);
 	package_close(&embedding);
 
@@ -326,17 +337,21 @@ static bool head_finite(const std::vector<float> &values)
 	return true;
 }
 
-/** @brief Computes the graph of one row. The context holds every tensor. */
+/**
+ * @brief Computes the graph of one row. The context holds every tensor.
+ * @param device  The projection if it is on a device. The graph then ends with the mean stream.
+ */
 
-static int head_compute(const OutputHead *self, ggml_context *ctx, const std::vector<float> &x,
-			int threads, std::vector<float> *mixed, std::vector<float> *logits)
+static int head_compute(const OutputHead *self, const CudaProjection &device, ggml_context *ctx,
+			const std::vector<float> &x, int threads, std::vector<float> *mixed,
+			std::vector<float> *logits)
 {
 	ggml_tensor *input;
 	ggml_cgraph *graph;
 	ggml_cplan plan;
 	HeadTensors out;
 	std::vector<uint8_t> work;
-	std::vector<float> values;
+	std::vector<float> mean, values;
 	const float *data;
 
 	input = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, self->hidden, self->streams, 1);
@@ -344,7 +359,7 @@ static int head_compute(const OutputHead *self, ggml_context *ctx, const std::ve
 
 	out = self->build(ctx, input);
 	graph = ggml_new_graph(ctx);
-	ggml_build_forward_expand(graph, out.logits);
+	ggml_build_forward_expand(graph, device.active() ? out.mixed : out.logits);
 
 	plan = ggml_graph_plan(graph, threads, NULL);
 	work.resize(plan.work_size);
@@ -352,15 +367,25 @@ static int head_compute(const OutputHead *self, ggml_context *ctx, const std::ve
 	if (ggml_graph_compute(graph, &plan) != GGML_STATUS_SUCCESS)
 		return SP_RAISE_INT(&RuntimeError, "head graph computation failed");
 
-	data = static_cast<const float *>(out.logits->data);
-	values.assign(data, data + ggml_nelements(out.logits));
+	data = static_cast<const float *>(out.mixed->data);
+	mean.assign(data, data + ggml_nelements(out.mixed));
+
+	if (device.active()) {
+		/* The device kernels are built for finite values: they may hide a NaN. */
+
+		if (!head_finite(mean))
+			return SP_RAISE_INT(&ValueError, "non-finite mean stream");
+		if (device.run(mean, &values) < 0)
+			return -1;
+	} else {
+		data = static_cast<const float *>(out.logits->data);
+		values.assign(data, data + ggml_nelements(out.logits));
+	}
 	if (!head_finite(values))
 		return SP_RAISE_INT(&ValueError, "non-finite logits");
 
-	if (mixed) {
-		data = static_cast<const float *>(out.mixed->data);
-		mixed->assign(data, data + ggml_nelements(out.mixed));
-	}
+	if (mixed)
+		mixed->swap(mean);
 	logits->swap(values);
 
 	return 0;
@@ -392,7 +417,7 @@ int OutputHead::run(const std::vector<float> &x, int threads, std::vector<float>
 	if (!ctx)
 		return SP_RAISE_INT(&RuntimeError, "cannot allocate the head graph");
 
-	rc = head_compute(this, ctx, x, threads, mixed, logits);
+	rc = head_compute(this, device, ctx, x, threads, mixed, logits);
 	ggml_free(ctx);
 
 	return rc;

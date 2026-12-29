@@ -79,9 +79,10 @@ export SPEARKA_STATE_DIR="${XDG_STATE_HOME:-$HOME/.local/state}/spearka"
 
 # ===================  Experimental: the SNR backend  ==================
 # Used only by `spearka-chat --provider snr`, a text-only chat, and by
-# `spearka-chat eval snr-turn`, never by the default session. Every line is
-# needed, and none has a default; see doc/source/model/backends.rst. The worker
-# receives activations in clear: synthetic prompts only.
+# `spearka-chat eval snr-turn`, never by the default session. Every line of the
+# first group is needed, and none has a default; see
+# doc/source/model/backends.rst. The worker receives activations in clear:
+# synthetic prompts only.
 #export SPEARKA_SNR_HOST=user@host
 #export SPEARKA_SNR_WORKER=/absolute/remote/snr-block-server
 #export SPEARKA_SNR_SHARDS=/remote/model-1.gguf:/remote/model-2.gguf
@@ -95,6 +96,14 @@ export SPEARKA_STATE_DIR="${XDG_STATE_HOME:-$HOME/.local/state}/spearka"
 #export SPEARKA_SNR_CONTEXT=64
 #export SPEARKA_SNR_MAX_NEW_TOKENS=12
 #export SPEARKA_SNR_SAMPLING=greedy
+# Optional: cpu (the default) or cuda, for the worker and for the output
+# projection of this machine. There is no fallback from cuda to cpu.
+#export SPEARKA_SNR_BACKEND=cpu
+#export SPEARKA_SNR_HEAD_BACKEND=cpu
+# With cuda only: the device of each one (default 0), and MiB on the local one.
+#export SPEARKA_SNR_DEVICE=0
+#export SPEARKA_SNR_HEAD_DEVICE=0
+#export SPEARKA_SNR_HEAD_MEMORY_LIMIT=1024
 
 # =================  Container: what a docker session may do  ================
 # SPEARKA confines nothing itself: Docker confines the session and every

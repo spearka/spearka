@@ -34,6 +34,11 @@ struct ClientOptions {
 	block::Packages packages;
 	const char *client = NULL;
 	const char *head = NULL;
+	const char *worker_backend = NULL;
+	const char *head_backend = NULL;
+	const char *head_device = NULL;
+	const char *head_memory_limit = NULL;
+	head::Placement placement;
 	bool stdio = false;
 	bool chat = false;		/* The prompt file is a conversation, not a raw text. */
 };
@@ -47,6 +52,7 @@ class SplitEngine final : public generation::Engine
 	head::OutputHead output = {};
 	std::optional<block::BlockClient> client;
 	block::Mode mode;
+	const char *worker_backend = NULL;
 	uint32_t backend = 0;
 	bool chat = false;
 
@@ -58,6 +64,7 @@ public:
 	 * @return 0, or -1 with pending error.
 	 * @exception ValueError if a package is invalid, or not of the same model as the others.
 	 * @exception OSError if a package cannot be opened.
+	 * @exception RuntimeError, MemoryError if the output projection cannot run on its device.
 	 */
 
 	int create(const ClientOptions &opts);
@@ -115,15 +122,16 @@ int SplitEngine::create(const ClientOptions &opts)
 	mode = {block::prefix_version, static_cast<uint32_t>(opts.packages.hc.size()),
 		opts.run.context};
 	chat = opts.chat;
+	worker_backend = opts.worker_backend;
 
 	/* Without an embedding, the head refuses a model with a tied output. */
 
 	if (text::TextModel::create(&vocabulary, opts.client) < 0 ||
 	    runner.create(opts.packages) < 0 ||
-	    head::OutputHead::create(&output, opts.head, NULL) < 0)
+	    head::OutputHead::create(&output, opts.head, NULL) < 0 || check_model() < 0)
 		return -1;
 
-	return check_model();
+	return output.place(opts.placement);
 }
 
 void SplitEngine::connect(int in, int out)
@@ -142,7 +150,9 @@ void SplitEngine::report(void)
 {
 	runner.report();
 	fprintf(stderr, "SNBK backend=%s sent_bytes=%" PRIu64 " received_bytes=%" PRIu64 "\n",
-		backend == block::backend_cuda ? "cuda" : "cpu", client->sent, client->received);
+		block::backend_name(backend), client->sent, client->received);
+	fprintf(stderr, "SNR head backend=%s device_bytes=%zu\n", output.device_bytes() ? "cuda" : "cpu",
+		output.device_bytes());
 }
 
 int SplitEngine::tokenize(const std::string &text, bool parse_special,
@@ -156,7 +166,7 @@ int SplitEngine::tokenize(const std::string &text, bool parse_special,
 
 int SplitEngine::begin(void)
 {
-	return client->hello(block::setup_seconds, &backend);
+	return block::hello_backend(&*client, worker_backend, &backend);
 }
 
 int SplitEngine::step(int32_t token, uint32_t position, floats *logits)
@@ -221,6 +231,14 @@ static int client_options(int argc, char **argv, ClientOptions *opts)
 			value = &opts->client;
 		else if (!strcmp(argv[i], "--head-package"))
 			value = &opts->head;
+		else if (!strcmp(argv[i], "--worker-backend"))
+			value = &opts->worker_backend;
+		else if (!strcmp(argv[i], "--head-backend"))
+			value = &opts->head_backend;
+		else if (!strcmp(argv[i], "--head-device"))
+			value = &opts->head_device;
+		else if (!strcmp(argv[i], "--head-memory-limit"))
+			value = &opts->head_memory_limit;
 		else
 			return SP_RAISE_INT(&ValueError, "invalid client option");
 
@@ -238,6 +256,8 @@ static int client_options(int argc, char **argv, ClientOptions *opts)
 				    "one --hc-package for each block are required");
 	if (opts->chat && opts->run.parse_special)
 		return SP_RAISE_INT(&ValueError, "--chat and --parse-special are incompatible");
+	if (opts->placement.parse(opts->head_backend, opts->head_device, opts->head_memory_limit) < 0)
+		return -1;
 
 	return opts->run.check();
 }
@@ -279,8 +299,11 @@ SP_PROGRAM int main(int argc, char **argv)
 	if (argc == 2 && !strcmp(argv[1], "--help")) {
 		printf("snr-generate-client --stdio --client-package FILE --ple-package FILE "
 		       "--head-package FILE\n    --hc-package FILE (once for each main block, in order)\n"
-		       "    [--chat] %s\n"
-		       "--chat: the prompt file is a JSON conversation, for the chat template of the model\n",
+		       "    [--chat] [--worker-backend cpu|cuda]\n"
+		       "    [--head-backend cpu|cuda [--head-device N] [--head-memory-limit MIB]] %s\n"
+		       "--chat: the prompt file is a JSON conversation, for the chat template of the model\n"
+		       "--worker-backend: the client stops if the worker runs on another one (default: cpu)\n"
+		       "--head-backend cuda: the output projection runs on a local device (default: cpu)\n",
 		       snr::generation::usage);
 		return 0;
 	}

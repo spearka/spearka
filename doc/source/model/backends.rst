@@ -483,9 +483,10 @@ counts and the stop reason, but no text.
 Configuration
 =============
 
-There is no default for a machine, a path or a limit. Set these variables in
-``~/.config/spearka/local.conf``, with ``export``. A missing or invalid one stops
-the command with its name, before any connection.
+There is no default for a machine or a package, nor for the memory of the worker
+and the size of a run. Set these variables in ``~/.config/spearka/local.conf``,
+with ``export``. A missing or invalid one stops the command with its name, before
+any connection.
 
 .. list-table::
    :header-rows: 1
@@ -525,8 +526,46 @@ the command with its name, before any connection.
      - seconds allowed for one run (default 3600)
    * - ``SPEARKA_SNR_TRANSPORT``
      - another ``snr_ssh.py`` than the one of this checkout
+   * - ``SPEARKA_SNR_BACKEND``
+     - ``cpu`` (default) or ``cuda``, for the worker
+   * - ``SPEARKA_SNR_DEVICE``
+     - CUDA device of the worker, 0 to 63 (default 0)
+   * - ``SPEARKA_SNR_HEAD_BACKEND``
+     - ``cpu`` (default) or ``cuda``, for the output projection on this machine
+   * - ``SPEARKA_SNR_HEAD_DEVICE``
+     - local CUDA device, 0 to 63 (default 0)
+   * - ``SPEARKA_SNR_HEAD_MEMORY_LIMIT``
+     - MiB the output projection may use on the local device (default: only the
+       free memory limits it)
 
 Local paths are absolute. The backend also needs ``python3`` and ``ssh``.
+
+CUDA
+====
+
+The worker and the local output head select their backend separately. Both use
+the CPU by default.
+
+- **There is no fallback.** If a program was built without CUDA, or if the device
+  or its memory is missing, the turn fails with the reason.
+- The client compares the backend that the worker announces with
+  ``SPEARKA_SNR_BACKEND``. If they differ, it stops before it sends any
+  activation.
+- A device or a memory limit without ``cuda`` is refused.
+- With ``SPEARKA_SNR_HEAD_BACKEND=cuda``, only the output projection runs on the
+  local device. The tokenizer, the embedding, the hyper-connections, the PLE and
+  the choice of the token stay on the CPU. ``snr-generate-client`` must be built
+  for it: see ``src/client/snr/README.md``.
+- CUDA rounds differently from the CPU, so two logits that are very close may give
+  another token.
+
+.. warning::
+
+   No text has been generated with CUDA, on either side, and the CUDA worker has
+   never run. Only the local output projection was checked with the real weights:
+   one test of 16 tokens on a laptop RTX 4060, within the chosen limits of the CPU
+   logits but not identical to them. See ``src/server/snr/docs/QWEN4_FFN.md``. Keep
+   ``cpu`` for a result that must be compared with the recorded ones.
 
 A complete run
 ==============
@@ -582,7 +621,6 @@ A request the backend cannot honour is refused with the reason:
 - **Streaming.** The text arrives in one piece, at the end.
 - **Other sampling.** ``SPEARKA_TEMP`` and ``SPEARKA_THINKING`` have no effect.
 - **``--model``.** The packages decide which model runs.
-- **CUDA.** The worker always runs on its CPU.
 
 A run cut by ``SPEARKA_SNR_MAX_NEW_TOKENS`` or by the context ends as
 ``max_tokens``. Nothing is retried. Each run loads the weights on the worker again.

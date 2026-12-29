@@ -96,13 +96,42 @@ if(SNR_TOKENIZER_ROOT)
   target_link_libraries(snr-ple-verify PRIVATE snr_ple)
 
   # The output head, on the same GGML.
-  add_library(snrhead STATIC EXCLUDE_FROM_ALL head.cpp)
+  add_library(snrhead STATIC EXCLUDE_FROM_ALL head.cpp projection.cpp)
   target_compile_features(snrhead PUBLIC cxx_std_20)
   target_compile_options(snrhead PRIVATE -Wall -Wextra)
   target_include_directories(snrhead PUBLIC
     "${CMAKE_CURRENT_LIST_DIR}/../../include" "${SNR_TOKENIZER_ROOT}/ggml/include")
   target_link_libraries(snrhead PUBLIC snrffnprotocol ${SNR_TOKENIZER_GGML_CPU_LIBRARY}
     ${SNR_TOKENIZER_GGML_LIBRARY})
+
+  # Only libggml-cuda comes from this other build of the same sources. All the CPU operations keep
+  # the libraries of SNR_TOKENIZER_ROOT/build, whose directory is first in the BUILD_RPATH below.
+  set(SNR_HEAD_CUDA_BUILD "" CACHE PATH "Optional second build of SNR_TOKENIZER_ROOT, with GGML_CUDA=ON, for the output head")
+  if(SNR_HEAD_CUDA_BUILD)
+    get_filename_component(SNR_HEAD_CUDA_REAL "${SNR_HEAD_CUDA_BUILD}" REALPATH)
+    get_filename_component(SNR_HEAD_CPU_REAL "${SNR_TOKENIZER_ROOT}/build" REALPATH)
+    get_filename_component(SNR_HEAD_SOURCE_REAL "${SNR_TOKENIZER_ROOT}" REALPATH)
+    if(SNR_HEAD_CUDA_REAL STREQUAL SNR_HEAD_CPU_REAL)
+      message(FATAL_ERROR "SNR_HEAD_CUDA_BUILD must not be the CPU build of SNR_TOKENIZER_ROOT")
+    endif()
+    if(NOT EXISTS "${SNR_HEAD_CUDA_REAL}/CMakeCache.txt")
+      message(FATAL_ERROR "SNR_HEAD_CUDA_BUILD is not a CMake build directory")
+    endif()
+    file(STRINGS "${SNR_HEAD_CUDA_REAL}/CMakeCache.txt" SNR_HEAD_CUDA_SOURCE
+      REGEX "^CMAKE_HOME_DIRECTORY:")
+    string(REGEX REPLACE "^[^=]*=" "" SNR_HEAD_CUDA_SOURCE "${SNR_HEAD_CUDA_SOURCE}")
+    get_filename_component(SNR_HEAD_CUDA_SOURCE "${SNR_HEAD_CUDA_SOURCE}" REALPATH)
+    if(NOT SNR_HEAD_CUDA_SOURCE STREQUAL SNR_HEAD_SOURCE_REAL)
+      message(FATAL_ERROR "SNR_HEAD_CUDA_BUILD is a build of ${SNR_HEAD_CUDA_SOURCE}, not of SNR_TOKENIZER_ROOT")
+    endif()
+
+
+    # Search again at each configuration, so that another build directory is not ignored.
+    unset(SNR_HEAD_CUDA_LIBRARY CACHE)
+    find_library(SNR_HEAD_CUDA_LIBRARY NAMES ggml-cuda PATHS "${SNR_HEAD_CUDA_REAL}/bin" NO_DEFAULT_PATH REQUIRED)
+    target_compile_definitions(snrhead PRIVATE SNR_HEAD_CUDA=1)
+    target_link_libraries(snrhead PUBLIC ${SNR_HEAD_CUDA_LIBRARY})
+  endif()
 
   add_executable(snr-head-verify EXCLUDE_FROM_ALL head_verify.cpp)
   target_compile_options(snr-head-verify PRIVATE -Wall -Wextra)
@@ -198,5 +227,11 @@ if(SNR_TOKENIZER_ROOT)
     add_dependencies(snr-head-test snr-head-verify)
     add_test(NAME snr_head COMMAND snr-head-test "$<TARGET_FILE:snr-head-verify>")
     set_tests_properties(snr_head PROPERTIES TIMEOUT 60)
+    if(SNR_HEAD_CUDA_BUILD)
+      set(SNR_HEAD_TEST_DEVICE 0 CACHE STRING "CUDA device of the snr_head_cuda test")
+      add_test(NAME snr_head_cuda COMMAND snr-head-test "$<TARGET_FILE:snr-head-verify>"
+        --cuda "${SNR_HEAD_TEST_DEVICE}")
+      set_tests_properties(snr_head_cuda PROPERTIES TIMEOUT 120 SKIP_RETURN_CODE 77 RUN_SERIAL TRUE)
+    endif()
   endif()
 endif()

@@ -5,6 +5,7 @@
 #ifndef SNR_HEAD_H
 #define SNR_HEAD_H
 
+#include <client/snr/projection.h>
 #include <common/sp_core.h>
 
 #include <ggml.h>
@@ -42,7 +43,8 @@ struct HeadTensors {
  * @brief Final hyper-connection mixer and output projection.
  *
  * The mixer is the output norm: the model has no other one. The projection is output.weight, or
- * the token embedding if the model ties them. The weights stay in the mapped files.
+ * the token embedding if the model ties them. The weights stay in the mapped files, and all the
+ * operations run on the CPU, unless place() copies the projection to a device.
  */
 
 class OutputHead
@@ -53,6 +55,7 @@ class OutputHead
 	ggml_tensor *down;
 	ggml_tensor *up;
 	ggml_tensor *projection;
+	CudaProjection device;
 	float eps;
 
 	int load_metadata(void);
@@ -83,7 +86,24 @@ public:
 
 	static int create(OutputHead *self, const char *path, const char *embedding);
 
-	/** @brief Releases the mappings and the memory owned by GGML. */
+	/**
+	 * @brief Selects where run() computes the projection. Call it once, after create().
+	 *
+	 * On a CUDA device, run() still computes the mean stream on the CPU, with the same operations.
+	 * The logits then differ slightly from those of the CPU. An error never selects the CPU.
+	 *
+	 * @param placement  The CPU, which changes nothing, or a device.
+	 * @return 0 on success, -1 with pending error.
+	 * @exception RuntimeError, MemoryError as CudaProjection::create().
+	 */
+
+	int place(const Placement &placement);
+
+	/** @brief Gives the size of the device buffer, 0 if the projection runs on the CPU. */
+
+	size_t device_bytes(void) const;
+
+	/** @brief Releases the device, the mappings and the memory owned by GGML. */
 
 	void close(void);
 

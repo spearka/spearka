@@ -60,6 +60,24 @@ double now_ms(void);
 
 int claim_stdout(void);
 
+/** @brief Gives the name of a worker backend. */
+
+const char *backend_name(uint32_t backend);
+
+/**
+ * @brief Opens the exchange and checks that the worker runs on the expected backend.
+ *
+ * No activation is sent before this check.
+ *
+ * @param expected  "cpu", "cuda", or NULL for the CPU.
+ * @param backend   Receives the backend that the worker announces.
+ * @return 0, or -1 with pending error.
+ * @exception ValueError if the name is invalid, or if the worker announces the other backend.
+ * @exception OSError if the transport fails.
+ */
+
+int hello_backend(BlockClient *client, const char *expected, uint32_t *backend);
+
 /** @brief The local half of one block, with the duration of each step. */
 
 class BlockRunner

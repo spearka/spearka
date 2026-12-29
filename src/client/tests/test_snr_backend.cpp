@@ -153,6 +153,11 @@ static void configure(void)
 	sp_env_set("SPEARKA_SNR_CONTEXT", "64");
 	sp_env_set("SPEARKA_SNR_MAX_NEW_TOKENS", "12");
 	sp_env_set("SPEARKA_SNR_SAMPLING", "greedy");
+	sp_env_unset("SPEARKA_SNR_BACKEND");
+	sp_env_unset("SPEARKA_SNR_DEVICE");
+	sp_env_unset("SPEARKA_SNR_HEAD_BACKEND");
+	sp_env_unset("SPEARKA_SNR_HEAD_DEVICE");
+	sp_env_unset("SPEARKA_SNR_HEAD_MEMORY_LIMIT");
 	sp_env_unset("SPEARKA_SNR_TIMEOUT");
 	sp_env_unset("SPEARKA_SNR_TRANSPORT");
 	sp_env_unset("SNR_TEST_MODE");
@@ -335,6 +340,14 @@ static void test_configuration(void)
 	refuse_setting("SPEARKA_SNR_CONTEXT", "4097");
 	refuse_setting("SPEARKA_SNR_MAX_NEW_TOKENS", "many");
 	refuse_setting("SPEARKA_SNR_TIMEOUT", "0");
+	refuse_setting("SPEARKA_SNR_BACKEND", "gpu");
+	refuse_setting("SPEARKA_SNR_HEAD_BACKEND", "auto");
+
+	/* With the CPU, the default, these settings would have no effect. */
+
+	refuse_setting("SPEARKA_SNR_DEVICE", "0");
+	refuse_setting("SPEARKA_SNR_HEAD_DEVICE", "0");
+	refuse_setting("SPEARKA_SNR_HEAD_MEMORY_LIMIT", "1024");
 
 	/* One block more than there are packages. */
 
@@ -392,7 +405,50 @@ static void test_turn(void)
 	SP_EXPECT(has_line("client.args", in_root("1.gguf")));
 	SP_EXPECT(!has_line("client.args", "--output-tokens"));
 	SP_EXPECT(!has_line("client.args", "--output-logits"));
+	SP_EXPECT(has_line("client.args", "--head-backend"));
+	SP_EXPECT(!has_line("client.args", "cuda"));
+	SP_EXPECT(!has_line("client.args", "--head-device"));
+	SP_EXPECT(!has_line("client.args", "--head-memory-limit"));
 	expect_clean();
+}
+
+/**
+ * @brief The worker and the local head take their backend from separate settings.
+ */
+
+static void test_backends(void)
+{
+	ModelTurn *turn;
+
+	configure();
+	sp_env_set("SPEARKA_SNR_HEAD_BACKEND", "cuda");
+	sp_env_set("SPEARKA_SNR_HEAD_DEVICE", "1");
+	sp_env_set("SPEARKA_SNR_HEAD_MEMORY_LIMIT", "1536");
+	turn = turn_on(PROMPT);
+	SP_EXPECT_STR(turn ? turn->error : "pending", NULL);
+	SP_EXPECT(sp_contains(text_of("client.args"), "--worker-backend\ncpu\n"));
+	SP_EXPECT(sp_contains(text_of("client.args"),
+			      "--head-backend\ncuda\n--head-device\n1\n--head-memory-limit\n1536\n"));
+	SP_EXPECT(sp_contains(text_of("ssh.args"), "--backend cpu --blocks 2"));
+	SP_EXPECT(!sp_contains(text_of("ssh.args"), "cuda"));
+
+	configure();
+	sp_env_set("SPEARKA_SNR_BACKEND", "cuda");
+	sp_env_set("SPEARKA_SNR_DEVICE", "2");
+	turn = turn_on(PROMPT);
+	SP_EXPECT_STR(turn ? turn->error : "pending", NULL);
+	SP_EXPECT(sp_contains(text_of("client.args"), "--worker-backend\ncuda\n"));
+	SP_EXPECT(sp_contains(text_of("client.args"), "--head-backend\ncpu\n"));
+	SP_EXPECT(sp_contains(text_of("ssh.args"), "--backend cuda --device 2 --blocks 2"));
+	expect_clean();
+
+	/* The backend is right here: only the number is refused. */
+
+	sp_env_set("SPEARKA_SNR_DEVICE", "64");
+	SP_EXPECT(selected() == NULL);
+	SP_EXPECT(sp_contains(sp_err_msg(), "SPEARKA_SNR_DEVICE must be 0 to 63"));
+	sp_err_clear();
+	configure();
 }
 
 /**
@@ -1069,6 +1125,7 @@ int main(void)
 	SP_RUN(test_selection);
 	SP_RUN(test_configuration);
 	SP_RUN(test_turn);
+	SP_RUN(test_backends);
 	SP_RUN(test_stop_reasons);
 	SP_RUN(test_failures);
 	SP_RUN(test_unsupported);
