@@ -1883,3 +1883,30 @@ passed 2/2 on the isolated CPU build. No numeric CUDA qualification is implied
 by these tests or by the existence of this option: a successful mixed-device
 reference run and separate comparisons with the original CPU and SNR CUDA
 captures are still required, and mixed placement may differ from the worker.
+
+### CPU regression of the calibration executable, 2026-12-30
+
+The exact calibration executable from commit `2f24ea2e` (SHA-256
+`c078b1fcf6a02483092937b009b1875151dbb21002fb975fa7ae9551f163a7b8`)
+was transferred alone to a private REDS directory. It was linked at runtime
+against the installed original llama.cpp libraries at the same pinned revision,
+not the earlier archived CPU binaries. The GPU had only 1209 MiB free, so the
+CPU regression was run with `CUDA_VISIBLE_DEVICES=` and two threads using
+the already present six-row synthetic embedding fixture. No prompt or token
+IDs were transferred. Unit invocation `b89aa20f5ebb4264a2c2b037eec4cefd`
+ended successfully (exit 0); the capture was l_last-0, 6 x 4 x 2048 FP32,
+196608 bytes, mode 0600, SHA-256
+`70f7854f809dba5038c9bab8d7cd78ed24b2d436b946f18347a7a48ba40dcbdf`.
+
+| Metrics-only comparison | Maximum absolute error | RMS | Normalized L2 | Worst stream |
+|---|---:|---:|---:|---:|
+| Installed-runtime original CPU vs archived original CPU | 1.1920929e-07 | 4.65005236e-09 | 7.89723256e-08 | 2.10639677e-07 |
+| Earlier SNR CUDA block 0 vs installed-runtime original CPU | 0.00368583202 | 9.45029545e-05 | 0.00160495356 | 0.00304389669 |
+
+The two original CPU captures are not bit-identical: the libraries and build
+options differ (including GGML_NATIVE, AVX, FMA and CUDA). The measured CPU
+difference is on the scale of FP32 rounding, but its exact cause is not
+isolated. The earlier SNR CUDA difference is much larger. Both comparisons
+were metrics-only (compare_block exit 3); neither is a numerical qualification
+against a predeclared tolerance. The mixed-device CUDA oracle remains unrun.
+No inference service was stopped or altered.
