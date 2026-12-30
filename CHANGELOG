@@ -1,3 +1,9 @@
+Unreleased - SNR qualification
+
+- Make the native SNR split path the default SPEARKA inference path while retaining the historical backend only as an explicit compatibility choice.
+- Fix the standalone Docker SNR stage to receive spearkacommon, the pinned llama.cpp runtime manifest, and the required linkage inputs.
+- Record real synthetic 40-block, logits, generation, agentic-session, QSA-boundary, and host-regression evidence; document the remaining REDS CUDA and independent autoregressive-oracle limits.
+
 v0.7.1 (21 dec 2026)
 
 	•	A tool call's line shows its whole command or argument, however long:

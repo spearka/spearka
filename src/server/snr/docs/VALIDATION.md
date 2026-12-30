@@ -56,3 +56,19 @@ On the development laptop, the standalone SNR build passed using the existing ll
 
 
 The full SPEARKA CMake configure stopped before SNR because the environment lacks the existing libcurl pkg-config dependency. No packages or services were changed. CUDA and inference on the remote GPU host remain unvalidated.
+
+
+## Current qualification update - 2026-12-30
+
+The SNR path is the default native inference path of the SPEARKA harness; the historical backend remains an explicit compatibility choice and is not an implicit fallback. The deployed harness was built from commit abf017ece2548baf383bfbd07fe21f7bc6a11b32. Its Docker image builds the common library before the SNR stage, passes SNR_COMMON_LIBRARY, copies the pinned llama.cpp runtime manifest, and passed the real controller build and maintenance tests.
+
+Qualification evidence recorded for this state:
+- all 40 Qwen4-35B-A3B blocks, including PLE, recurrent attention, and classical/QSA blocks, were exercised on synthetic laptop-REDS CPU runs and matched the pinned llama.cpp reference at the final residual stream for the recorded positions;
+- head/logits, local greedy sampling, detokenisation, and synthetic autoregressive generation were exercised; the independent original autoregressive oracle remains unavailable because prompts must not be transferred to REDS;
+- the harness executed a real synthetic terminal tool call and a two-turn history/session check through the deployed SNR default;
+- targeted QSA boundary and full-attention tests passed 2/2, including the long-context selection boundary;
+- official host regression tests passed: client_test_snr_backend 609/609, client_test_model_io 32/32, and client_test_session_handover 112/112;
+- laptop CUDA head projection was compared with the CPU reference and matched argmax rows within the predeclared tolerance; this is a projection-only acceleration result, not an end-to-end CUDA claim;
+- REDS CUDA runtime remains blocked by naturally occupied VRAM and an explicit PolicyKit refusal to stop the existing SPEARKA inference service. No service was stopped and no REDS CUDA runtime pass is claimed.
+
+SNR transports activations and associated metadata needed for computation. It is not cryptographic confidentiality: a cooperating or compromised endpoint may reconstruct information from activations, shapes, timing, masks, and repeated observations. Validation data is synthetic only; no client prompts or identifiers are sent on the wire.
