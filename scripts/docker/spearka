@@ -1330,12 +1330,13 @@ snr_container_path() {
 snr_backend_args() {
     local name value mapped
     BACKEND=(-e SPEARKA_CHAT_PROVIDER=snr)
-    for name in HOST WORKER SHARDS MEMORY_LIMIT BLOCKS CONTEXT MAX_NEW_TOKENS SAMPLING \
+    for name in HOST WORKER SHARDS MEMORY_LIMIT BLOCKS CONTEXT MAX_NEW_TOKENS SAMPLING PREFILL_BATCH SEED \
                 BACKEND DEVICE HEAD_BACKEND HEAD_DEVICE HEAD_MEMORY_LIMIT TIMEOUT; do
         name="SPEARKA_SNR_$name"
         value="${!name:-}"
         [ -z "$value" ] || BACKEND+=(-e "$name=$value")
     done
+    [ -z "${SPEARKA_TEMP:-}" ] || BACKEND+=(-e "SPEARKA_TEMP=$SPEARKA_TEMP")
     for name in CLIENT CLIENT_PACKAGE HEAD_PACKAGE PLE_PACKAGE HC_DIR TRANSPORT; do
         name="SPEARKA_SNR_$name"
         value="${!name:-}"

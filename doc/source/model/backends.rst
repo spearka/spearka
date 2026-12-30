@@ -715,6 +715,9 @@ A request the backend cannot honour is refused with the reason:
   implementation of those settings, not a bitwise reproduction of a different
   server sampler. With an explicit seed, a given logits/history sequence is
   reproducible. ``SPEARKA_THINKING`` still does not change the local template.
+  The native Docker launcher passes explicit ``SPEARKA_SNR_PREFILL_BATCH``,
+  ``SPEARKA_SNR_SEED`` and ``SPEARKA_TEMP`` settings to the local harness;
+  validation and sampling remain there, not on REDS.
 - **``--model``.** The packages decide which model runs.
 
 A run cut by ``SPEARKA_SNR_MAX_NEW_TOKENS`` or by the context ends as

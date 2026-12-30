@@ -130,6 +130,7 @@ for fn in snr_container_path snr_backend_args backend; do
     declare -F "$fn" >/dev/null || fail "missing Docker function $fn"
 done
 for name in ${!SPEARKA_SNR_@}; do unset "$name"; done
+unset SPEARKA_TEMP
 STATE="$TMP/state"
 SOURCE="$TMP/source"
 SOURCE_AT=/opt/llm/spearka
@@ -156,6 +157,8 @@ PROVIDER=
 export SPEARKA_SNR_HOST=user@synthetic
 export SPEARKA_SNR_WORKER=/remote/snr-worker
 export SPEARKA_SNR_SHARDS=/remote/a.gguf:/remote/b.gguf
+export SPEARKA_SNR_CONTEXT=8192 SPEARKA_SNR_PREFILL_BATCH=8
+export SPEARKA_SNR_SAMPLING=harness SPEARKA_SNR_SEED=42 SPEARKA_TEMP=0.5
 export SPEARKA_SNR_HC_DIR="$STATE/hc packages"
 touch "$SOURCE/head.gguf"
 export SPEARKA_SNR_HEAD_PACKAGE="$SOURCE/head.gguf"
@@ -164,6 +167,8 @@ backend || fail "native Docker config"
 for setting in SPEARKA_CHAT_PROVIDER=snr "SPEARKA_SNR_HOST=user@synthetic" \
                "SPEARKA_SNR_WORKER=/remote/snr-worker" \
                "SPEARKA_SNR_SHARDS=/remote/a.gguf:/remote/b.gguf" \
+               "SPEARKA_SNR_CONTEXT=8192" "SPEARKA_SNR_PREFILL_BATCH=8" \
+               "SPEARKA_SNR_SAMPLING=harness" "SPEARKA_SNR_SEED=42" "SPEARKA_TEMP=0.5" \
                "SPEARKA_SNR_HC_DIR=/state/hc packages" \
                "SPEARKA_SNR_HEAD_PACKAGE=/opt/llm/spearka/head.gguf"; do
     printf '%s\n' "${BACKEND[@]}" | grep -Fxq "$setting" || fail "missing $setting"
