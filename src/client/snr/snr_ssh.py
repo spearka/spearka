@@ -12,7 +12,9 @@ import select
 import shlex
 import socket
 import subprocess
+import sys
 import tempfile
+import time
 
 ROW_BYTES = 2048 * 4
 MAX_ROWS = 4096
@@ -174,6 +176,7 @@ def parse_options():
 			    "blocks with --blocks and --context; generate: text generation with all "
 			    "the main blocks, by snr-generate-client")
 	parser.add_argument("--host", required=True, help="operator-approved USER@HOST")
+	parser.add_argument("--parent-pid", type=int, help="local harness owner; abort if it exits")
 	parser.add_argument("--client", required=True)
 	parser.add_argument("--worker", required=True, help="absolute path on REDS")
 	parser.add_argument("--shard", action="append", required=True)
@@ -238,6 +241,8 @@ def parse_options():
 	parser.add_argument("--prefill-progress-file", metavar="FILE",
 			    help="generate: local opaque byte per completed input position")
 	options = parser.parse_args()
+	if options.parent_pid is not None and options.parent_pid <= 0:
+		parser.error("invalid local parent PID")
 
 	if (options.input_f32 is None) != (options.output_f32 is None):
 		parser.error("--input-f32 and --output-f32 go together")
@@ -279,7 +284,33 @@ def parse_options():
 	return options
 
 
-def client_ready(peer, child):
+class OwnerLost(RuntimeError):
+	"""The local owning process disappeared; no generation may continue."""
+
+
+def check_owner(options):
+	"""Check the actual parent relationship, not just whether a PID exists."""
+	if options.parent_pid is not None and os.getppid() != options.parent_pid:
+		raise OwnerLost("SNR: local harness owner exited")
+
+
+def wait_owned(options, child, timeout=None):
+	"""Wait for a direct child, checking its local owner at least four times a second."""
+	if options.parent_pid is None:
+		return child.wait(timeout=timeout)
+	deadline = None if timeout is None else time.monotonic() + timeout
+	while True:
+		check_owner(options)
+		remaining = 0.25 if deadline is None else min(0.25, deadline - time.monotonic())
+		if remaining <= 0:
+			raise subprocess.TimeoutExpired(child.args, timeout)
+		try:
+			return child.wait(timeout=remaining)
+		except subprocess.TimeoutExpired:
+			pass
+
+
+def client_ready(options, peer, child):
 	"""Wait for the first protocol byte without consuming it or connecting to REDS.
 
 	The generation client claims stdout before loading its packages and tokenizes the
@@ -287,6 +318,7 @@ def client_ready(peer, child):
 	validation failed; it must not cause an SSH connection.
 	"""
 	while True:
+		check_owner(options)
 		if select.select([peer], [], [], 0.25)[0]:
 			return bool(peer.recv(1, socket.MSG_PEEK))
 		if child.poll() is not None:
@@ -309,11 +341,13 @@ def relay(options, worker, client):
 	left, right = socket.socketpair()
 	remote = local = None
 	try:
+		check_owner(options)
 		if options.mode == "generate":
 			local = subprocess.Popen(client, stdin=left, stdout=left)
 			left.close()
-			if not client_ready(right, local):
-				return local.wait(timeout=15) or 1
+			if not client_ready(options, right, local):
+				return wait_owned(options, local, timeout=15) or 1
+			check_owner(options)
 			remote = subprocess.Popen(ssh, stdin=right, stdout=right)
 			right.close()
 		else:
@@ -321,8 +355,9 @@ def relay(options, worker, client):
 			right.close()
 			local = subprocess.Popen(client, stdin=left, stdout=left)
 			left.close()
-		status = local.wait()
-		remote_status = remote.wait(timeout=15)
+		status = wait_owned(options, local)
+		remote_status = wait_owned(options, remote, timeout=15)
+		check_owner(options)
 		return status or remote_status
 	finally:
 		left.close()
@@ -399,6 +434,7 @@ def relay_and_publish(options, worker, client, outputs):
 			client = [*client, name, staged[-1][0]]
 		status = relay(options, worker, client)
 		if status == 0:
+			check_owner(options)
 			link_all(staged)
 		return status
 
@@ -458,7 +494,12 @@ def extend_block(options, worker, client):
 def main():
 	"""Run the selected mode and return the status of the pair."""
 	options = parse_options()
-	return run_ffn(options) if options.mode == "ffn" else run_snbk(options)
+	try:
+		check_owner(options)
+		return run_ffn(options) if options.mode == "ffn" else run_snbk(options)
+	except OwnerLost as error:
+		print(error, file=sys.stderr)
+		return 1
 
 
 if __name__ == "__main__":

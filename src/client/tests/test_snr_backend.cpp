@@ -728,6 +728,8 @@ static void test_raw_turn(void)
 	SP_EXPECT(!has_line("ssh.args", "--progress-file"));
 	SP_EXPECT(has_line("client.args", "--prefill-progress-file"));
 	SP_EXPECT(!has_line("ssh.args", "--prefill-progress-file"));
+	SP_EXPECT(!has_line("ssh.args", "--parent-pid"));
+	SP_EXPECT(!has_line("client.args", "--parent-pid"));
 	expect_clean();
 
 	sp_env_set("SNR_TEST_MODE", "mismatch");

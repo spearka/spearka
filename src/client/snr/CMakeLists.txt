@@ -193,6 +193,9 @@ if(SNR_TOKENIZER_ROOT)
       "${CMAKE_CURRENT_SOURCE_DIR}/snr_ssh.py"
       "${CMAKE_CURRENT_SOURCE_DIR}/../../server/snr/reference/compare_generation.py")
     set_tests_properties(snr_generate_client PROPERTIES TIMEOUT 300)
+    add_test(NAME snr_owner COMMAND "${Python3_EXECUTABLE}"
+      "${CMAKE_CURRENT_SOURCE_DIR}/tests/owner_integration.py")
+    set_tests_properties(snr_owner PROPERTIES TIMEOUT 40)
     add_test(NAME snr_conversation COMMAND "${Python3_EXECUTABLE}"
       "${CMAKE_CURRENT_SOURCE_DIR}/tests/conversation_integration.py" "$<TARGET_FILE:snr-generate-client>"
       "${CMAKE_CURRENT_SOURCE_DIR}/snr_ssh.py"

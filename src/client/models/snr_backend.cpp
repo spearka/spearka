@@ -638,7 +638,10 @@ static const Strv *run_transport(const Strv *argv, double timeout,
 	opts.stdout_mode = SP_PROC_DEVNULL;
 	opts.stderr_mode = SP_PROC_PIPE;
 	opts.start_new_session = true;
-	proc = Popen::create(argv, &opts);
+	/* A detached transport must still end if its owning harness disappears. */
+	Strv *owned = argv->copy();
+	owned->extend(Strv::of("--parent-pid", sp_fmt("%lld", (long long)getpid()), NULL));
+	proc = Popen::create(owned, &opts);
 
 	if (!proc) {
 		if (sp_err_is(&OSError)) {
