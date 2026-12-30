@@ -427,12 +427,27 @@ static double generation_now(void)
 	return time.count();
 }
 
+int Engine::prefill(const std::vector<int32_t> &tokens, uint32_t position, bool all, bool last,
+		    std::vector<std::vector<float>> *logits)
+{
+	/* Other engines keep their previous per-position computation. */
+	(void) all;
+	(void) last;
+	logits->assign(tokens.size(), {});
+	for (size_t i = 0; i < tokens.size(); i++)
+		if (step(tokens[i], position + static_cast<uint32_t>(i), &(*logits)[i]) < 0)
+			return -1;
+
+	return 0;
+}
+
 /** @brief Decodes and generates into the open outputs. The errors are those of generate(). */
 
 static int generation_run(const Options &opts, Engine *engine, Report *report, Outputs *out)
 {
 	std::vector<int32_t> tokens;
 	std::vector<float> logits;
+	std::vector<std::vector<float>> prefill_logits;
 	std::string prompt, text, lines;
 	uint32_t position;
 	int32_t next;
@@ -468,16 +483,43 @@ static int generation_run(const Options &opts, Engine *engine, Report *report, O
 	start = generation_now();
 	decoding = start;
 	for (position = 0; report->stop == Stop::NONE; position++) {
-		if (engine->step(tokens[position], position, &logits) < 0 ||
-		    out->logits.append(logits.data(), logits.size() * sizeof(float)) < 0)
-			return -1;
-		if (position && logits.size() != report->vocabulary)
-			return SP_RAISE_INT(&ValueError, "the number of logits changed");
-		report->vocabulary = logits.size();
-		report->positions++;
+		const bool is_prefill = position < report->prompt_tokens;
+		const size_t count = is_prefill ? std::min(static_cast<size_t>(engine->prefill_batch()),
+							 report->prompt_tokens - position) : 1;
+		const bool last = !is_prefill || position + count == report->prompt_tokens;
 
-		if (position + 1 < report->prompt_tokens)
+		if (!count)
+			return SP_RAISE_INT(&ValueError, "invalid prefill capacity");
+		if (is_prefill) {
+			const std::vector<int32_t> batch(tokens.begin() + position,
+							tokens.begin() + position + count);
+
+			if (engine->prefill(batch, position, opts.logits != NULL, last, &prefill_logits) < 0)
+				return -1;
+		} else {
+			prefill_logits.assign(1, {});
+			if (engine->step(tokens[position], position, &prefill_logits[0]) < 0)
+				return -1;
+		}
+		if (prefill_logits.size() != count)
+			return SP_RAISE_INT(&ValueError, "wrong number of prefill results");
+		for (size_t i = 0; i < count; i++) {
+			const auto &row = prefill_logits[i];
+			const bool required = opts.logits || (last && i + 1 == count);
+
+			if (row.empty() && !required)
+				continue;
+			if (row.empty() || (report->vocabulary && row.size() != report->vocabulary))
+				return SP_RAISE_INT(&ValueError, "the number of logits changed");
+			report->vocabulary = row.size();
+			if (out->logits.append(row.data(), row.size() * sizeof(float)) < 0)
+				return -1;
+		}
+		report->positions += count;
+		position += static_cast<uint32_t>(count - 1);
+		if (!last)
 			continue;
+		logits.swap(prefill_logits.back());
 		if (position + 1 == report->prompt_tokens)
 			decoding = generation_now();
 

@@ -180,7 +180,7 @@ struct Options {
 static int block_options(int argc, char **argv, Options *opts)
 {
 	const char *key, *value;
-	unsigned blocks = 0, context = 0;
+	unsigned blocks = 0, context = 0, protocol = 0;
 	int i;
 
 	for (i = 1; i < argc; i += 2) {
@@ -200,6 +200,9 @@ static int block_options(int argc, char **argv, Options *opts)
 		} else if (!strcmp(key, "--context")) {
 			if (ffn::FfnProtocol::number(value, 1, max_context, &context) < 0)
 				return -1;
+		} else if (!strcmp(key, "--protocol")) {
+			if (protocol || ffn::FfnProtocol::number(value, batch_version, batch_version, &protocol) < 0)
+				return SP_RAISE_INT(&ValueError, "--protocol explicitly selects SNBK version 4");
 		} else if (!strcmp(key, "--threads")) {
 			if (ffn::FfnProtocol::number(value, 1, 32, &opts->threads) < 0)
 				return -1;
@@ -217,13 +220,17 @@ static int block_options(int argc, char **argv, Options *opts)
 		return SP_RAISE_INT(&ValueError, "provide the ordered GGUF shards");
 	if (context && !blocks)
 		return SP_RAISE_INT(&ValueError, "--context needs --blocks");
+	if (protocol && !context)
+		return SP_RAISE_INT(&ValueError, "--protocol 4 needs --blocks and --context");
 	if (blocks)
-		opts->mode = {context ? prefix_version : chain_version, blocks, context};
+		opts->mode = {protocol ? protocol : (context ? prefix_version : chain_version), blocks, context};
 
 	if (BlockProtocol::check_mode(opts->mode) < 0)
 		return -1;
 	if (!opts->cuda)
 		return 0;
+	if (opts->mode.version == batch_version)
+		return SP_RAISE_INT(&ValueError, "SNBK version 4 is not yet qualified on CUDA");
 
 	return DevicePreflight::check_options(opts->mode, opts->memory_limit,
 					      getenv("GGML_CUDA_ENABLE_UNIFIED_MEMORY"));
@@ -418,7 +425,7 @@ SP_PROGRAM int main(int argc, char **argv)
 
 	sp_init();
 	if (argc == 2 && !strcmp(argv[1], "--help")) {
-		printf("snr-block-server --shard FILE ... [--blocks N [--context N]] [--backend cpu|cuda] "
+		printf("snr-block-server --shard FILE ... [--blocks N [--context N [--protocol 4]]] [--backend cpu|cuda] "
 		       "[--device N] [--threads N] [--memory-limit MIB]\n");
 		return 0;
 	}

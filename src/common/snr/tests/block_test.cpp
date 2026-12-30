@@ -761,7 +761,7 @@ static void test_prefix_limits(void)
 	for (Mode bad : {Mode{prefix_version, 0, 16}, Mode{prefix_version, 41, 16},
 			 Mode{prefix_version, 40, 0}, Mode{prefix_version, 40, max_context + 1},
 			 Mode{prefix_version, 4, 0}, Mode{prefix_version, 4, max_context + 1},
-			 Mode{chain_version, 2, 16}, Mode{1, 1, 16}, Mode{4, 4, 16}})
+			 Mode{chain_version, 2, 16}, Mode{1, 1, 16}, Mode{5, 4, 16}})
 		check_rejected(BlockProtocol::check_mode(bad), &ValueError,
 			       "an invalid mode with a context is accepted");
 
@@ -963,6 +963,106 @@ static void test_prefix_workers(void)
 			     "a client of version 2 accepts a worker of version 3");
 }
 
+/** @brief Verifies layer-major batches, including a short final batch and invalid frames. */
+
+static void test_batch(void)
+{
+	using namespace snr::block;
+	const Mode mode = {batch_version, 2, 3};
+	bytes requests, replies, caps(prefix_caps_size), input, output, got;
+	uint64_t id = 1;
+
+	check(!BlockProtocol::check_mode(mode), "valid batch mode");
+	check_rejected(BlockProtocol::check_mode({batch_version, 2, 0}), &ValueError,
+		       "batch mode without context");
+	add_header(&requests, {hello_op, 0, id, batch_version}, {});
+	FfnProtocol::put32(caps.data(), 0x51424c33);
+	FfnProtocol::put32(caps.data() + 4, 2);
+	FfnProtocol::put32(caps.data() + 8, 2048);
+	FfnProtocol::put32(caps.data() + 12, 8);
+	FfnProtocol::put32(caps.data() + 16, 1);
+	FfnProtocol::put32(caps.data() + 20, 3);
+	add_header(&replies, {hello_op | response_bit, 0, id++, batch_version}, caps);
+	for (uint32_t position : {0u, 2u}) {
+		const uint32_t count = position == 0 ? 2 : 1;
+
+		for (uint32_t layer = 0; layer < mode.blocks; layer++) {
+			for (uint32_t op : {attention_op, moe_op}) {
+				input.clear();
+				output.clear();
+				for (uint32_t i = 0; i < count; i++) {
+					const bytes row = row_body(1.5f + static_cast<float>(i));
+					const float value = 1.5f + static_cast<float>(i);
+					const bytes result = row_body(op == attention_op ?
+						value + static_cast<float>(position + i + 1 + 100 * layer) :
+						value * 2 + static_cast<float>(layer));
+
+					input.insert(input.end(), row.begin(), row.end());
+					output.insert(output.end(), result.begin(), result.end());
+				}
+				add_header(&requests, {op, 0, id, batch_version, layer, position}, input);
+				add_header(&replies, {op | response_bit, 0, id++, batch_version, layer, position},
+					   output);
+			}
+		}
+	}
+	FakeStages stages;
+	check(!serve(requests, &stages, &got, mode) && got == replies, "batch exact replies");
+	check(stages.attention_calls == 6 && stages.moe_calls == 6, "batch per-layer state");
+
+	RecordedWorker worker;
+	uint32_t backend = 0;
+	std::vector<floats> rows, results;
+	check(worker.create(replies), "batch recorded worker");
+	const int out = worker.output();
+	BlockClient client(worker.input(), out, mode);
+	check(!client.hello(1, &backend) && backend == backend_cpu, "batch hello");
+	for (uint32_t position : {0u, 2u}) {
+		rows = {floats(hidden, 1.5f)};
+		if (!position)
+			rows.push_back(floats(hidden, 2.5f));
+		for (uint32_t layer = 0; layer < mode.blocks; layer++) {
+			check(!client.exchange_rows(attention_op, layer, position, rows, &results) &&
+			      results.size() == rows.size(), "batch attention");
+			check(!client.exchange_rows(moe_op, layer, position, rows, &results) &&
+			      results[0] == floats(hidden, 3.0f + static_cast<float>(layer)), "batch MoE");
+		}
+	}
+	check(worker.requests() == requests && client.sent == requests.size() &&
+	      client.received == replies.size(), "batch exact frame bytes");
+	check(!client.finish(), "batch clean end");
+	worker.close();
+
+	Session rejected(mode);
+	const uint32_t two_rows = static_cast<uint32_t>(2 * row_size);
+	check(!rejected.accept({hello_op, 0, 1, batch_version}) &&
+	      !rejected.accept({attention_op, two_rows, 2, batch_version}), "batch start");
+	check_rejected(rejected.accept({moe_op, row_size, 3, batch_version}), &ValueError,
+		       "batch size cannot change inside block");
+	check_rejected(rejected.finish(), &OSError, "failed batch cannot finish");
+	rejected = Session(mode);
+	check(!rejected.accept({hello_op, 0, 1, batch_version}), "batch hello again");
+	check_rejected(rejected.accept({attention_op, 4 * row_size, 2, batch_version}), &ValueError,
+		       "batch exceeds context");
+	uint8_t raw[chain_header_size];
+	Header decoded;
+	for (uint32_t size : {0u, 8193u, static_cast<uint32_t>(9 * row_size)}) {
+		BlockProtocol::pack({attention_op, size, 2, batch_version}, raw);
+		check_rejected(BlockProtocol::parse(raw, &decoded, batch_version), &ValueError,
+			       "invalid batch frame size");
+	}
+	bytes malformed, invalid = row_body(1.5f);
+	const bytes second = row_body(2.5f);
+	invalid.insert(invalid.end(), second.begin(), second.end());
+	FfnProtocol::put32(invalid.data() + row_size, 0x7fc00000);
+	add_header(&malformed, {hello_op, 0, 1, batch_version}, {});
+	add_header(&malformed, {attention_op, 0, 2, batch_version}, invalid);
+	stages = FakeStages();
+	check_rejected(serve(malformed, &stages, &got, mode), &ValueError, "non-finite second row");
+	check(!stages.attention_calls && !stages.moe_calls, "validate all rows before computation");
+	check_refused_worker(four_blocks, mode, "version 4 accepts version 3");
+}
+
 SP_PROGRAM int main(void)
 {
 	sp_init();
@@ -983,6 +1083,7 @@ SP_PROGRAM int main(void)
 	test_prefix_client(four_blocks);
 	test_prefix_client(all_blocks);
 	test_prefix_workers();
+	test_batch();
 
 	fprintf(stderr, "SNR block protocol: %d failure(s)\n", failures);
 

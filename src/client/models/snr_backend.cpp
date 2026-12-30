@@ -335,6 +335,27 @@ static int add_local(Strv *command)
 	return 0;
 }
 
+/** @brief Selects the bounded CPU prefill protocol only on explicit request. */
+
+static int add_prefill(Strv *command)
+{
+	const char *setting = sp_strip(sp_env_get("SPEARKA_SNR_PREFILL_BATCH", ""));
+	const char *backend;
+	int64_t number;
+
+	if (sp_empty(setting))
+		return 0;
+	if (bounded("SPEARKA_SNR_PREFILL_BATCH", setting, 2, 8, &number) < 0 ||
+	    backend_setting("SPEARKA_SNR_BACKEND", &backend) < 0)
+		return -1;
+	if (!sp_streq(backend, "cpu"))
+		return SP_RAISE_INT(&ModelBackendConfigurationError,
+				    "SPEARKA_SNR_PREFILL_BATCH currently needs a CPU worker");
+	command->extend(Strv::of("--prefill-batch", sp_fmt("%lld", (long long)number), NULL));
+
+	return 0;
+}
+
 int snr_backend_context_from_env(int64_t *context)
 {
 	return required_number("SPEARKA_SNR_CONTEXT", 1, SNR_BACKEND_MAX_CONTEXT, context);
@@ -403,6 +424,7 @@ SnrBackend *SnrBackend::create()
 		return NULL;
 
 	if (add_remote(backend->command) < 0 || add_local(backend->command) < 0 ||
+	    add_prefill(backend->command) < 0 ||
 	    snr_backend_context_from_env(&backend->context) < 0 ||
 	    required_number("SPEARKA_SNR_MAX_NEW_TOKENS", 1, SNR_BACKEND_MAX_CONTEXT,
 			    &backend->max_new_tokens) < 0 ||

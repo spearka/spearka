@@ -123,6 +123,11 @@ public:
 	int run(BlockClient *client, uint32_t position, const std::vector<float> &initial,
 		std::vector<float> *last);
 
+	/** @brief Runs consecutive residuals through one block over SNBK version 4. */
+
+	int run_batch(BlockClient *client, uint32_t position, const std::vector<std::vector<float>> &initial,
+		      std::vector<std::vector<float>> *last);
+
 	/** @brief Prints the durations of the steps, each name after a prefix. */
 
 	void report(const char *prefix);
@@ -145,6 +150,8 @@ class ModelRunner
 	std::vector<double> init_times;
 	std::vector<double> ple_times;
 	std::vector<double> row_times;
+	std::vector<double> batch_times;
+	size_t batch_positions = 0;
 
 public:
 	/**
@@ -177,6 +184,12 @@ public:
 
 	int run(BlockClient *client, uint32_t position, int32_t token, const std::vector<float> &row,
 		std::vector<float> *residual);
+
+	/** @brief Runs a bounded, consecutive batch. The PLE remains local and ordered. */
+
+	int run_batch(BlockClient *client, uint32_t position, const std::vector<int32_t> &tokens,
+		      const std::vector<std::vector<float>> &rows,
+		      std::vector<std::vector<float>> *residuals);
 
 	/** @brief Prints the durations of the steps. */
 

@@ -781,6 +781,19 @@ The outputs are optional, but at least one is required:
   still receives the activations in clear**, and could infer text from them: use synthetic prompts.
 - After an error, the sequence cannot go on: start again.
 
+### Bounded network prefill (SNBK v4)
+
+`--prefill-batch 2..8` opts into v4 on both sides of the SSH transport (CPU worker only).
+The client sends consecutive rows for the attention cut, processes their HC outputs locally,
+then sends the MoE rows; only then does the batch traverse the next block. The worker still
+computes each row in increasing position order for the state of that block. PLE history stays
+local and ordered. Autoregressive decoding remains one row at a time. Both peers refuse an
+inconsistent version, width, position, context or reply; all rows are finite-checked before
+computing a batch. No token IDs, prompt, PLE, head or sampling settings travel in the frames.
+Without this option, v3 remains compatible. The local head now projects only needed positions
+unless the caller explicitly requests every logit, and SSH opens only after local validation and
+an initial protocol byte. See the [real measurements](../../server/snr/docs/QWEN4_FFN.md#observed-batched-prefill-2026-12-30).
+
 ### Conversations (`--chat`)
 
 With `--chat`, for the client and for `snr_ssh.py --mode generate`, the prompt file is a JSON conversation:
@@ -944,8 +957,9 @@ Still missing:
   [generations](../../server/snr/docs/QWEN4_FFN.md#observed-generation-with-the-local-cuda-projection-2026-12-29)
   used it, with the largest logit of the CPU runs on all 33 rows. Those runs are not an independent reference,
   and no end-to-end speedup was measured.
-- **The blocks on the REDS GPU.** Block 0 ran on the real CUDA worker on 30 December, but its numeric
-  equivalence is not yet qualified. More blocks require sufficient free VRAM and independent calibration.
+- **The blocks on the REDS GPU.** Block 0 passed the independently calibrated mixed original CUDA
+  reference on eight holdout positions on 30 December. More blocks require sufficient free VRAM and
+  independent calibration; full CUDA inference is not qualified.
   See the [CUDA evidence](../../server/snr/docs/QWEN4_FFN.md).
 - **The QSA selection on the real model.** The
   [real-weight checker](../../server/snr/docs/QWEN4_FFN.md#observed-real-weight-qsa-selection-2026-12-30)

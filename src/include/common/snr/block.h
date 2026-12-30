@@ -38,6 +38,12 @@ constexpr uint32_t prefix_version = 3;
 constexpr uint32_t prefix_graph_id = 0x51424c32;
 constexpr uint32_t max_context = 4096;
 
+/* Version 4 keeps the header, but permits 1 to 8 consecutive rows per stage.
+ * The whole batch traverses a block before moving to the next block. */
+constexpr uint32_t batch_version = 4;
+constexpr uint32_t batch_graph_id = 0x51424c33;
+constexpr uint32_t max_batch_rows = 8;
+
 /* The reference model has 40 main blocks. The MTP blocks, after them, have no place here. */
 
 constexpr uint32_t main_blocks = 40;
@@ -108,6 +114,7 @@ class Session
 	uint64_t last = 0;
 	uint32_t layer = 0;
 	uint32_t position = 0;
+	uint32_t batch_rows = 1;
 
 public:
 	/** @brief Starts a connection. The mode must be a valid one. */
@@ -223,6 +230,10 @@ public:
 
 	static int receive_row(int fd, std::vector<float> *row);
 
+	/** @brief Receives all rows of a checked frame before executing any stage. */
+
+	static int receive_rows(int fd, uint32_t count, std::vector<std::vector<float>> *rows);
+
 	/**
 	 * @brief Sends one frame.
 	 * @param header  Fields of the frame. The size is that of the body.
@@ -308,6 +319,12 @@ public:
 
 	int exchange(uint32_t op, uint32_t layer, uint32_t position, const std::vector<float> &row,
 		     std::vector<float> *result);
+
+	/** @brief Exchanges a bounded batch of consecutive rows (version 4 only). */
+
+	int exchange_rows(uint32_t op, uint32_t layer, uint32_t position,
+			  const std::vector<std::vector<float>> &rows,
+			  std::vector<std::vector<float>> *results);
 
 	/**
 	 * @brief Closes the output, then waits for the worker to end the stream.

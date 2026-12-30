@@ -195,12 +195,62 @@ class Worker:
 						 self.requests, layer, position) + result)
 
 
+class BatchWorker(Worker):
+	"""Independent layer-major SNBK v4 mock: each position still has its own state."""
+
+	def __init__(self, plan, context, prompt_count, batch, fault=None):
+		super().__init__(plan, context)
+		self.prompt_count = prompt_count
+		self.batch = batch
+		self.fault = fault
+		self.position_streams = {}
+
+	def serve(self, peer):
+		"""Check each batch and the consecutive local PLE inputs."""
+		header = block.HEADERS[PREFIX_VERSION]
+		data = block.receive(peer, header.size)
+		require(header.unpack(data) == (MAGIC, 4, HELLO, 0, 1, 0, 0), "wrong v4 hello")
+		caps = struct.pack(">6I", 0x51424c33, BLOCKS, HIDDEN, 8, block.CPU, self.context)
+		peer.sendall(header.pack(MAGIC, 4, HELLO | RESPONSE, len(caps), 1, 0, 0) + caps)
+		self.requests = 1
+		position = 0
+		while position < len(self.plan):
+			count = min(self.batch, self.prompt_count - position) if position < self.prompt_count else 1
+			for layer in range(BLOCKS):
+				for op in (ATTENTION, MOE):
+					data = block.receive(peer, header.size)
+					self.requests += 1
+					require(header.unpack(data) == (MAGIC, 4, op, count * WIRE_ROW.size,
+									self.requests, layer, position),
+						f"wrong batch at {position}, layer {layer}, op {op}")
+					body = block.receive(peer, count * WIRE_ROW.size)
+					result = bytearray()
+					for i in range(count):
+						at = position + i
+						if layer == 1:
+							self.streams = self.position_streams[at]
+						result.extend(self.answer(op, layer, at,
+									 body[i * WIRE_ROW.size:(i + 1) * WIRE_ROW.size]))
+						if layer == 0 and op == ATTENTION:
+							self.position_streams[at] = self.streams
+					if self.fault == "short reply" and self.requests == 2:
+						result = result[:WIRE_ROW.size]
+					peer.sendall(header.pack(MAGIC, 4, op | RESPONSE, len(result),
+								 self.requests, layer, position) + result)
+					if self.fault and self.requests == 2:
+						return
+			position += count
+		require(block.receive(peer, header.size, allow_eof=True) is None, "extra batch")
+
+
 def fake_ssh(log, status, plan, arguments):
 	"""Stand in for ssh: record the arguments, serve the socket, exit with the status."""
 	with open(log, "w", encoding="utf-8") as file:
 		json.dump(arguments, file)
 	command = shlex.split(arguments[-1])
-	worker = Worker(json.loads(plan), int(command[command.index("--context") + 1]))
+	context = int(command[command.index("--context") + 1])
+	worker = (BatchWorker(json.loads(plan), context, len(PROMPT_TOKENS), 3)
+		  if "--protocol" in command else Worker(json.loads(plan), context))
 	with socket.socket(fileno=os.dup(0)) as peer:
 		peer.settimeout(TIMEOUT)
 		worker.serve(peer)
@@ -371,6 +421,48 @@ class Checker:
 			self.check_published(case, errors)
 			self.clear()
 
+	def check_batch(self):
+		"""v3 and v4 must have identical results, with fewer exchanges."""
+		options = [*self.model_options(), *self.run_options(SIMPLE)]
+		status, errors = self.run_client(Worker(SIMPLE.plan, SIMPLE.context), options)
+		require(status == 0, errors)
+		baseline = {name: self.read(name) for name in self.outputs}
+		self.clear()
+		for size in (2, 3, 8):
+			worker = BatchWorker(SIMPLE.plan, SIMPLE.context, len(SIMPLE.tokens), size)
+			status, errors = self.run_client(worker, [*options, "--prefill-batch", str(size)])
+			require(status == 0, errors)
+			require(worker.tokens == [*SIMPLE.tokens, *SIMPLE.chosen[:-1]], "wrong batch tokens")
+			batches = (len(SIMPLE.tokens) + size - 1) // size + len(SIMPLE.chosen) - 1
+			require(worker.requests == 1 + 2 * BLOCKS * batches, "wrong batch request count")
+			require(all(self.read(name) == data for name, data in baseline.items()), "changed batch result")
+			self.clear()
+
+		# The head need not project unused prompt positions without a logits file.
+		short = options[:]
+		index = short.index("--output-logits")
+		del short[index:index + 2]
+		worker = BatchWorker(SIMPLE.plan, SIMPLE.context, len(SIMPLE.tokens), 3)
+		status, errors = self.run_client(worker, [*short, "--prefill-batch", "3"])
+		require(status == 0, errors)
+		require(not os.path.exists(self.outputs["logits"]), "unexpected logits file")
+		require(self.read("text") == baseline["text"] and self.read("tokens") == baseline["tokens"],
+			"omitting intermediate logits changed generation")
+		os.unlink(self.outputs["text"])
+		os.unlink(self.outputs["tokens"])
+
+		worker = BatchWorker(SIMPLE.plan, SIMPLE.context, len(SIMPLE.tokens), 3, "short reply")
+		self.check_refused("short batch response", self.run_client(worker, [*options, "--prefill-batch", "3"]),
+				   "answer to another request")
+
+		result = self.run_wrapper(0, ["--mode", "generate", *options, "--prefill-batch", "3"])
+		require(result.returncode == 0, result.stderr)
+		require(all(self.read(name) == data for name, data in baseline.items()), "wrapper changed batch result")
+		with open(self.log, encoding="utf-8") as file:
+			command = shlex.split(json.load(file)[-1])
+		require(command[command.index("--protocol") + 1] == "4", "missing v4 worker option")
+		self.clear()
+
 	def check_refused(self, name, result, reason):
 		"""Check an ordinary error exit, for the right reason and without any file."""
 		status, errors = result
@@ -518,6 +610,16 @@ class Checker:
 		with open(self.log, encoding="utf-8") as file:
 			require(json.load(file) == ssh, "sampling parameters reached SSH")
 
+		# These inputs pass wrapper argument checks but fail locally before HELLO.
+		# No SSH process, remote model load or result is permitted in either case.
+		for name, data in (("invalid UTF-8", b"a\xff"), ("too many tokens", b"a" * 17)):
+			self.write_prompt(data)
+			result = self.run_wrapper(0, arguments)
+			require(result.returncode != 0, f"{name}: unexpectedly accepted")
+			require(not os.path.exists(self.log), f"{name}: ssh was started")
+			require(not os.listdir(self.results), f"{name}: a result was left")
+		self.write_prompt(SIMPLE.prompt)
+
 		# The report proves that the client itself succeeded.
 
 		result = self.run_wrapper(3, arguments)
@@ -532,6 +634,8 @@ class Checker:
 					      *self.run_options(SIMPLE, ())]),
 				("other mode", arguments[2:]),
 				("device of a CPU worker", [*arguments, "--device", "0"]),
+				("oversized batch", [*arguments, "--prefill-batch", "9"]),
+				("CUDA batch", [*arguments, "--prefill-batch", "3", "--backend", "cuda"]),
 				("device of a CPU head", [*arguments, "--head-device", "0"]),
 				("limit of a CPU head", [*arguments, "--head-memory-limit", "1024"]),
 				("head limit", [*arguments, "--head-backend", "cuda", "--head-memory-limit", "0"]),
@@ -612,7 +716,7 @@ def main():
 	try:
 		with tempfile.TemporaryDirectory(prefix="snr-generate-test-") as directory:
 			checker = Checker(*sys.argv[1:], directory)
-			for check in (checker.check_generation, checker.check_faults,
+			for check in (checker.check_generation, checker.check_batch, checker.check_faults,
 				      checker.check_refusals, checker.check_backends, checker.check_wrapper,
 				      checker.check_comparator):
 				check()

@@ -11,6 +11,7 @@
 #include <client/snr/model.h>
 #include <client/snr/text.h>
 #include <common/snr/generation.h>
+#include <common/snr/ffn.h>
 #include <common/sp_app.h>
 
 #include <unistd.h>
@@ -39,6 +40,7 @@ struct ClientOptions {
 	const char *head_device = NULL;
 	const char *head_memory_limit = NULL;
 	head::Placement placement;
+	unsigned batch = 1;
 	bool stdio = false;
 	bool chat = false;		/* The prompt file is a conversation, not a raw text. */
 };
@@ -55,6 +57,7 @@ class SplitEngine final : public generation::Engine
 	const char *worker_backend = NULL;
 	uint32_t backend = 0;
 	bool chat = false;
+	unsigned batch = 1;
 
 	int check_model(void) const;
 
@@ -84,6 +87,9 @@ public:
 	int tokenize(const std::string &text, bool parse_special, std::vector<int32_t> *tokens) override;
 	int begin(void) override;
 	int step(int32_t token, uint32_t position, floats *logits) override;
+	unsigned prefill_batch(void) const override { return batch; }
+	int prefill(const std::vector<int32_t> &tokens, uint32_t position, bool all, bool last,
+		    std::vector<floats> *logits) override;
 	int end(void) override;
 	bool is_eog(int32_t token) const override;
 	int piece(int32_t token, std::string *text) const override;
@@ -119,7 +125,9 @@ int SplitEngine::check_model(void) const
 
 int SplitEngine::create(const ClientOptions &opts)
 {
-	mode = {block::prefix_version, static_cast<uint32_t>(opts.packages.hc.size()),
+	batch = opts.batch;
+	mode = {batch > 1 ? block::batch_version : block::prefix_version,
+		static_cast<uint32_t>(opts.packages.hc.size()),
 		opts.run.context};
 	chat = opts.chat;
 	worker_backend = opts.worker_backend;
@@ -180,6 +188,31 @@ int SplitEngine::step(int32_t token, uint32_t position, floats *logits)
 	return output.run(residual, head_threads, NULL, logits);
 }
 
+int SplitEngine::prefill(const std::vector<int32_t> &tokens, uint32_t position, bool all, bool last,
+			 std::vector<floats> *logits)
+{
+	std::vector<floats> rows(tokens.size()), residuals;
+	const size_t n = tokens.size();
+
+	for (size_t i = 0; i < n; i++)
+		if (vocabulary.embed(tokens[i], &rows[i]) < 0)
+			return -1;
+	if (n == 1) {
+		residuals.resize(1);
+		if (runner.run(&*client, position, tokens[0], rows[0], &residuals[0]) < 0)
+			return -1;
+	} else if (runner.run_batch(&*client, position, tokens, rows, &residuals) < 0) {
+		return -1;
+	}
+	logits->assign(n, {});
+	for (size_t i = 0; i < n; i++)
+		if ((all || (last && i + 1 == n)) &&
+		    output.run(residuals[i], head_threads, NULL, &(*logits)[i]) < 0)
+			return -1;
+
+	return 0;
+}
+
 int SplitEngine::end(void)
 {
 	return client->finish();
@@ -208,6 +241,14 @@ static int client_options(int argc, char **argv, ClientOptions *opts)
 			return -1;
 		if (used) {
 			i += used;
+			continue;
+		}
+
+		if (!strcmp(argv[i], "--prefill-batch")) {
+			if (opts->batch != 1 || i + 1 >= argc ||
+			    ffn::FfnProtocol::number(argv[i + 1], 2, block::max_batch_rows, &opts->batch) < 0)
+				return SP_RAISE_INT(&ValueError, "--prefill-batch is 2 to 8");
+			i += 2;
 			continue;
 		}
 
@@ -299,7 +340,7 @@ SP_PROGRAM int main(int argc, char **argv)
 	if (argc == 2 && !strcmp(argv[1], "--help")) {
 		printf("snr-generate-client --stdio --client-package FILE --ple-package FILE "
 		       "--head-package FILE\n    --hc-package FILE (once for each main block, in order)\n"
-		       "    [--chat] [--worker-backend cpu|cuda]\n"
+		       "    [--chat] [--prefill-batch 2..8] [--worker-backend cpu|cuda]\n"
 		       "    [--head-backend cpu|cuda [--head-device N] [--head-memory-limit MIB]] %s\n"
 		       "--chat: the prompt file is a JSON conversation, for the chat template of the model\n"
 		       "--worker-backend: the client stops if the worker runs on another one (default: cpu)\n"

@@ -147,6 +147,32 @@ int BlockRunner::run(BlockClient *client, uint32_t position, const floats &initi
 	return 0;
 }
 
+int BlockRunner::run_batch(BlockClient *client, uint32_t position,
+			   const std::vector<floats> &initial, std::vector<floats> *last)
+{
+	const size_t n = initial.size();
+	std::vector<floats> middle(n), mixed(n), inject(n), result;
+
+	for (size_t i = 0; i < n; i++)
+		if (attn.pre(initial[i], &mixed[i], &inject[i]) < 0)
+			return -1;
+	if (client->exchange_rows(attention_op, layer, position, mixed, &result) < 0)
+		return -1;
+	for (size_t i = 0; i < n; i++) {
+		if (attn.post(initial[i], result[i], inject[i], &middle[i]) < 0 ||
+		    ffn.pre(middle[i], &mixed[i], &inject[i]) < 0)
+			return -1;
+	}
+	if (client->exchange_rows(moe_op, layer, position, mixed, &result) < 0)
+		return -1;
+	last->assign(n, {});
+	for (size_t i = 0; i < n; i++)
+		if (ffn.post(middle[i], result[i], inject[i], &(*last)[i]) < 0)
+			return -1;
+
+	return 0;
+}
+
 void BlockRunner::report(const char *prefix)
 {
 	size_t step;
@@ -232,6 +258,48 @@ int ModelRunner::run(BlockClient *client, uint32_t position, int32_t token, cons
 	return 0;
 }
 
+int ModelRunner::run_batch(BlockClient *client, uint32_t position, const std::vector<int32_t> &tokens,
+			   const std::vector<floats> &rows, std::vector<floats> *residuals)
+{
+	const size_t n = rows.size();
+	ple::SequenceState advanced = history;
+	std::vector<floats> current(n), next;
+	double start = now_ms();
+
+	if (!n || n > max_batch_rows || tokens.size() != n || position >= max_context ||
+	    n > max_context - position)
+		return SP_RAISE_INT(&ValueError, "invalid SNR prefill batch");
+
+	for (size_t i = 0; i < n; i++)
+		if (blocks[0].init(rows[i], &current[i]) < 0)
+			return -1;
+
+	for (uint32_t layer = 0; layer < count; layer++) {
+		if (layer == ple_layer) {
+			next.assign(n, {});
+			for (size_t i = 0; i < n; i++)
+				if (memory.run({tokens[i]}, position + static_cast<uint32_t>(i),
+					       current[i], &advanced, &next[i]) < 0)
+					return -1;
+			current.swap(next);
+		}
+		if (blocks[layer].run_batch(client, position, current, &next) < 0)
+			return -1;
+		current.swap(next);
+	}
+
+	for (const floats &row : current)
+		if (row.size() != residual_values)
+			return SP_RAISE_INT(&ValueError, "unexpected residual size");
+
+	history = std::move(advanced);
+	residuals->swap(current);
+	batch_positions += n;
+	block_lap(&batch_times, &start);
+
+	return 0;
+}
+
 void ModelRunner::report(void)
 {
 	uint32_t layer;
@@ -243,6 +311,11 @@ void ModelRunner::report(void)
 	for (layer = 1; layer < count; layer++)
 		blocks[layer].report(("block" + std::to_string(layer) + "_").c_str());
 	block_report("", "row_end_to_end", &row_times);
+	if (!batch_times.empty()) {
+		fprintf(stderr, "SNBK prefill_batches=%zu prefill_batch_positions=%zu\n",
+			batch_times.size(), batch_positions);
+		block_report("", "batch_end_to_end", &batch_times);
+	}
 }
 
 }

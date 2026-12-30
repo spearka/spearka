@@ -61,6 +61,7 @@ static const char mock_client[] =
 	"cat \"$prompt\" > \"$SNR_TEST_ROOT/prompt.seen\"\n"
 	"cat \"$prompt\" >> \"$SNR_TEST_ROOT/prompts.all\"\n"
 	"stat -c %a \"$prompt\" \"$(dirname \"$prompt\")\" > \"$SNR_TEST_ROOT/prompt.mode\"\n"
+	"case \"$SNR_TEST_MODE\" in fail|overflow) ;; *) printf S ;; esac\n"
 	"case \"$SNR_TEST_MODE\" in\n"
 	"fail)\n"
 	"	echo 'SNR: mock failure' >&2\n"
@@ -166,6 +167,7 @@ static void configure(void)
 	sp_env_set("SPEARKA_SNR_MAX_NEW_TOKENS", "12");
 	sp_env_set("SPEARKA_SNR_SAMPLING", "greedy");
 	sp_env_unset("SPEARKA_SNR_SEED");
+	sp_env_unset("SPEARKA_SNR_PREFILL_BATCH");
 	sp_env_unset("SPEARKA_TEMP");
 	sp_env_unset("SPEARKA_SNR_BACKEND");
 	sp_env_unset("SPEARKA_SNR_DEVICE");
@@ -418,6 +420,14 @@ static void test_configuration(void)
 	refuse_setting("SPEARKA_SNR_BLOCKS", "41");
 	refuse_setting("SPEARKA_SNR_CONTEXT", "0");
 	refuse_setting("SPEARKA_SNR_CONTEXT", "4097");
+	refuse_setting("SPEARKA_SNR_PREFILL_BATCH", "1");
+	refuse_setting("SPEARKA_SNR_PREFILL_BATCH", "9");
+	configure();
+	sp_env_set("SPEARKA_SNR_BACKEND", "cuda");
+	sp_env_set("SPEARKA_SNR_PREFILL_BATCH", "8");
+	SP_EXPECT(selected() == NULL);
+	SP_EXPECT(sp_contains(sp_err_msg(), "SPEARKA_SNR_PREFILL_BATCH"));
+	sp_err_clear();
 	refuse_setting("SPEARKA_SNR_MAX_NEW_TOKENS", "many");
 	refuse_setting("SPEARKA_SNR_TIMEOUT", "0");
 	refuse_setting("SPEARKA_SNR_BACKEND", "gpu");
@@ -489,6 +499,15 @@ static void test_turn(void)
 	SP_EXPECT(!has_line("client.args", "cuda"));
 	SP_EXPECT(!has_line("client.args", "--head-device"));
 	SP_EXPECT(!has_line("client.args", "--head-memory-limit"));
+	SP_EXPECT(!has_line("client.args", "--prefill-batch"));
+	expect_clean();
+
+	configure();
+	sp_env_set("SPEARKA_SNR_PREFILL_BATCH", "8");
+	turn = turn_on(PROMPT);
+	SP_EXPECT_STR(turn ? turn->error : "pending", NULL);
+	SP_EXPECT(sp_contains(text_of("client.args"), "--prefill-batch\n8\n"));
+	SP_EXPECT(sp_contains(text_of("ssh.args"), "--protocol 4"));
 	expect_clean();
 
 	configure();

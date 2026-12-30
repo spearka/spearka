@@ -1984,3 +1984,58 @@ No data other than synthetic numerical activations crossed the SNR wire;
 the separate reference received only the numerical fixture. No service
 was stopped. Logs and captures are kept privately in
 `build/snr-phase4-489b7443/ref-cuda-2f24ea2e/holdout`.
+
+## Observed batched prefill (2026-12-30)
+
+SNBK v4 (QBL3) is opt-in, with 2 to 8 consecutive prompt positions in a
+frame, and a single position for autoregressive decoding. The frame size is
+bounded to eight FP32 rows, its response must match its request, and all
+rows are validated before any stage of the batch. Every batch goes through
+the 40 blocks in layer order, with attention before MoE and ascending
+positions within each stage. All PLE and HC work remains local, without
+changing numerical precision. No implicit downgrade: v3 is unchanged by
+default, and worker CUDA v4 is explicitly refused until qualified.
+
+A real CPU laptop–REDS run used the same binary and libraries for v3 and
+v4, two existing local synthetic prompts A/B, context 64, greedy 12, all 40
+blocks, batch capacity 8. The host unit
+`spearka-snr-batch-a6e2d47d`, invocation
+`b7353c05016f425ab8119e812efff581`, finished 17:06:54 CET, all four
+exit codes 0, with artifacts mode 0600 under
+`build/snr-phase4-489b7443/batch-a6e2d47d`. Before and after the run the
+GPU had 7683 MiB free and the inference service health was OK. No service
+was stopped or restarted; no CUDA computation was used by these CPU runs.
+
+| Prompt | v3 prefill/decode (ms) | v4 prefill/decode (ms) | v3 sent/received (bytes) | v4 sent/received (bytes) |
+| --- | ---: | ---: | ---: | ---: |
+| A (5 prompt, 16 decoded) | 24930.4 / 24931.7 | 2363.73 / 17616.4 | 10526752 / 10526776 | 10516512 / 10516536 |
+| B (6 prompt, 17 decoded) | 8200.82 / 44139.7 | 2692.41 / 15280.2 | 11184672 / 11184696 | 11171872 / 11171896 |
+
+The counters include SNBK headers and HELLO, not SSH/TCP framing.
+Prefill request counts A 400→80 and B 480→80, while each decode position
+still needs 80 exchanges. In the tested prompts this saves 10240 and 12800
+bytes per direction (only headers); the raw activation volume is unchanged,
+655360 bytes per direction per position. These are individual observed
+timings under varying load, not a reproducible benchmark or a guarantee
+of speedup. The 8-row prefill cap bounds added buffering. This grouping
+does not make the activation cut private; equality, timing, lengths and
+reconstruction threats remain.
+
+All six comparisons (text, tokens and logits for each prompt) were exact
+`cmp` exit 0. The 16 and 17 arrays contain 8,194,560 FP32 logits in total;
+SHA256 for A in both modes
+`83a00ac8396a95654beec22cfcce2c3dcfabd99081be83ac9bc011bdd263552d`,
+and for B
+`9600d26fc5ae66c0a2e4f20ac22b18052d303cfec78a0313fa641766987bfa5d`.
+These also match the earlier archived v3 results, not an independent
+autoregressive original-model oracle. Tested worker SHA256
+`0b6ef3bbd6612678c858494feed1cd86117721b4e3d65bf32255543f27ee262e`;
+client `50bf2b36c0e2bfd363488b375c0c1c1f179bae2a7bff26675d03f2d85991f8c8`.
+Worker and matching GGML libs live in a separate private directory
+`/home/redsroot/spearka/snr-batch-a6e2d47d`, checked by SHA and ldd.
+
+Targeted client tests 4/4, server 2/2, original generation reference 1/1;
+the mock generation also tests v4 capacities 2, 3 and 8, multiple
+batches, exact artifacts, invalid size, wrong reply and no SSH on local
+UTF-8 and context refusal. The real A/B prefill each used one batch;
+real long or agentic multi-batch sequences remain to be qualified.

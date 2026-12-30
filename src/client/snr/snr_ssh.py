@@ -8,6 +8,7 @@ import contextlib
 import math
 import os
 import re
+import select
 import shlex
 import socket
 import subprocess
@@ -78,7 +79,8 @@ def has_generation_options(options):
 						   options.head_package, options.sampling,
 						   options.max_new_tokens, options.head_backend,
 						   options.head_device, options.head_memory_limit,
-						   options.progress_file, options.temperature, options.seed))
+						   options.progress_file, options.temperature, options.seed,
+						   options.prefill_batch))
 
 
 def check_devices(parser, options):
@@ -111,6 +113,10 @@ def check_generation(parser, options):
 		parser.error("--input-f32, --output-f32, --rounds and --verify do not exist in generate mode")
 	if options.chat and options.parse_special:
 		parser.error("--chat and --parse-special are incompatible")
+	if options.prefill_batch is not None and not 2 <= options.prefill_batch <= 8:
+		parser.error("--prefill-batch is 2 to 8")
+	if options.prefill_batch is not None and options.backend == "cuda":
+		parser.error("SNBK version 4 currently permits CPU only")
 	if options.sampling == "greedy" and (options.temperature is not None or options.seed is not None):
 		parser.error("temperature and seed need harness sampling")
 	if options.sampling == "harness" and (options.temperature is None or
@@ -196,6 +202,8 @@ def parse_options():
 			    help="block: local PLE weights, from two blocks on; never sent")
 	parser.add_argument("--input-f32", metavar="FILE", help="local native FP32 rows")
 	parser.add_argument("--output-f32", metavar="FILE", help="new local file for the results")
+	parser.add_argument("--prefill-batch", type=int, metavar="N",
+			    help="generate: explicitly select SNBK v4, 2 to 8 consecutive prompt positions")
 	parser.add_argument("--prompt-file", metavar="FILE",
 			    help="generate: local UTF-8 text; neither it nor its tokens are sent")
 	parser.add_argument("--client-package", metavar="FILE",
@@ -265,6 +273,20 @@ def parse_options():
 	return options
 
 
+def client_ready(peer, child):
+	"""Wait for the first protocol byte without consuming it or connecting to REDS.
+
+	The generation client claims stdout before loading its packages and tokenizes the
+	complete local conversation before sending HELLO. EOF without a byte means local
+	validation failed; it must not cause an SSH connection.
+	"""
+	while True:
+		if select.select([peer], [], [], 0.25)[0]:
+			return bool(peer.recv(1, socket.MSG_PEEK))
+		if child.poll() is not None:
+			return False
+
+
 def relay(options, worker, client):
 	"""Connect the two process streams; return 0 only if both processes succeed."""
 
@@ -281,10 +303,18 @@ def relay(options, worker, client):
 	left, right = socket.socketpair()
 	remote = local = None
 	try:
-		remote = subprocess.Popen(ssh, stdin=right, stdout=right)
-		right.close()
-		local = subprocess.Popen(client, stdin=left, stdout=left)
-		left.close()
+		if options.mode == "generate":
+			local = subprocess.Popen(client, stdin=left, stdout=left)
+			left.close()
+			if not client_ready(right, local):
+				return local.wait(timeout=15) or 1
+			remote = subprocess.Popen(ssh, stdin=right, stdout=right)
+			right.close()
+		else:
+			remote = subprocess.Popen(ssh, stdin=right, stdout=right)
+			right.close()
+			local = subprocess.Popen(client, stdin=left, stdout=left)
+			left.close()
 		status = local.wait()
 		remote_status = remote.wait(timeout=15)
 		return status or remote_status
@@ -379,6 +409,9 @@ def run_snbk(options):
 			       "--context", str(options.context),
 			       "--client-package", options.client_package,
 			       "--head-package", options.head_package, *head_backend(options)))
+		if options.prefill_batch is not None:
+			worker.extend(("--protocol", "4"))
+			client.extend(("--prefill-batch", str(options.prefill_batch)))
 		if options.parse_special:
 			client.append("--parse-special")
 		if options.chat:

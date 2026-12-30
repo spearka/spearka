@@ -95,6 +95,19 @@ public:
 
 	virtual int step(int32_t token, uint32_t position, std::vector<float> *logits) = 0;
 
+	/** @brief Largest prefill batch supported by this engine (one by default). */
+
+	virtual unsigned prefill_batch(void) const { return 1; }
+
+	/**
+	 * @brief Decodes contiguous prompt tokens. Only requested logits are required.
+	 * @param all  Every position needs logits for an independent comparison.
+	 * @param last The final position needs logits for sampling.
+	 */
+
+	virtual int prefill(const std::vector<int32_t> &tokens, uint32_t position, bool all, bool last,
+			    std::vector<std::vector<float>> *logits);
+
 	/** @brief Ends the sequence. The outputs exist only if it succeeds. @return 0, or -1 with pending error. */
 
 	virtual int end(void) = 0;
