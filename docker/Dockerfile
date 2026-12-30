@@ -58,6 +58,7 @@ RUN SPEARKA_LLAMA_NATIVE=0 /src/server/scripts/build-llama.sh /llama.cpp --cpu \
 # shared CPU build: the embedding server and its libraries are unchanged.
 FROM build AS snr-build
 COPY --from=llama-build /llama.cpp /llama.cpp
+COPY --from=llama-build /src/server/runtime/manifest.json /src/server/runtime/manifest.json
 COPY --from=repo src/ /snr-source/src/
 COPY --from=repo docker/package-snr.sh /tmp/package-snr.sh
 RUN bash /tmp/package-snr.sh /llama.cpp /snr-source /snr-out /src/server/runtime/manifest.json

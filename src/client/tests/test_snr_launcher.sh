@@ -181,5 +181,20 @@ if backend; then fail "outside path was accepted"; fi
     fail "native refusal selected a server"
 case "$WHY" in *SPEARKA_SNR_HEAD_PACKAGE*) ;; *) fail "refusal did not name path" ;; esac
 
+# The SNR stage derives from the harness build (common library), not from
+# llama-build. It must explicitly copy both the pinned checkout and manifest
+# before invoking the packager. This is a wiring check, not an image build.
+for dockerfile in Dockerfile Dockerfile.harness; do
+    stage="$(sed -n '/^FROM .* AS snr-build$/,/^FROM /p' "$ROOT/docker/$dockerfile")"
+    for required in 'FROM build AS snr-build' \
+        'COPY --from=llama-build /llama.cpp /llama.cpp' \
+        'COPY --from=llama-build /src/server/runtime/manifest.json /src/server/runtime/manifest.json' \
+        'RUN bash /tmp/package-snr.sh /llama.cpp /snr-source /snr-out /src/server/runtime/manifest.json'; do
+        printf '%s\n' "$stage" | grep -Fxq "$required" ||
+            fail "$dockerfile: SNR stage missing $required"
+    done
+done
+bash -n "$ROOT/docker/package-snr.sh" || fail "SNR packager syntax"
+
 [ "$FAILED" -eq 0 ] && echo "snr launcher: ok"
 exit "$FAILED"
