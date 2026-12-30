@@ -358,7 +358,14 @@ static int add_prefill(Strv *command)
 
 int snr_backend_context_from_env(int64_t *context)
 {
-	return required_number("SPEARKA_SNR_CONTEXT", 1, SNR_BACKEND_MAX_CONTEXT, context);
+	const char *batch = sp_strip(sp_env_get("SPEARKA_SNR_PREFILL_BATCH", ""));
+	int64_t number;
+
+	if (!sp_empty(batch) && bounded("SPEARKA_SNR_PREFILL_BATCH", batch, 2, 8, &number) < 0)
+		return -1;
+
+	return required_number("SPEARKA_SNR_CONTEXT", 1, sp_empty(batch) ? SNR_BACKEND_MAX_CONTEXT :
+			       SNR_BACKEND_MAX_BATCH_CONTEXT, context);
 }
 
 /** @brief Adds the explicitly selected local sampling parameters. */

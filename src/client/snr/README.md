@@ -63,7 +63,7 @@ snr-token-client CLIENT_GGUF < local_text > local_embeddings
 - `CLIENT_GGUF` is the package written by `snr-client-model-export` (server build): GGUF v3,
   architecture `qwen4exp`, `snr.client_package.version` 1, and the single tensor
   `token_embd.weight`, Q8_0, 2048 × 248320. Anything else is refused.
-- Input is 1 to 65536 bytes and at most 4096 tokens. No special token is added, and special-token
+- Input is 1 to 65536 bytes and at most 8192 tokens. No special token is added, and special-token
   text is not interpreted. A trailing newline is part of the text.
 - libllama loads the vocabulary only, without GPU layers. Each embedding row is read from the file
   and dequantized locally.
@@ -784,6 +784,8 @@ The outputs are optional, but at least one is required:
 ### Bounded network prefill (SNBK v4)
 
 `--prefill-batch 2..8` opts into v4 on both sides of the SSH transport (CPU worker only).
+The explicit v4 context can hold up to 8192 positions (v3 keeps its 4096 limit);
+this is a capacity limit, not a claim of long-context numerical qualification.
 The client sends consecutive rows for the attention cut, processes their HC outputs locally,
 then sends the MoE rows; only then does the batch traverse the next block. The worker still
 computes each row in increasing position order for the state of that block. PLE history stays

@@ -23,12 +23,13 @@
 /** @brief Largest context of a worker, in tokens, and largest prompt, in bytes. */
 
 #define SNR_BACKEND_MAX_CONTEXT 4096
+#define SNR_BACKEND_MAX_BATCH_CONTEXT 8192
 #define SNR_BACKEND_MAX_PROMPT 65536
 
 /**
  * @brief Reads the context of the worker from SPEARKA_SNR_CONTEXT.
  *
- * @param context  Receives 1 to SNR_BACKEND_MAX_CONTEXT tokens.
+ * @param context  Receives the context within the explicitly selected protocol limit.
  * @return 0, or -1 with a pending error.
  * @exception ModelBackendConfigurationError when it is not set or is invalid.
  */

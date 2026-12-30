@@ -969,6 +969,17 @@ static void test_batch(void)
 {
 	using namespace snr::block;
 	const Mode mode = {batch_version, 2, 3};
+	uint8_t limit_raw[chain_header_size];
+	Header limit_header = {};
+
+	check(!BlockProtocol::check_mode({batch_version, 40, max_batch_context}), "v4 extended context");
+	check_rejected(BlockProtocol::check_mode({batch_version, 40, max_batch_context + 1}),
+		       &ValueError, "v4 excessive context");
+	BlockProtocol::pack({attention_op, row_size, 2, batch_version, 39, max_batch_context - 1}, limit_raw);
+	check(!BlockProtocol::parse(limit_raw, &limit_header, batch_version), "v4 last position");
+	BlockProtocol::pack({attention_op, row_size, 2, batch_version, 39, max_batch_context}, limit_raw);
+	check_rejected(BlockProtocol::parse(limit_raw, &limit_header, batch_version), &ValueError,
+		       "v4 excess position");
 	bytes requests, replies, caps(prefix_caps_size), input, output, got;
 	uint64_t id = 1;
 

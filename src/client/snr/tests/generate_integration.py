@@ -438,6 +438,15 @@ class Checker:
 			require(all(self.read(name) == data for name, data in baseline.items()), "changed batch result")
 			self.clear()
 
+		# An extended capacity changes only the negotiated context, not these short results.
+		extended = options[:]
+		extended[extended.index("--context") + 1] = "8192"
+		worker = BatchWorker(SIMPLE.plan, 8192, len(SIMPLE.tokens), 8)
+		status, errors = self.run_client(worker, [*extended, "--prefill-batch", "8"])
+		require(status == 0, errors)
+		require(all(self.read(name) == data for name, data in baseline.items()), "extended context changed results")
+		self.clear()
+
 		# The head need not project unused prompt positions without a logits file.
 		short = options[:]
 		index = short.index("--output-logits")
@@ -498,7 +507,8 @@ class Checker:
 				("NUL", model, prompt(b"ab\0c"), None, "NUL byte"),
 				("not UTF-8", model, prompt(b"ab\xff"), None, ""),
 				("long prompt", model, prompt(PROMPT, 3), None, "the prompt has 4 tokens"),
-				("context", model, prompt(PROMPT, 4097), None, "outside permitted range"),
+				("v3 context", model, prompt(PROMPT, 4097), None, "SNBK version 3 cannot run"),
+				("excess context", model, prompt(PROMPT, 8193), None, "outside permitted range"),
 				("no sampling", model, prompt(PROMPT), (), "are required"),
 				("random sampling", model, prompt(PROMPT), ("--sampling", "random"),
 				 "sampling must be greedy or harness"),

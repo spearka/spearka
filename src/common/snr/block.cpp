@@ -144,7 +144,7 @@ int BlockProtocol::check_mode(const Mode &mode)
 		return 0;
 	if ((mode.version == prefix_version || mode.version == batch_version) &&
 	    mode.blocks && mode.blocks <= main_blocks &&
-	    mode.context && mode.context <= max_context)
+	    mode.context && mode.context <= (mode.version == batch_version ? max_batch_context : max_context))
 		return 0;
 
 	return SP_RAISE_INT(&ValueError, "SNBK version %u cannot run %u blocks with a context of %u",
@@ -186,7 +186,8 @@ static int block_check(const Header &header)
 	if ((hello || !block_located(header.version)) && (header.layer || header.position))
 		return SP_RAISE_INT(&ValueError, "SNBK block or position in a frame that has none");
 	if (header.layer >= main_blocks ||
-	    header.position > (prefix ? max_context - 1 : max_position))
+	    header.position > (prefix ? (header.version == batch_version ? max_batch_context :
+				max_context) - 1 : max_position))
 		return SP_RAISE_INT(&ValueError, "SNBK block %u or position %u out of range",
 				    header.layer, header.position);
 

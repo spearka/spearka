@@ -266,8 +266,8 @@ int ModelRunner::run_batch(BlockClient *client, uint32_t position, const std::ve
 	std::vector<floats> current(n), next;
 	double start = now_ms();
 
-	if (!n || n > max_batch_rows || tokens.size() != n || position >= max_context ||
-	    n > max_context - position)
+	if (!n || n > max_batch_rows || tokens.size() != n || position >= max_batch_context ||
+	    n > max_batch_context - position)
 		return SP_RAISE_INT(&ValueError, "invalid SNR prefill batch");
 
 	for (size_t i = 0; i < n; i++)

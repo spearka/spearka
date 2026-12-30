@@ -27,7 +27,7 @@
 
 namespace snr::block {
 
-static_assert(max_context <= attention::max_positions);
+static_assert(max_batch_context <= attention::max_positions);
 
 /**
  * @brief The two stages of one block and its own state.
@@ -198,7 +198,7 @@ static int block_options(int argc, char **argv, Options *opts)
 			if (ffn::FfnProtocol::number(value, 1, main_blocks, &blocks) < 0)
 				return -1;
 		} else if (!strcmp(key, "--context")) {
-			if (ffn::FfnProtocol::number(value, 1, max_context, &context) < 0)
+			if (ffn::FfnProtocol::number(value, 1, max_batch_context, &context) < 0)
 				return -1;
 		} else if (!strcmp(key, "--protocol")) {
 			if (protocol || ffn::FfnProtocol::number(value, batch_version, batch_version, &protocol) < 0)

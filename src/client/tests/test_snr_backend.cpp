@@ -423,6 +423,14 @@ static void test_configuration(void)
 	refuse_setting("SPEARKA_SNR_PREFILL_BATCH", "1");
 	refuse_setting("SPEARKA_SNR_PREFILL_BATCH", "9");
 	configure();
+	sp_env_set("SPEARKA_SNR_PREFILL_BATCH", "8");
+	sp_env_set("SPEARKA_SNR_CONTEXT", "8192");
+	SP_EXPECT(selected() != NULL);
+	sp_env_set("SPEARKA_SNR_CONTEXT", "8193");
+	SP_EXPECT(selected() == NULL);
+	SP_EXPECT(sp_contains(sp_err_msg(), "SPEARKA_SNR_CONTEXT"));
+	sp_err_clear();
+	configure();
 	sp_env_set("SPEARKA_SNR_BACKEND", "cuda");
 	sp_env_set("SPEARKA_SNR_PREFILL_BATCH", "8");
 	SP_EXPECT(selected() == NULL);

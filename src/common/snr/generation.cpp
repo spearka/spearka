@@ -19,7 +19,7 @@
 namespace snr::generation {
 
 const char *const usage =
-	"--prompt-file FILE --sampling greedy|harness [--temperature 0..2] [--seed N] --max-new-tokens 1..4096 --context 1..4096\n"
+	"--prompt-file FILE --sampling greedy|harness [--temperature 0..2] [--seed N] --max-new-tokens 1..4096 --context 1..8192\n"
 	"    [--parse-special] [--output-text FILE] [--output-tokens FILE] [--output-logits FILE]\n"
 	"    [--progress-file FILE]";
 
@@ -71,7 +71,8 @@ int Options::parse(int argc, char **argv, int index)
 			continue;
 		if (*option.value)
 			return SP_RAISE_INT(&ValueError, "repeated option: %s", name);
-		if (ffn::FfnProtocol::number(value, 1, max_context, option.value) < 0)
+		if (ffn::FfnProtocol::number(value, 1, option.value == &context ? max_context :
+					     max_generated_tokens, option.value) < 0)
 			return -1;
 		return 2;
 	}

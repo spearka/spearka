@@ -134,7 +134,8 @@ int SplitEngine::create(const ClientOptions &opts)
 
 	/* Without an embedding, the head refuses a model with a tied output. */
 
-	if (text::TextModel::create(&vocabulary, opts.client) < 0 ||
+	if (block::BlockProtocol::check_mode(mode) < 0 ||
+	    text::TextModel::create(&vocabulary, opts.client) < 0 ||
 	    runner.create(opts.packages) < 0 ||
 	    head::OutputHead::create(&output, opts.head, NULL) < 0 || check_model() < 0)
 		return -1;

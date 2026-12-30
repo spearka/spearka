@@ -43,6 +43,7 @@ constexpr uint32_t max_context = 4096;
 constexpr uint32_t batch_version = 4;
 constexpr uint32_t batch_graph_id = 0x51424c33;
 constexpr uint32_t max_batch_rows = 8;
+constexpr uint32_t max_batch_context = 8192;
 
 /* The reference model has 40 main blocks. The MTP blocks, after them, have no place here. */
 
@@ -71,7 +72,7 @@ constexpr size_t row_size = hidden * frame_tokens * sizeof(float);
  * @brief What a peer runs on one connection: the blocks 0 to blocks - 1.
  *
  * The default is version 1, which has block 0 only. The context is the largest number of
- * tokens of the sequence in version 3, and 0 in the others, which do not state a limit.
+ * tokens of the sequence in versions 3 and 4, and 0 in the older versions.
  */
 
 struct Mode {

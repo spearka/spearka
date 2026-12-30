@@ -150,8 +150,11 @@ int TextModel::tokenize(const std::string &text, bool add_special, bool parse_sp
 		return SP_RAISE_INT(&ValueError, "invalid local text length");
 
 	count = llama_tokenize(vocab, text.data(), length, NULL, 0, add_special, parse_special);
-	if (count >= 0 || count < -max_tokens)
-		return SP_RAISE_INT(&ValueError, "token count outside PoC bound");
+	if (count >= 0)
+		return SP_RAISE_INT(&ValueError, "invalid tokenizer count");
+	if (count < -max_tokens)
+		return SP_RAISE_INT(&ValueError, "local prompt has %lld tokens; tokenizer limit is %d",
+				    -static_cast<long long>(count), max_tokens);
 
 	tokens->resize(static_cast<size_t>(-count));
 	if (llama_tokenize(vocab, text.data(), length, tokens->data(), -count, add_special,

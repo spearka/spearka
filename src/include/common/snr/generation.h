@@ -14,9 +14,10 @@
 
 namespace snr::generation {
 
-/* The largest context of SNBK version 3. */
+/* The largest supported generation context and independent output cap. */
 
-constexpr unsigned max_context = 4096;
+constexpr unsigned max_context = 8192;
+constexpr unsigned max_generated_tokens = 4096;
 constexpr size_t max_prompt_bytes = 65536;
 
 /** @brief Why a generation ended. */

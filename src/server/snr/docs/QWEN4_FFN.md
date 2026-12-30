@@ -2039,3 +2039,32 @@ the mock generation also tests v4 capacities 2, 3 and 8, multiple
 batches, exact artifacts, invalid size, wrong reply and no SSH on local
 UTF-8 and context refusal. The real A/B prefill each used one batch;
 real long or agentic multi-batch sequences remain to be qualified.
+
+### Explicit v4 context capacity for agentic requests
+
+An isolated tracked skill-gate fixture (one local rule, one local skill,
+no client state or RAG index) exercised the real harness context composer.
+The native tokenizer measured 4715 input tokens and refused the previous
+4096 limit before SSH. The error now reports counts only; it does not
+print prompt contents or token IDs. The explicit CPU v4 context ceiling
+is 8192, while v3 remains 4096 and the generation output cap is unchanged.
+There is no silent truncation or fallback. Actual REDS metadata planning
+at 8192 and 40 blocks reported 35840709120 bytes of weights, 276561920
+bytes of states, total 36385706496 bytes (34701 MiB); a 1 MiB budget
+correctly refused before loading. Targeted client 4/4, server 2/2,
+reference 1/1 and host 3/3 passed (680 SNR checks, zero failures).
+
+A separate short synthetic run from the container over the existing
+strict SSH connection to the authorized canonical REDS hostname used
+CPU SNBK v4, 40 blocks, context capacity 8192 and prefill batch 8. The
+host-only alias was not resolvable in the container; no SSH policy or
+known-hosts configuration was changed. Worker SHA256
+`601400be53c904a138d4a99d99eca2e440e58664c6a2e567566e1f230e0f2b5b`.
+For the existing local five-token prompt A, 12 generated tokens and 16
+decoded positions, all three comparisons (text, token record, logits)
+against archived CPU SNR A were byte-exact. Logits SHA256
+`83a00ac8396a95654beec22cfcce2c3dcfabd99081be83ac9bc011bdd263552d`;
+private artifacts under `build/snr-phase4-489b7443/context-fqdn-1ca639fe`.
+Prefill 2214.34 ms, decode 14815.3 ms, one run only. This verifies the
+negotiated capacity and short inference path, not 8192 executed positions,
+not a full agentic tool loop or an independent autoregressive oracle.

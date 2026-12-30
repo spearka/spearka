@@ -367,7 +367,8 @@ static void test_options(void)
 		{"--prompt-file", "p", "--sampling", "greedy", "--max-new-tokens", "1", "--context", "1"},
 		{"--max-new-tokens", "0"},
 		{"--max-new-tokens"},
-		{"--context", "4097"},
+		{"--context", "8193"},
+		{"--max-new-tokens", "4097"},
 		{"--context", "4", "--context", "4"},
 		{"--prompt-file"},
 		{"--prompt-file", "p", "--prompt-file", "p"},
@@ -379,7 +380,7 @@ static void test_options(void)
 		      "--seed", "4294967295", "--max-new-tokens", "1", "--context", "1",
 		      "--output-text", out}), "valid harness sampling");
 	check(!parse({"--prompt-file", "p", "--sampling", "greedy", "--max-new-tokens", "4096",
-		      "--context", "4096", "--parse-special", "--output-text", out}), "valid options");
+		      "--context", "8192", "--parse-special", "--output-text", out}), "valid options");
 	for (i = 0; i < refused.size(); i++) {
 		check(parse(refused[i]) == -1 && sp_err_is(&ValueError),
 		      "refused options " + std::to_string(i));

@@ -561,8 +561,8 @@ any connection.
    * - ``SPEARKA_SNR_BLOCKS``
      - number of main blocks of the model, 2 to 40
    * - ``SPEARKA_SNR_CONTEXT``
-     - tokens the worker can hold, prompt included, 1 to 4096; ``SPEARKA_CTX``
-       does not apply
+     - tokens the worker can hold, prompt included: 1 to 4096 in v3, or 1 to 8192
+       with explicit CPU v4 prefill; ``SPEARKA_CTX`` does not apply
    * - ``SPEARKA_SNR_PREFILL_BATCH``
      - optional 2 to 8, CPU worker only; explicitly selects SNBK v4 on both peers,
        grouping consecutive prompt positions without changing FP32 values. Unset uses v3.
