@@ -9,6 +9,8 @@
 
 namespace snr::block {
 
+/** @brief Refuses unbounded or unified-memory execution before probing the device. */
+
 int DevicePreflight::check_options(const Mode &mode, uint64_t limit, const char *unified)
 {
 	if (!limit)
@@ -29,6 +31,8 @@ int DevicePreflight::check_options(const Mode &mode, uint64_t limit, const char 
 	return 0;
 }
 
+/** @brief Accumulates the explicitly accounted allocations before enforcing the limit. */
+
 int DevicePreflight::check_plan(const BlockPlan &plan, uint64_t limit, uint64_t *needed)
 {
 	uint64_t sum = working_memory + device_pool + plan.full.size() * device_block_padding;
@@ -44,6 +48,8 @@ int DevicePreflight::check_plan(const BlockPlan &plan, uint64_t limit, uint64_t 
 
 	return 0;
 }
+
+/** @brief Checks dedicated memory and leaves the configured margin for other processes. */
 
 int DevicePreflight::check_device(DeviceProbe *probe, unsigned device, uint64_t needed)
 {
