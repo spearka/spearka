@@ -846,6 +846,36 @@ For `N` = 1, 2, 3, then 4, and only if the previous run passed:
   `GGML_CUDA_DISABLE_GRAPHS=1` in the environment of the worker separates the graphs from the kernels.
 - A prefix that passes says nothing about the 36 other blocks, longer contexts or the QSA selection.
 
+### First real REDS CUDA run (2026-12-30)
+
+The RTX PRO 6000 Blackwell made 7,683 MiB available without stopping any service.
+The isolated worker from `3121360c` (SHA-256
+`1670f9a4034db240b4d0b39b4647bae7c643f46b45e0f6ed379c67389188b2ac`)
+ran the original block-0 six-row synthetic embedding fixture with SNBK v3,
+context 16, device 0 and memory limit 1,650 MiB. The actual preflight reported
+1,721,443,072 bytes needed, a 1,073,741,824-byte margin and 7,473,004,544
+bytes free. The unit exited zero and the worker returned six complete rows.
+The local result and the saved CPU llama.cpp oracle were both 196,608 bytes:
+
+| Artifact | SHA-256 |
+|---|---|
+| CUDA SNR | `1b1c476fddd418d2c0b3d6d293f5173763478511c6a823c729d624f00c542aa3` |
+| CPU original oracle | `d32ad564957713aaaa3e988ed141973b958ea0228a5eabfa2f002701705c7907` |
+
+The descriptive comparison found max absolute error 0.00368583202,
+RMS 0.0000945028608, global normalized RMS 0.00160495197 and worst
+stream normalized RMS 0.00304388899. These are observations, not acceptance
+thresholds: no numerical CUDA PASS is assigned before calibration on an
+independent reference. A single cold run measured p50 23.8018 ms and
+p95 63.325 ms per row, 177.611 ms total and 98,688 bytes in each direction
+excluding hello. This is not a speedup benchmark. Peak worker memory was
+not sampled. The GPU returned to 7,683 MiB free, the existing processes
+were unchanged and the inference service health check remained OK.
+The run log and output are in the private local validation tree
+`build/snr-phase4-489b7443/reds-cuda-3121360c/prefix1-20261230/`.
+Full 40-block GPU execution remains unqualified and does not fit the
+currently free memory. No client data, prompt or token IDs were transferred.
+
 ### Tests of the protocol and of the worker
 
 The protocol test uses fake stages: frames, order, state across tokens and blocks, version
