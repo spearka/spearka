@@ -941,12 +941,14 @@ Still missing:
   [generations](../../server/snr/docs/QWEN4_FFN.md#observed-generation-with-the-local-cuda-projection-2026-12-29)
   used it, with the largest logit of the CPU runs on all 33 rows. Those runs are not an independent reference,
   and no end-to-end speedup was measured.
-- **The blocks on the REDS GPU.** The CUDA worker was built there, but never computed anything: 1,209 MiB were
-  free, and one block needs 1,642 MiB and a margin of 1,024 MiB. See the
-  [refused plans](../../server/snr/docs/QWEN4_FFN.md#observed-reds-cuda-build-and-refused-plans-2026-12-29).
-- **The QSA selection on the real model.** No sequence was longer than 2,051 tokens. A
-  [test and a program](../../server/snr/docs/QWEN4_FFN.md#selection-beyond-the-budget) check it against scalar
-  formulas, without a recorded run yet. They are not a comparison with the original model.
+- **The blocks on the REDS GPU.** Block 0 ran on the real CUDA worker on 30 December, but its numeric
+  equivalence is not yet qualified. More blocks require sufficient free VRAM and independent calibration.
+  See the [CUDA evidence](../../server/snr/docs/QWEN4_FFN.md).
+- **The QSA selection on the real model.** The
+  [real-weight checker](../../server/snr/docs/QWEN4_FFN.md#observed-real-weight-qsa-selection-2026-12-30)
+  passed its scalar selection checks on 2,063 synthetic hidden rows on REDS CPU, pruning pools at 12
+  positions. The score bounds did not uniquely decide the pruned rankings, and this is not an independent
+  comparison with the original model.
 - **The SPEARKA agent on the real model.** The session gives this client its context and its tools, and reads the
   tool calls from the text, but only mock programs have tested it. There is no streaming, nor sampling other than
   greedy, and 4,096 tokens are little for an agent.

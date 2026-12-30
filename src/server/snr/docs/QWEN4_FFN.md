@@ -499,6 +499,27 @@ build-snr-qsa/snr-qsa-check --layer 3 --tokens 2063 --threads 2 \
   block is not compared with a reference after the boundary. Only a run of the original llama.cpp on more than
   2,051 tokens would be a full oracle; it has not been done.
 
+#### Observed real-weight QSA selection (2026-12-30)
+
+On REDS, the CPU checker built from the pinned GGML tree at `489b7443` and the SNR selection
+code introduced by `41123254` ran on the ten actual attention tensors of block 3
+(Q8_0 projections, BF16 index projections and F32 norms), 2,063 deterministic synthetic hidden
+rows, seed 1, two CPU threads. No text, token IDs, client activations or GPU allocation were involved.
+The private directory is `/home/redsroot/spearka/snr-qsa-cadbb6c0`; executable SHA-256
+`0a0e51bdc36d14dd71c316fa981040937c69815164da60d745cc9e374ab475e4`.
+The user unit `spearka-snr-qsa-cadbb6c0.service` (invocation
+`0d2061ae81e44b82967d93af4d5099d2`) completed with exit 0 in 4.336 s wall time
+(259.5 MB peak memory); its private log SHA-256 is
+`f84d3f836b4a8305872941c1bb8b65841b2fbbed0ea19e0302af8edfec79e318`.
+
+Both chunkings reported 12 pruned positions, 24 rejected pool occurrences and 531,456 selected
+pool occurrences. The first rejection was position 2,051; position 2,062 rejected three pools.
+The selections agreed between chunkings (different_sets=0); output difference was 3.93e-05.
+The dense difference was zero before the boundary and at most 0.018 after it. The scalar-check
+worst score error was 0.0029, worst bound ratio 0.0181. No pruned selection was uniquely
+decided by the conservative scalar score intervals (decided=0, margin=0); this is a bounded
+selection PASS, not proof of exact top-k ranking against an independent llama.cpp graph.
+
 ## Mixture of experts
 
 `snrmoe` is an experimental static library, used by the

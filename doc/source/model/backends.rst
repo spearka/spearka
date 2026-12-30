@@ -710,9 +710,23 @@ A run cut by ``SPEARKA_SNR_MAX_NEW_TOKENS`` or by the context ends as
    candidate activations and may recover token or semantic information; early
    activations, repeated queries and known inputs can be particularly revealing.
    Position, session length, tensor shape, timing and memory or logs on the
-   worker are additional exposure. This is a threat analysis, not measured
-   reconstruction resistance. Until that risk is qualified, use synthetic
-   fixtures only; do not send client data.
+   worker are additional exposure.
+
+   In particular, before the first attention cut, the client copies the token
+   embedding into four identical residual streams, applies the block-0
+   hyper-connection RMS normalization and learned gate, and sends the mixed
+   2,048-element FP32 row. That operation has no position or sequence-history
+   input: it is deterministic for a fixed token embedding and weights. This
+   exposes equality patterns even though the original embedding row and token
+   ID are not transmitted verbatim. Subsequent cuts are context-dependent;
+   the omission of PLE, the output head and sampling from REDS is not an
+   argument for non-invertibility. Each full 40-block decoded position contains
+   80 such activation requests and 80 returned activation rows, or 655,360
+   payload bytes each way (excluding protocol headers and SSH overhead).
+
+   This is an architectural threat analysis, not measured reconstruction
+   resistance. Until that risk is qualified, use synthetic fixtures only;
+   do not send client data.
 
 The prompt and the answer pass through a private temporary directory (mode 0700,
 files of mode 0600), which is removed after a success, an error, a timeout,
