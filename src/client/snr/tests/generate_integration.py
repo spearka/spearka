@@ -409,7 +409,7 @@ class Checker:
 				("context", model, prompt(PROMPT, 4097), None, "outside permitted range"),
 				("no sampling", model, prompt(PROMPT), (), "are required"),
 				("random sampling", model, prompt(PROMPT), ("--sampling", "random"),
-				 "the only sampling mode is greedy"),
+				 "sampling must be greedy or harness"),
 				("missing package", self.model_options(1), prompt(PROMPT), None,
 				 "HC packages"),
 				("extra package", self.model_options(3), prompt(PROMPT), None,
@@ -488,8 +488,13 @@ class Checker:
 	def check_wrapper(self):
 		"""Check that generate mode publishes only if both processes succeed."""
 		arguments = ["--mode", "generate", *self.model_options(), *self.run_options(SIMPLE)]
-		result = self.run_wrapper(0, arguments)
+		progress = os.path.join(os.path.dirname(self.results), "progress")
+		result = self.run_wrapper(0, [*arguments, "--progress-file", progress])
 		require(result.returncode == 0, f"wrapper: {result.returncode}: {result.stderr}")
+		with open(progress, "rb") as file:
+			require(file.read() == b"." * len(SIMPLE.chosen), "wrong liveness count")
+		require(stat.S_IMODE(os.stat(progress).st_mode) == 0o600, "progress not private")
+		os.unlink(progress)
 		self.check_published(SIMPLE, result.stderr)
 		self.clear()
 
@@ -500,6 +505,18 @@ class Checker:
 		require(ssh[-2] == HOST and shlex.split(ssh[-1]) ==
 			[WORKER, "--backend", "cpu", "--blocks", str(BLOCKS), "--context", "16",
 			 "--shard", SHARD], f"wrong ssh command: {ssh}")
+
+		# Sampling settings and seed likewise remain local.
+
+		sampled = ["--mode", "generate", *self.model_options(),
+			   *self.run_options(SIMPLE, ("--sampling", "harness", "--temperature", "0.25",
+						      "--seed", "42"))]
+		result = self.run_wrapper(0, sampled)
+		require(result.returncode == 0, f"sampling wrapper: {result.returncode}: {result.stderr}")
+		self.check_published(SIMPLE, result.stderr)
+		self.clear()
+		with open(self.log, encoding="utf-8") as file:
+			require(json.load(file) == ssh, "sampling parameters reached SSH")
 
 		# The report proves that the client itself succeeded.
 
@@ -518,6 +535,9 @@ class Checker:
 				("device of a CPU head", [*arguments, "--head-device", "0"]),
 				("limit of a CPU head", [*arguments, "--head-memory-limit", "1024"]),
 				("head limit", [*arguments, "--head-backend", "cuda", "--head-memory-limit", "0"]),
+				("bad temperature", [*sampled, "--temperature", "nan"]),
+				("bad seed", [*sampled, "--seed", "4294967296"]),
+				("same progress", [*arguments, "--progress-file", self.outputs["tokens"]]),
 				("same outputs", [*arguments, "--output-text", self.outputs["tokens"]])):
 			result = self.run_wrapper(0, wrong)
 			require(result.returncode == 2, f"{name}: {result.returncode}: {result.stderr}")

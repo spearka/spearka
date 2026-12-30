@@ -7,9 +7,13 @@
 
 #include <client/models/snr_backend.h>
 
+#include <cerrno>
+#include <cmath>
 #include <fcntl.h>
 #include <signal.h>
 #include <string.h>
+#include <sys/stat.h>
+#include <unistd.h>
 
 #include <common/sp_app.h>
 #include <common/sp_fs.h>
@@ -336,12 +340,49 @@ int snr_backend_context_from_env(int64_t *context)
 	return required_number("SPEARKA_SNR_CONTEXT", 1, SNR_BACKEND_MAX_CONTEXT, context);
 }
 
+/** @brief Adds the explicitly selected local sampling parameters. */
+
+static int add_sampling(Strv *command)
+{
+	const char *sampling;
+	const char *temperature;
+	const char *seed = sp_strip(sp_env_get("SPEARKA_SNR_SEED", ""));
+	double value;
+	int64_t number;
+
+	if (required("SPEARKA_SNR_SAMPLING", &sampling) < 0)
+		return -1;
+	if (!sp_streq(sampling, "greedy") && !sp_streq(sampling, "harness"))
+		return SP_RAISE_INT(&ModelBackendConfigurationError,
+				    "SPEARKA_SNR_SAMPLING must be greedy or harness");
+
+	command->extend(Strv::of("--mode", "generate", "--sampling", sampling, NULL));
+	if (sp_streq(sampling, "greedy")) {
+		if (!sp_empty(seed))
+			return SP_RAISE_INT(&ModelBackendConfigurationError,
+					    "SPEARKA_SNR_SEED needs harness sampling");
+		return 0;
+	}
+
+	temperature = sp_strip(sp_env_get("SPEARKA_TEMP", "0.25"));
+	if (!sp_parse_float(temperature, &value) || !std::isfinite(value) || value < 0.0 || value > 2.0)
+		return SP_RAISE_INT(&ModelBackendConfigurationError, "SPEARKA_TEMP must be 0 to 2");
+	command->extend(Strv::of("--temperature", temperature, NULL));
+
+	if (!sp_empty(seed)) {
+		if (bounded("SPEARKA_SNR_SEED", seed, 0, UINT32_MAX, &number) < 0)
+			return -1;
+		command->extend(Strv::of("--seed", sp_fmt("%lld", (long long)number), NULL));
+	}
+
+	return 0;
+}
+
 SnrBackend *SnrBackend::create()
 {
 	SnrBackend *backend = new SnrBackend();
 	const char *python = sp_fs_which("python3", NULL);
 	const char *transport;
-	const char *sampling;
 	int64_t seconds;
 
 	if (sp_empty(python))
@@ -358,15 +399,8 @@ SnrBackend *SnrBackend::create()
 	backend->command = Strv::of(python, NULL);
 
 	if (add_file(backend->command, "-I", transport, "SPEARKA_SNR_TRANSPORT") < 0 ||
-	    required("SPEARKA_SNR_SAMPLING", &sampling) < 0)
+	    add_sampling(backend->command) < 0)
 		return NULL;
-
-	if (!sp_streq(sampling, "greedy"))
-		return static_cast<SnrBackend *>(sp_raise(&ModelBackendConfigurationError,
-							  "SPEARKA_SNR_SAMPLING must be greedy, "
-							  "the only sampling of SNR"));
-
-	backend->command->extend(Strv::of("--mode", "generate", "--sampling", "greedy", NULL));
 
 	if (add_remote(backend->command) < 0 || add_local(backend->command) < 0 ||
 	    snr_backend_context_from_env(&backend->context) < 0 ||
@@ -503,11 +537,48 @@ static int read_text(const char *path, struct snr_result *result)
 }
 
 /**
+ * @brief Delivers the new liveness ticks of the local generation.
+ * @param path     Private progress file; NULL when no callback was requested.
+ * @param request  The call, including the upper bound and callback.
+ * @param count    Number of ticks already delivered.
+ * @param ended    Whether the client has successfully exited.
+ * @return 0, or -1 with a pending error.
+ */
+
+static int read_progress(const char *path, const struct snr_request *request,
+			 int64_t *count, bool ended)
+{
+	struct stat st;
+
+	if (!path)
+		return 0;
+	if (lstat(path, &st) < 0) {
+		if (errno == ENOENT && !ended)
+			return 0;
+		sp_raise_errno(errno, path);
+		return -1;
+	}
+	if (!S_ISREG(st.st_mode) || st.st_uid != geteuid() || (st.st_mode & 0777) != 0600 ||
+	    st.st_size < *count || st.st_size > request->max_new_tokens)
+		return SP_RAISE_INT(&ValueError, "invalid local SNR progress");
+
+	while (*count < st.st_size) {
+		++*count;
+		request->on_token(request->on_token_ctx);
+		SP_PROPAGATE(-1);
+	}
+
+	return 0;
+}
+
+/**
  * @brief Runs the transport to its end, unless it is stopped before.
  *
  * @param argv     The command.
  * @param timeout  Seconds allowed.
  * @param request  The call, for its stop function.
+ * @param progress Private local progress file, or NULL.
+ * @param count    Receives the number of delivered ticks.
  * @param result   Receives the error when the call did not succeed.
  * @return The lines of the error output; NULL with result->error set or with a
  *         pending error.
@@ -515,7 +586,8 @@ static int read_text(const char *path, struct snr_result *result)
  */
 
 static const Strv *run_transport(const Strv *argv, double timeout,
-				 const struct snr_request *request, struct snr_result *result)
+				 const struct snr_request *request, const char *progress,
+				 int64_t *count, struct snr_result *result)
 {
 	struct sp_proc_opts opts = { 0 };
 	struct sp_proc_result *done;
@@ -546,6 +618,12 @@ static const Strv *run_transport(const Strv *argv, double timeout,
 		if (!done) {
 			end_processes(proc);
 
+			return NULL;
+		}
+
+		if ((done->timed_out || !done->returncode) &&
+		    read_progress(progress, request, count, !done->timed_out) < 0) {
+			end_processes(proc);
 			return NULL;
 		}
 
@@ -596,6 +674,8 @@ static int generate_in(const SnrBackend *backend, const char *directory,
 {
 	const char *prompt_path = sp_path_join(directory, "prompt", NULL);
 	const char *text_path = sp_path_join(directory, "text", NULL);
+	const char *progress = request->on_token ? sp_path_join(directory, "progress", NULL) : NULL;
+	int64_t count = 0;
 	Strv *argv = backend->command->copy();
 	const Strv *lines;
 
@@ -609,7 +689,10 @@ static int generate_in(const SnrBackend *backend, const char *directory,
 	if (backend->chat)
 		argv->push("--chat");
 
-	lines = run_transport(argv, backend->timeout, request, result);
+	if (progress)
+		argv->extend(Strv::of("--progress-file", progress, NULL));
+
+	lines = run_transport(argv, backend->timeout, request, progress, &count, result);
 
 	if (!lines)
 		return result->error ? 0 : -1;
@@ -617,6 +700,11 @@ static int generate_in(const SnrBackend *backend, const char *directory,
 	if (!parse_report(lines, result)) {
 		result->error = "SNR ended without a valid report";
 
+		return 0;
+	}
+
+	if (progress && count != result->generated_tokens) {
+		result->error = "SNR progress does not match its final report";
 		return 0;
 	}
 
@@ -663,15 +751,7 @@ static int generate(const SnrBackend *backend, const struct snr_request *request
 
 	sp_err_restore(saved);
 
-	if (status < 0 || result->error)
-		return status;
-
-	if (request->on_token) {
-		request->on_token(request->on_token_ctx);
-		SP_PROPAGATE(-1);
-	}
-
-	return 0;
+	return status;
 }
 
 const char *SnrBackend::discover_model_name()

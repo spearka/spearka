@@ -566,7 +566,9 @@ any connection.
    * - ``SPEARKA_SNR_MAX_NEW_TOKENS``
      - largest number of generated tokens, 1 to 4096
    * - ``SPEARKA_SNR_SAMPLING``
-     - ``greedy``, the only value
+     - ``greedy`` (exact argmax) or ``harness`` (local sampling with the harness settings)
+   * - ``SPEARKA_SNR_SEED``
+     - optional unsigned 32-bit seed for harness sampling only; otherwise seeded locally
    * - ``SPEARKA_SNR_TIMEOUT``
      - seconds allowed for one run (default 3600)
    * - ``SPEARKA_SNR_TRANSPORT``
@@ -693,8 +695,18 @@ A request the backend cannot honour is refused with the reason:
   one user text, of 1 to 65536 bytes.
 - **Recording and replay in the diagnostics.** Both stop while ``SPEARKA_RECORD_TURNS`` or
   ``SPEARKA_REPLAY_TURNS`` is set.
-- **Streaming.** The text arrives in one piece, at the end.
-- **Other sampling.** ``SPEARKA_TEMP`` and ``SPEARKA_THINKING`` have no effect.
+- **Streaming text.** The common harness callback receives one liveness tick for each
+  selected token, including EOG, via a private local progress file. The file holds
+  only opaque bytes, never IDs or text, is not sent to REDS, and is removed with
+  the turn files. The final text and tools are still delivered transactionally;
+  partial text is not returned.
+- **Sampling.** Explicit ``greedy`` ignores temperature. ``harness`` applies the
+  repetition penalty 1.05 over the last 64 tokens (including prompt), top-k 20,
+  top-p 0.8 on untempered scores, then ``SPEARKA_TEMP`` (default 0.25, range 0 to 2).
+  A zero temperature selects the highest penalized logit. This is a local
+  implementation of those settings, not a bitwise reproduction of a different
+  server sampler. With an explicit seed, a given logits/history sequence is
+  reproducible. ``SPEARKA_THINKING`` still does not change the local template.
 - **``--model``.** The packages decide which model runs.
 
 A run cut by ``SPEARKA_SNR_MAX_NEW_TOKENS`` or by the context ends as

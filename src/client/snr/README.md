@@ -750,8 +750,11 @@ python3 src/server/snr/reference/compare_generation.py reference.tokens client.t
   [`--chat`](#conversations---chat) is given. The model metadata
   decide whether BOS or EOS is added. The text of a control token is plain text, unless
   `--parse-special` is given.
-- **Sampling**: `greedy` is the only mode, and must be given. The largest logit wins, the lowest token
-  on a tie. Nothing is random.
+- **Sampling**: `greedy` selects the largest logit, the lowest token on a tie. `harness` applies the
+  last-64-token repetition penalty (1.05), top-k 20, top-p 0.8, then `--temperature 0..2`, which
+  must be given. `--seed N` is an optional local unsigned 32-bit seed. No sampling settings or random
+  state go to the worker. `--progress-file FILE` optionally exposes one opaque byte per selected token
+  locally as it is selected; it is not a transactional text output.
 - **Stop**, in this order: an end-of-generation token of the model metadata, `--max-new-tokens`, then a
   full `--context`. The prompt must fit in the context.
 - **Packages**: one `--hc-package` for each main block, in order. A shorter prefix is refused, as are
@@ -949,9 +952,25 @@ Still missing:
   passed its scalar selection checks on 2,063 synthetic hidden rows on REDS CPU, pruning pools at 12
   positions. The score bounds did not uniquely decide the pruned rankings, and this is not an independent
   comparison with the original model.
+- **Local sampling and liveness (30 December).** A fresh 40-block CPU laptop–REDS run on the existing
+  five-token synthetic prompt used `--sampling harness --temperature 0.25 --seed 42`,
+  context 64 and max 12. It returned exit 0, 12 tokens (max_tokens), 12 opaque progress bytes,
+  3,973,120 finite logits, 61 bytes of text and 16 decoded positions. An independent Python scalar
+  selection over the recorded logits/history and standard MT19937 draws matched 12/12 choices;
+  two choices differed from raw argmax. This checks the local sampler, not the original model oracle.
+  The real run logged row p50 996.423 ms, p95 1049.52 ms, total 15941.5 ms; prefill 5127.43 ms,
+  decode 11490.9 ms; 10,526,752/10,526,776 bytes sent/received excluding hello. A single run,
+  not a speed benchmark. Private artifacts in `build/snr-phase4-489b7443/sampling-progress-20261230`:
+  logits SHA256 `b68f2d0a6ce6420e3b6dce89efedb8538666feeb1e0b434fb4e1933f145fc172`,
+  tokens `9499c483b2352f67a4f124ff3e4c226d3e4fe4971acd0b9480e30290061e81d1`,
+  progress `fb3a85cd297aacb976a843a7a21df19eec92701e4e67a41d1a406e0498c7d307`.
+  Targeted client CTest 5/5 and host CTest 3/3 (654 backend checks, zero failures) exercised
+  local-only sampling options, liveness, cancellation after a live tick, wrong progress count and
+  cleanup. No prompts, token IDs or sampling state on the SNBK wire.
 - **The SPEARKA agent on the real model.** The session gives this client its context and its tools, and reads the
-  tool calls from the text, but only mock programs have tested it. There is no streaming, nor sampling other than
-  greedy, and 4,096 tokens are little for an agent.
+  tool calls from the text, but only mock programs have tested that native path. Local per-token liveness
+  ticks and harness sampling are implemented and tested with synthetic fixtures and a real split raw
+  generation, not yet validated in real agentic generation. Final text is transactional, and 4,096 tokens are little for an agent.
 - **Confidentiality.** Keeping text and token IDs local does not stop a worker from inferring them
   from activations, and this has not been evaluated. A session sends the activations of the project's context:
   use only a worker trusted with it, or synthetic data.

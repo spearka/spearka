@@ -5,6 +5,7 @@
 
 import argparse
 import contextlib
+import math
 import os
 import re
 import shlex
@@ -76,7 +77,8 @@ def has_generation_options(options):
 	       any(value is not None for value in (options.prompt_file, options.client_package,
 						   options.head_package, options.sampling,
 						   options.max_new_tokens, options.head_backend,
-						   options.head_device, options.head_memory_limit))
+						   options.head_device, options.head_memory_limit,
+						   options.progress_file, options.temperature, options.seed))
 
 
 def check_devices(parser, options):
@@ -109,6 +111,14 @@ def check_generation(parser, options):
 		parser.error("--input-f32, --output-f32, --rounds and --verify do not exist in generate mode")
 	if options.chat and options.parse_special:
 		parser.error("--chat and --parse-special are incompatible")
+	if options.sampling == "greedy" and (options.temperature is not None or options.seed is not None):
+		parser.error("temperature and seed need harness sampling")
+	if options.sampling == "harness" and (options.temperature is None or
+					       not math.isfinite(options.temperature) or
+					       not 0 <= options.temperature <= 2):
+		parser.error("harness sampling needs a temperature from 0 to 2")
+	if options.seed is not None and not 0 <= options.seed <= 4294967295:
+		parser.error("seed must be an unsigned 32-bit integer")
 	if options.blocks is None:
 		options.blocks = len(options.hc_package)
 	check_blocks(parser, options)
@@ -121,6 +131,8 @@ def check_generation(parser, options):
 	if not 1 <= os.path.getsize(options.prompt_file) <= MAX_PROMPT_BYTES:
 		parser.error(f"the prompt must hold 1 to {MAX_PROMPT_BYTES} bytes")
 	paths = [os.path.abspath(path) for _, path in outputs]
+	if options.progress_file is not None:
+		paths.append(os.path.abspath(options.progress_file))
 	if len(set(paths)) != len(paths):
 		parser.error("the outputs need different names")
 	for path in paths:
@@ -197,7 +209,9 @@ def parse_options():
 			    help="generate: local CUDA device of the output projection (default: 0)")
 	parser.add_argument("--head-memory-limit", type=int, metavar="MIB",
 			    help="generate: the client refuses to use more memory on its device")
-	parser.add_argument("--sampling", choices=("greedy",), help="generate: the only mode")
+	parser.add_argument("--sampling", choices=("greedy", "harness"), help="generate: local sampling")
+	parser.add_argument("--temperature", type=float, help="generate: harness temperature, 0 to 2")
+	parser.add_argument("--seed", type=int, help="generate: optional local unsigned 32-bit seed")
 	parser.add_argument("--max-new-tokens", type=int, help="generate: largest number of new tokens")
 	parser.add_argument("--parse-special", action="store_true",
 			    help="generate: read control tokens in the text of the prompt")
@@ -207,6 +221,8 @@ def parse_options():
 	parser.add_argument("--output-text", metavar="FILE", help="generate: new local file")
 	parser.add_argument("--output-tokens", metavar="FILE", help="generate: new local file")
 	parser.add_argument("--output-logits", metavar="FILE", help="generate: new local file")
+	parser.add_argument("--progress-file", metavar="FILE",
+			    help="generate: local opaque byte per selected token")
 	options = parser.parse_args()
 
 	if (options.input_f32 is None) != (options.output_f32 is None):
@@ -367,6 +383,12 @@ def run_snbk(options):
 			client.append("--parse-special")
 		if options.chat:
 			client.append("--chat")
+		if options.progress_file is not None:
+			client.extend(("--progress-file", options.progress_file))
+		if options.temperature is not None:
+			client.extend(("--temperature", str(options.temperature)))
+		if options.seed is not None:
+			client.extend(("--seed", str(options.seed)))
 	else:
 		outputs = [("--output-f32", options.output_f32)]
 		client.extend(("--input-f32", options.input_f32))

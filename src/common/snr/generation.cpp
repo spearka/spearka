@@ -5,6 +5,7 @@
 #include <common/snr/generation.h>
 #include <common/snr/ffn.h>
 #include <common/sp_fs.h>
+#include <common/sp_str.h>
 
 #include <sys/stat.h>
 #include <unistd.h>
@@ -12,12 +13,15 @@
 #include <cerrno>
 #include <chrono>
 #include <cmath>
+#include <random>
+#include <exception>
 
 namespace snr::generation {
 
 const char *const usage =
-	"--prompt-file FILE --sampling greedy --max-new-tokens 1..4096 --context 1..4096\n"
-	"    [--parse-special] [--output-text FILE] [--output-tokens FILE] [--output-logits FILE]";
+	"--prompt-file FILE --sampling greedy|harness [--temperature 0..2] [--seed N] --max-new-tokens 1..4096 --context 1..4096\n"
+	"    [--parse-special] [--output-text FILE] [--output-tokens FILE] [--output-logits FILE]\n"
+	"    [--progress-file FILE]";
 
 int Options::parse(int argc, char **argv, int index)
 {
@@ -27,9 +31,12 @@ int Options::parse(int argc, char **argv, int index)
 	} texts[] = {
 		{"--prompt-file", &prompt},
 		{"--sampling", &sampling},
+		{"--temperature", &temperature},
+		{"--seed", &seed},
 		{"--output-text", &text},
 		{"--output-tokens", &tokens},
-		{"--output-logits", &logits}
+		{"--output-logits", &logits},
+		{"--progress-file", &progress}
 	};
 	const struct {
 		const char *name;
@@ -75,18 +82,32 @@ int Options::parse(int argc, char **argv, int index)
 int Options::check(void) const
 {
 	struct stat st;
+	double temp;
+	int64_t number;
 
 	if (!prompt || !sampling || !max_new_tokens || !context)
 		return SP_RAISE_INT(&ValueError, "--prompt-file, --sampling, --max-new-tokens and --context "
 				    "are required");
-	if (strcmp(sampling, "greedy"))
-		return SP_RAISE_INT(&ValueError, "the only sampling mode is greedy");
+	if (strcmp(sampling, "greedy") && strcmp(sampling, "harness"))
+		return SP_RAISE_INT(&ValueError, "sampling must be greedy or harness");
+	if (!strcmp(sampling, "greedy") && (temperature || seed))
+		return SP_RAISE_INT(&ValueError, "temperature and seed need harness sampling");
+	if (!strcmp(sampling, "harness") &&
+	    (!temperature || !sp_parse_float(temperature, &temp) || !std::isfinite(temp) ||
+	     temp < 0.0 || temp > 2.0))
+		return SP_RAISE_INT(&ValueError, "harness sampling needs a temperature from 0 to 2");
+	if (seed && (!sp_parse_int(seed, &number) || number < 0 || number > UINT32_MAX))
+		return SP_RAISE_INT(&ValueError, "seed must be an unsigned 32-bit integer");
 	if (!text && !tokens && !logits)
 		return SP_RAISE_INT(&ValueError, "give at least one output file");
 
 	/* Early refusal only: link() is what prevents overwriting. */
 
 	for (const char *path : {text, tokens, logits})
+		if (path && progress && !strcmp(path, progress))
+			return SP_RAISE_INT(&ValueError, "the progress file needs its own name");
+
+	for (const char *path : {text, tokens, logits, progress})
 		if (path && (!lstat(path, &st) || errno != ENOENT))
 			return SP_RAISE_INT(&OSError, "an output exists or its path is not usable");
 
@@ -237,6 +258,7 @@ struct Outputs {
 	PrivateFile text;
 	PrivateFile tokens;
 	PrivateFile logits;
+	PrivateFile progress;
 };
 
 /** @brief Publishes all the outputs, or none. @return 0, or -1 with pending OSError. */
@@ -303,6 +325,86 @@ int greedy(const std::vector<float> &logits, int32_t *token)
 	return 0;
 }
 
+int harness_sample(const std::vector<float> &logits, const std::vector<int32_t> &history,
+		   double temperature, double uniform, int32_t *token)
+{
+	std::vector<float> scores = logits;
+	std::vector<int32_t> order;
+	std::vector<double> weights;
+	double total = 0.0, cumulative = 0.0;
+	int32_t largest;
+	size_t keep;
+
+	if (!std::isfinite(temperature) || temperature < 0.0 || temperature > 2.0 ||
+	    !std::isfinite(uniform) || uniform < 0.0 || uniform >= 1.0)
+		return SP_RAISE_INT(&ValueError, "invalid sampling parameters");
+	if (greedy(scores, &largest) < 0)
+		return -1;
+
+	/* Apply the penalty once per distinct recent token, including the prompt. */
+
+	std::vector<bool> seen(scores.size(), false);
+	for (size_t i = history.size() > 64 ? history.size() - 64 : 0; i < history.size(); i++) {
+		const int32_t id = history[i];
+
+		if (id < 0 || static_cast<size_t>(id) >= scores.size())
+			return SP_RAISE_INT(&ValueError, "invalid token in sampling history");
+		if (!seen[id]) {
+			scores[id] = scores[id] < 0 ? scores[id] * 1.05f : scores[id] / 1.05f;
+			seen[id] = true;
+		}
+	}
+
+	if (greedy(scores, &largest) < 0)
+		return -1;
+	if (temperature == 0.0) {
+		*token = largest;
+		return 0;
+	}
+
+	/* Stable token-ID tie break, top-k, then nucleus on untempered logits. */
+
+	order.reserve(scores.size());
+	for (size_t i = 0; i < scores.size(); i++)
+		order.push_back(static_cast<int32_t>(i));
+	keep = std::min<size_t>(20, order.size());
+	std::partial_sort(order.begin(), order.begin() + keep, order.end(), [&](int32_t a, int32_t b) {
+		return scores[a] == scores[b] ? a < b : scores[a] > scores[b];
+	});
+	order.resize(keep);
+
+	for (int32_t id : order) {
+		weights.push_back(std::exp(static_cast<double>(scores[id]) - scores[largest]));
+		total += weights.back();
+	}
+	for (keep = 0; keep < order.size(); keep++) {
+		cumulative += weights[keep];
+		if (cumulative >= 0.8 * total) {
+			++keep;
+			break;
+		}
+	}
+	order.resize(keep);
+
+	/* Re-normalize the retained logits at the requested temperature. */
+
+	total = cumulative = 0.0;
+	for (size_t i = 0; i < order.size(); i++) {
+		weights[i] = std::exp((static_cast<double>(scores[order[i]]) - scores[largest]) /
+				      temperature);
+		total += weights[i];
+	}
+	for (size_t i = 0; i < order.size(); i++) {
+		cumulative += weights[i];
+		if (uniform * total < cumulative || i + 1 == order.size()) {
+			*token = order[i];
+			return 0;
+		}
+	}
+
+	return SP_RAISE_INT(&ValueError, "sampling selected no token");
+}
+
 /** @brief Writes the tokens as lines "prompt ID" and "generated ID", then "stop REASON". */
 
 static std::string generation_tokens(const std::vector<int32_t> &tokens, const Report &report)
@@ -334,7 +436,24 @@ static int generation_run(const Options &opts, Engine *engine, Report *report, O
 	std::string prompt, text, lines;
 	uint32_t position;
 	int32_t next;
-	double start, decoding;
+	double start, decoding, temperature = 0.0;
+	int64_t seed = 0;
+	std::mt19937 random;
+	const bool sampled = !strcmp(opts.sampling, "harness");
+
+	if (sampled) {
+		sp_parse_float(opts.temperature, &temperature);
+		if (opts.seed) {
+			sp_parse_int(opts.seed, &seed);
+			random.seed(static_cast<uint32_t>(seed));
+		} else if (temperature > 0.0) {
+			try {
+				random.seed(std::random_device{}());
+			} catch (const std::exception &) {
+				return SP_RAISE_INT(&OSError, "could not seed local sampling");
+			}
+		}
+	}
 
 	if (generation_prompt(opts.prompt, &prompt) < 0 ||
 	    engine->tokenize(prompt, opts.parse_special, &tokens) < 0)
@@ -362,10 +481,21 @@ static int generation_run(const Options &opts, Engine *engine, Report *report, O
 		if (position + 1 == report->prompt_tokens)
 			decoding = generation_now();
 
-		if (greedy(logits, &next) < 0)
+		if (sampled) {
+			const double uniform = (static_cast<double>(random()) + 0.5) / 4294967296.0;
+
+			if (harness_sample(logits, tokens, temperature, uniform, &next) < 0)
+				return -1;
+		} else if (greedy(logits, &next) < 0) {
 			return -1;
+		}
 		tokens.push_back(next);
 		report->generated_tokens++;
+
+		/* A local liveness tick, never a token ID or a piece of text. */
+
+		if (out->progress.append(".", 1) < 0)
+			return -1;
 
 		if (engine->is_eog(next)) {
 			report->stop = Stop::EOG;
@@ -381,7 +511,7 @@ static int generation_run(const Options &opts, Engine *engine, Report *report, O
 	report->prefill_ms = decoding - start;
 	report->decode_ms = generation_now() - decoding;
 
-	if (engine->end() < 0)
+	if (engine->end() < 0 || out->progress.seal() < 0)
 		return -1;
 
 	lines = generation_tokens(tokens, *report);
@@ -398,9 +528,13 @@ int generate(const Options &opts, Engine *engine, Report *report)
 	int rc = -1;
 
 	*report = {};
-	if (!out.text.open(opts.text) && !out.tokens.open(opts.tokens) && !out.logits.open(opts.logits))
+	if (!out.text.open(opts.text) && !out.tokens.open(opts.tokens) && !out.logits.open(opts.logits) &&
+	    !out.progress.open(opts.progress) && !out.progress.publish())
 		rc = generation_run(opts, engine, report, &out);
 
+	if (rc < 0)
+		out.progress.withdraw();
+	out.progress.discard();
 	out.text.discard();
 	out.tokens.discard();
 	out.logits.discard();

@@ -17,6 +17,7 @@
 using snr::generation::Engine;
 using snr::generation::generate;
 using snr::generation::greedy;
+using snr::generation::harness_sample;
 using snr::generation::Options;
 using snr::generation::Report;
 using snr::generation::Stop;
@@ -131,6 +132,7 @@ struct Files {
 	std::string text = path("out/text");
 	std::string tokens = path("out/tokens");
 	std::string logits = path("out/logits");
+	std::string progress = path("out/progress");
 
 	Options options(const std::string &content, unsigned max_new_tokens, unsigned context) const
 	{
@@ -142,6 +144,7 @@ struct Files {
 		opts.text = text.c_str();
 		opts.tokens = tokens.c_str();
 		opts.logits = logits.c_str();
+		opts.progress = progress.c_str();
 		opts.max_new_tokens = max_new_tokens;
 		opts.context = context;
 
@@ -184,10 +187,12 @@ static void check_run(const std::string &what, const ints &script, unsigned max_
 	check(read_file(files.tokens) == tokens, what + ": wrong token file");
 	check(read_file(files.logits).size() == seen.size() * vocabulary * sizeof(float),
 	      what + ": wrong number of logits");
-	for (const std::string &name : {files.text, files.tokens, files.logits})
+	check(read_file(files.progress) == std::string(report.generated_tokens, '.'),
+	      what + ": wrong liveness ticks");
+	for (const std::string &name : {files.text, files.tokens, files.logits, files.progress})
 		check(!stat(name.c_str(), &st) && (st.st_mode & 0777) == 0600, what + ": not private");
 	check(std::distance(std::filesystem::directory_iterator(path("out")),
-			    std::filesystem::directory_iterator()) == 3, what + ": extra files");
+			    std::filesystem::directory_iterator()) == 4, what + ": extra files");
 	outputs_clear();
 }
 
@@ -221,6 +226,54 @@ static void test_greedy(void)
 	check(greedy({1, INFINITY}, &token) == -1 && sp_err_is(&ValueError), "greedy accepts infinity");
 	sp_err_clear();
 	check(token == 1, "a refused choice changes the token");
+}
+
+/** @brief Checks the local sampling stages and a fixed seed end to end. */
+
+static void test_harness_sample(void)
+{
+	int32_t token = -1;
+	const Files files;
+	Options opts = files.options("abc", 4, 16);
+	FakeEngine engine;
+	Report report;
+	std::string first;
+
+	check(!harness_sample({2.0f, 1.95f}, {0, 0}, 0.0, 0.0, &token) && token == 1,
+	      "repeat penalty before greedy, once per ID");
+	check(!harness_sample({-2.0f, -2.05f}, {0}, 0.0, 0.0, &token) && token == 1,
+	      "negative repeat penalty");
+	check(!harness_sample({0.0f, 0.0f}, {}, 1.0, 0.49, &token) && token == 0,
+	      "two equal probabilities, first interval");
+	check(!harness_sample({0.0f, 0.0f}, {}, 1.0, 0.5, &token) && token == 1,
+	      "two equal probabilities, second interval");
+	check(!harness_sample(floats(25, 0.0f), {}, 1.0, 0.999, &token) && token == 15,
+	      "top-k 20 then top-p retains 16 equal scores");
+	check(!harness_sample({10.0f, 0.0f}, {}, 2.0, 0.999, &token) && token == 0,
+	      "top-p before temperature");
+	check(harness_sample({1.0f}, {}, NAN, 0.0, &token) < 0 && sp_err_is(&ValueError),
+	      "nonfinite temperature accepted");
+	sp_err_clear();
+	check(harness_sample({1.0f}, {1}, 1.0, 0.0, &token) < 0 && sp_err_is(&ValueError),
+	      "invalid history accepted");
+	sp_err_clear();
+	check(harness_sample({1.0f}, {}, 1.0, 1.0, &token) < 0 && sp_err_is(&ValueError),
+	      "invalid random draw accepted");
+	sp_err_clear();
+
+	opts.sampling = "harness";
+	opts.temperature = "1";
+	opts.seed = "42";
+	engine.script = {1, 1, 3, 4, 5, 6};
+	check(!opts.check() && !generate(opts, &engine, &report), "seeded generation");
+	first = read_file(files.tokens);
+	check(!first.empty(), "seeded generation gave no tokens");
+	outputs_clear();
+	engine = FakeEngine();
+	engine.script = {1, 1, 3, 4, 5, 6};
+	check(!opts.check() && !generate(opts, &engine, &report), "repeat seeded generation");
+	check(read_file(files.tokens) == first, "fixed seed is not reproducible");
+	outputs_clear();
 }
 
 /** @brief Checks that a run fails and leaves no file. */
@@ -322,6 +375,9 @@ static void test_options(void)
 	};
 	size_t i;
 
+	check(!parse({"--prompt-file", "p", "--sampling", "harness", "--temperature", "0.25",
+		      "--seed", "4294967295", "--max-new-tokens", "1", "--context", "1",
+		      "--output-text", out}), "valid harness sampling");
 	check(!parse({"--prompt-file", "p", "--sampling", "greedy", "--max-new-tokens", "4096",
 		      "--context", "4096", "--parse-special", "--output-text", out}), "valid options");
 	for (i = 0; i < refused.size(); i++) {
@@ -345,6 +401,7 @@ SP_PROGRAM int main(void)
 	outputs_clear();
 
 	test_greedy();
+	test_harness_sample();
 	test_stops();
 	test_failures();
 	test_occupied();

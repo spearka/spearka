@@ -54,6 +54,7 @@ static const char mock_client[] =
 	"	case \"$1\" in\n"
 	"	--prompt-file) prompt=$2 ;;\n"
 	"	--output-text) output=$2 ;;\n"
+	"	--progress-file) progress=$2 ;;\n"
 	"	esac\n"
 	"	shift\n"
 	"done\n"
@@ -71,6 +72,7 @@ static const char mock_client[] =
 	"unicode)\n"
 	"	printf 'r\\303\\251ponse \\033[2J\\n$(touch pwned)' > \"$output\" ;;\n"
 	"hang)\n"
+	"	if [ -n \"$progress\" ]; then (umask 077; printf . > \"$progress\"); fi\n"
 	"	exec sleep 60 ;;\n"
 	"silent)\n"
 	"	printf 'text' > \"$output\"\n"
@@ -82,6 +84,9 @@ static const char mock_client[] =
 	"*)\n"
 	"	printf 'mock text' > \"$output\" ;;\n"
 	"esac\n"
+	"if [ -n \"$progress\" ]; then\n"
+	"	(umask 077; if [ \"$SNR_TEST_MODE\" = mismatch ]; then printf ..; else printf ...; fi > \"$progress\")\n"
+	"fi\n"
 	"echo 'loader line' >&2\n"
 	"echo \"SNR generation prompt_tokens=5 generated_tokens=3 stop=${SNR_TEST_STOP:-eog}\" \\\n"
 	"	\"positions=7 vocabulary=16 prefill_ms=1.5 decode_ms=2.5\" >&2\n";
@@ -160,6 +165,8 @@ static void configure(void)
 	sp_env_set("SPEARKA_SNR_CONTEXT", "64");
 	sp_env_set("SPEARKA_SNR_MAX_NEW_TOKENS", "12");
 	sp_env_set("SPEARKA_SNR_SAMPLING", "greedy");
+	sp_env_unset("SPEARKA_SNR_SEED");
+	sp_env_unset("SPEARKA_TEMP");
 	sp_env_unset("SPEARKA_SNR_BACKEND");
 	sp_env_unset("SPEARKA_SNR_DEVICE");
 	sp_env_unset("SPEARKA_SNR_HEAD_BACKEND");
@@ -389,6 +396,18 @@ static void test_configuration(void)
 		refuse_setting(mandatory[i], NULL);
 
 	refuse_setting("SPEARKA_SNR_SAMPLING", "top_p");
+	refuse_setting("SPEARKA_SNR_SEED", "42");
+	configure();
+	sp_env_set("SPEARKA_SNR_SAMPLING", "harness");
+	sp_env_set("SPEARKA_TEMP", "nan");
+	SP_EXPECT(selected() == NULL);
+	SP_EXPECT(sp_contains(sp_err_msg(), "SPEARKA_TEMP"));
+	sp_err_clear();
+	sp_env_set("SPEARKA_TEMP", "0.25");
+	sp_env_set("SPEARKA_SNR_SEED", "4294967296");
+	SP_EXPECT(selected() == NULL);
+	SP_EXPECT(sp_contains(sp_err_msg(), "SPEARKA_SNR_SEED"));
+	sp_err_clear();
 	refuse_setting("SPEARKA_SNR_HOST", "-oProxyCommand=x@y");
 	refuse_setting("SPEARKA_SNR_HOST", "worker.example");
 	refuse_setting("SPEARKA_SNR_WORKER", "snr-block-server");
@@ -470,6 +489,21 @@ static void test_turn(void)
 	SP_EXPECT(!has_line("client.args", "cuda"));
 	SP_EXPECT(!has_line("client.args", "--head-device"));
 	SP_EXPECT(!has_line("client.args", "--head-memory-limit"));
+	expect_clean();
+
+	configure();
+	sp_env_set("SPEARKA_SNR_SAMPLING", "harness");
+	sp_env_set("SPEARKA_TEMP", "0.75");
+	sp_env_set("SPEARKA_SNR_SEED", "42");
+	turn = turn_on(PROMPT);
+	SP_EXPECT_STR(turn ? turn->error : "pending", NULL);
+	SP_EXPECT(has_line("client.args", "harness"));
+	SP_EXPECT(has_line("client.args", "--temperature"));
+	SP_EXPECT(has_line("client.args", "0.75"));
+	SP_EXPECT(has_line("client.args", "--seed"));
+	SP_EXPECT(has_line("client.args", "42"));
+	SP_EXPECT(!sp_contains(text_of("ssh.args"), "--temperature"));
+	SP_EXPECT(!sp_contains(text_of("ssh.args"), "--seed"));
 	expect_clean();
 }
 
@@ -615,6 +649,20 @@ static bool stop_soon(void *ctx)
 	return ++*(int *)ctx > 1;
 }
 
+/** @brief Counts liveness ticks, not final text. */
+
+static void count_tick(void *ctx)
+{
+	++*(int *)ctx;
+}
+
+/** @brief Stops only after a tick is delivered. */
+
+static bool stop_after_tick(void *ctx)
+{
+	return *(int *)ctx > 0;
+}
+
 /**
  * @brief The raw entry applies the caller's cap and stops when asked.
  */
@@ -625,6 +673,7 @@ static void test_raw_turn(void)
 	ModelBackend *backend;
 	double started;
 	int calls = 0;
+	int ticks = 0;
 	RawTurn *turn;
 
 	configure();
@@ -640,6 +689,22 @@ static void test_raw_turn(void)
 	SP_EXPECT_STR(turn ? turn->finish_reason : NULL, "stop");
 	SP_EXPECT(has_line("client.args", "7"));
 
+	turn = backend->complete_messages(spv_list_of(1, message), NULL, 7, count_tick, &ticks,
+					  NULL, NULL);
+	SP_EXPECT_STR(turn ? turn->error : "pending", NULL);
+	SP_EXPECT_INT(ticks, 3);
+	SP_EXPECT(has_line("client.args", "--progress-file"));
+	SP_EXPECT(!has_line("ssh.args", "--progress-file"));
+	expect_clean();
+
+	sp_env_set("SNR_TEST_MODE", "mismatch");
+	ticks = 0;
+	turn = backend->complete_messages(spv_list_of(1, message), NULL, 7, count_tick, &ticks,
+					  NULL, NULL);
+	SP_EXPECT(turn && sp_contains(turn->error ? turn->error : "", "progress"));
+	SP_EXPECT_INT(ticks, 2);
+	expect_clean();
+
 	turn = backend->complete_messages(spv_list_of(2, message, message), NULL, 7, NULL, NULL,
 					  NULL, NULL);
 	SP_EXPECT(turn && sp_contains(turn->error ? turn->error : "", "history"));
@@ -649,6 +714,15 @@ static void test_raw_turn(void)
 	turn = backend->complete_messages(spv_list_of(1, message), NULL, 7, NULL, NULL, stop_soon,
 					  &calls);
 	SP_EXPECT_STR(turn ? turn->error : NULL, MODEL_BACKEND_CANCELLED_WHILE_STREAMING);
+	SP_EXPECT(sp_time_monotonic() - started < 30);
+	expect_clean();
+
+	ticks = 0;
+	started = sp_time_monotonic();
+	turn = backend->complete_messages(spv_list_of(1, message), NULL, 7, count_tick, &ticks,
+					  stop_after_tick, &ticks);
+	SP_EXPECT_STR(turn ? turn->error : NULL, MODEL_BACKEND_CANCELLED_WHILE_STREAMING);
+	SP_EXPECT_INT(ticks, 1);
 	SP_EXPECT(sp_time_monotonic() - started < 30);
 	expect_clean();
 }

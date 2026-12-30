@@ -52,8 +52,9 @@ int snr_backend_context_from_env(int64_t *context);
  * one of them, it is well formed and the model ended its answer itself. A
  * refused one gives an error turn, without any call.
  *
- * The text arrives in one piece, at the end. The configured temperature and
- * thinking profile do not apply.
+ * The final text arrives in one piece; local liveness ticks arrive during generation.
+ * Harness sampling honours the configured temperature; explicit greedy does not.
+ * The thinking profile does not apply.
  */
 
 class SnrBackend : public ModelBackend {
@@ -93,7 +94,7 @@ public:
 	 *                      calls and results included.
 	 * @param tools         Vector of ToolDefinition *; may be NULL.
 	 * @param use_tools     Whether the tools are offered; needs chat.
-	 * @param on_token      Called once, when the text has arrived; may be NULL.
+	 * @param on_token      Called for each selected token during generation; may be NULL.
 	 * @param on_token_ctx  Context of on_token.
 	 * @return The turn; an error turn for an unsupported request or a failed
 	 *         call. NULL with a pending error otherwise.
@@ -114,7 +115,7 @@ public:
 	 * @param tools         List of the OpenAI tool declarations offered; needs
 	 *                      chat. NULL or empty for none.
 	 * @param max_tokens    Reply cap; the configured one applies when it is lower.
-	 * @param on_token      Called once, when the text has arrived; may be NULL.
+	 * @param on_token      Called for each selected token during generation; may be NULL.
 	 * @param on_token_ctx  Context of on_token.
 	 * @param stop          Polled during the call; may be NULL.
 	 * @param stop_ctx      Context of stop.

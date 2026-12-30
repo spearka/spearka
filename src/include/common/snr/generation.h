@@ -1,6 +1,6 @@
 /* SPDX-License-Identifier: Apache-2.0 */
 /* Copyright (c) 2026 REDS Institute (HEIG-VD), Author: daniel.rossier@heig-vd.ch */
-/* Greedy generation of one sequence, one token at a time, whatever computes the logits. */
+/* Local generation of one sequence, one token at a time, whatever computes the logits. */
 
 #ifndef SNR_GENERATION_H
 #define SNR_GENERATION_H
@@ -36,10 +36,13 @@ enum class Stop {
 
 struct Options {
 	const char *prompt = NULL;	/* UTF-8 text. */
-	const char *sampling = NULL;	/* "greedy", the only mode. */
+	const char *sampling = NULL;	/* "greedy" or "harness". */
+	const char *temperature = NULL;	/* Harness temperature, 0 to 2. */
+	const char *seed = NULL;	/* Optional unsigned 32-bit seed. */
 	const char *text = NULL;	/* Generated text. */
 	const char *tokens = NULL;	/* Token ids and stop reason. */
 	const char *logits = NULL;	/* FP32 logits of every decoded position. */
+	const char *progress = NULL;	/* Local opaque byte per selected token. */
 	unsigned max_new_tokens = 0;
 	unsigned context = 0;
 	bool parse_special = false;
@@ -130,10 +133,22 @@ struct Report {
 int greedy(const std::vector<float> &logits, int32_t *token);
 
 /**
+ * @brief Local harness sampling: last 64 tokens, repeat penalty 1.05,
+ * top-k 20, top-p 0.8, and temperature. A temperature of zero selects
+ * the largest penalized logit. No token or random state leaves the client.
+ * @param uniform  One random draw in [0, 1), independent of the logits.
+ * @return 0, or -1 with pending ValueError for invalid inputs.
+ */
+
+int harness_sample(const std::vector<float> &logits, const std::vector<int32_t> &history,
+		   double temperature, double uniform, int32_t *token);
+
+/**
  * @brief Decodes the prompt, then generates until the first stop condition.
  *
  * In this order: an end-of-generation token, max_new_tokens, a full context. The outputs appear
- * together, after Engine::end(), or not at all.
+ * together, after Engine::end(), or not at all. The optional progress file is
+ * separate from the results: it carries only the count of selected tokens.
  *
  * @param opts  Options accepted by Options::check().
  * @return 0, or -1 with pending error and no output.
