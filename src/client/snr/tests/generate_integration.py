@@ -430,12 +430,17 @@ class Checker:
 		self.clear()
 		for size in (2, 3, 8):
 			worker = BatchWorker(SIMPLE.plan, SIMPLE.context, len(SIMPLE.tokens), size)
-			status, errors = self.run_client(worker, [*options, "--prefill-batch", str(size)])
+			prefill = os.path.join(os.path.dirname(self.results), "batch-prefill")
+			status, errors = self.run_client(worker, [*options, "--prefill-batch", str(size),
+								  "--prefill-progress-file", prefill])
 			require(status == 0, errors)
 			require(worker.tokens == [*SIMPLE.tokens, *SIMPLE.chosen[:-1]], "wrong batch tokens")
 			batches = (len(SIMPLE.tokens) + size - 1) // size + len(SIMPLE.chosen) - 1
 			require(worker.requests == 1 + 2 * BLOCKS * batches, "wrong batch request count")
 			require(all(self.read(name) == data for name, data in baseline.items()), "changed batch result")
+			with open(prefill, "rb") as file:
+				require(file.read() == b"." * len(SIMPLE.tokens), "wrong batch prefill progress")
+			os.unlink(prefill)
 			self.clear()
 
 		# An extended capacity changes only the negotiated context, not these short results.
@@ -591,12 +596,18 @@ class Checker:
 		"""Check that generate mode publishes only if both processes succeed."""
 		arguments = ["--mode", "generate", *self.model_options(), *self.run_options(SIMPLE)]
 		progress = os.path.join(os.path.dirname(self.results), "progress")
-		result = self.run_wrapper(0, [*arguments, "--progress-file", progress])
+		prefill = progress + "-prefill"
+		result = self.run_wrapper(0, [*arguments, "--progress-file", progress,
+					      "--prefill-progress-file", prefill])
 		require(result.returncode == 0, f"wrapper: {result.returncode}: {result.stderr}")
 		with open(progress, "rb") as file:
 			require(file.read() == b"." * len(SIMPLE.chosen), "wrong liveness count")
 		require(stat.S_IMODE(os.stat(progress).st_mode) == 0o600, "progress not private")
 		os.unlink(progress)
+		with open(prefill, "rb") as file:
+			require(file.read() == b"." * len(SIMPLE.tokens), "wrong prefill liveness count")
+		require(stat.S_IMODE(os.stat(prefill).st_mode) == 0o600, "prefill progress not private")
+		os.unlink(prefill)
 		self.check_published(SIMPLE, result.stderr)
 		self.clear()
 
@@ -652,6 +663,9 @@ class Checker:
 				("bad temperature", [*sampled, "--temperature", "nan"]),
 				("bad seed", [*sampled, "--seed", "4294967296"]),
 				("same progress", [*arguments, "--progress-file", self.outputs["tokens"]]),
+				("same prefill", [*arguments, "--prefill-progress-file", self.outputs["tokens"]]),
+				("same progress paths", [*arguments, "--progress-file", progress,
+							 "--prefill-progress-file", progress]),
 				("same outputs", [*arguments, "--output-text", self.outputs["tokens"]])):
 			result = self.run_wrapper(0, wrong)
 			require(result.returncode == 2, f"{name}: {result.returncode}: {result.stderr}")

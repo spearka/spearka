@@ -81,7 +81,8 @@ def has_generation_options(options):
 						   options.head_package, options.sampling,
 						   options.max_new_tokens, options.head_backend,
 						   options.head_device, options.head_memory_limit,
-						   options.progress_file, options.temperature, options.seed,
+						   options.progress_file, options.prefill_progress_file,
+						   options.temperature, options.seed,
 						   options.prefill_batch))
 
 
@@ -139,8 +140,9 @@ def check_generation(parser, options):
 	if not 1 <= os.path.getsize(options.prompt_file) <= MAX_PROMPT_BYTES:
 		parser.error(f"the prompt must hold 1 to {MAX_PROMPT_BYTES} bytes")
 	paths = [os.path.abspath(path) for _, path in outputs]
-	if options.progress_file is not None:
-		paths.append(os.path.abspath(options.progress_file))
+	for path in (options.progress_file, options.prefill_progress_file):
+		if path is not None:
+			paths.append(os.path.abspath(path))
 	if len(set(paths)) != len(paths):
 		parser.error("the outputs need different names")
 	for path in paths:
@@ -233,6 +235,8 @@ def parse_options():
 	parser.add_argument("--output-logits", metavar="FILE", help="generate: new local file")
 	parser.add_argument("--progress-file", metavar="FILE",
 			    help="generate: local opaque byte per selected token")
+	parser.add_argument("--prefill-progress-file", metavar="FILE",
+			    help="generate: local opaque byte per completed input position")
 	options = parser.parse_args()
 
 	if (options.input_f32 is None) != (options.output_f32 is None):
@@ -420,6 +424,8 @@ def run_snbk(options):
 			client.append("--chat")
 		if options.progress_file is not None:
 			client.extend(("--progress-file", options.progress_file))
+		if options.prefill_progress_file is not None:
+			client.extend(("--prefill-progress-file", options.prefill_progress_file))
 		if options.temperature is not None:
 			client.extend(("--temperature", str(options.temperature)))
 		if options.seed is not None:

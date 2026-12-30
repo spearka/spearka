@@ -44,6 +44,7 @@ struct Options {
 	const char *tokens = NULL;	/* Token ids and stop reason. */
 	const char *logits = NULL;	/* FP32 logits of every decoded position. */
 	const char *progress = NULL;	/* Local opaque byte per selected token. */
+	const char *prefill_progress = NULL;	/* Local opaque byte per completed input position. */
 	unsigned max_new_tokens = 0;
 	unsigned context = 0;
 	bool parse_special = false;
@@ -163,6 +164,7 @@ int harness_sample(const std::vector<float> &logits, const std::vector<int32_t> 
  * In this order: an end-of-generation token, max_new_tokens, a full context. The outputs appear
  * together, after Engine::end(), or not at all. The optional progress file is
  * separate from the results: it carries only the count of selected tokens.
+ * A separate optional prefill progress file counts completed input positions.
  *
  * @param opts  Options accepted by Options::check().
  * @return 0, or -1 with pending error and no output.

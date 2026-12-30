@@ -55,6 +55,7 @@ static const char mock_client[] =
 	"	--prompt-file) prompt=$2 ;;\n"
 	"	--output-text) output=$2 ;;\n"
 	"	--progress-file) progress=$2 ;;\n"
+	"	--prefill-progress-file) prefill=$2 ;;\n"
 	"	esac\n"
 	"	shift\n"
 	"done\n"
@@ -73,7 +74,7 @@ static const char mock_client[] =
 	"unicode)\n"
 	"	printf 'r\\303\\251ponse \\033[2J\\n$(touch pwned)' > \"$output\" ;;\n"
 	"hang)\n"
-	"	if [ -n \"$progress\" ]; then (umask 077; printf . > \"$progress\"); fi\n"
+	"	if [ -n \"$prefill\" ]; then (umask 077; printf . > \"$prefill\"); fi\n"
 	"	exec sleep 60 ;;\n"
 	"silent)\n"
 	"	printf 'text' > \"$output\"\n"
@@ -85,6 +86,9 @@ static const char mock_client[] =
 	"*)\n"
 	"	printf 'mock text' > \"$output\" ;;\n"
 	"esac\n"
+	"if [ -n \"$prefill\" ]; then\n"
+	"	(umask 077; if [ \"$SNR_TEST_MODE\" = prefill_mismatch ]; then printf ....; else printf .....; fi > \"$prefill\")\n"
+	"fi\n"
 	"if [ -n \"$progress\" ]; then\n"
 	"	(umask 077; if [ \"$SNR_TEST_MODE\" = mismatch ]; then printf ..; else printf ...; fi > \"$progress\")\n"
 	"fi\n"
@@ -719,9 +723,11 @@ static void test_raw_turn(void)
 	turn = backend->complete_messages(spv_list_of(1, message), NULL, 7, count_tick, &ticks,
 					  NULL, NULL);
 	SP_EXPECT_STR(turn ? turn->error : "pending", NULL);
-	SP_EXPECT_INT(ticks, 3);
+	SP_EXPECT_INT(ticks, 8);
 	SP_EXPECT(has_line("client.args", "--progress-file"));
 	SP_EXPECT(!has_line("ssh.args", "--progress-file"));
+	SP_EXPECT(has_line("client.args", "--prefill-progress-file"));
+	SP_EXPECT(!has_line("ssh.args", "--prefill-progress-file"));
 	expect_clean();
 
 	sp_env_set("SNR_TEST_MODE", "mismatch");
@@ -729,7 +735,15 @@ static void test_raw_turn(void)
 	turn = backend->complete_messages(spv_list_of(1, message), NULL, 7, count_tick, &ticks,
 					  NULL, NULL);
 	SP_EXPECT(turn && sp_contains(turn->error ? turn->error : "", "progress"));
-	SP_EXPECT_INT(ticks, 2);
+	SP_EXPECT_INT(ticks, 7);
+	expect_clean();
+
+	sp_env_set("SNR_TEST_MODE", "prefill_mismatch");
+	ticks = 0;
+	turn = backend->complete_messages(spv_list_of(1, message), NULL, 7, count_tick, &ticks,
+					  NULL, NULL);
+	SP_EXPECT(turn && sp_contains(turn->error ? turn->error : "", "progress"));
+	SP_EXPECT_INT(ticks, 7);
 	expect_clean();
 
 	turn = backend->complete_messages(spv_list_of(2, message, message), NULL, 7, NULL, NULL,

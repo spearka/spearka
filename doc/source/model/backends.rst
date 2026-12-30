@@ -703,10 +703,11 @@ A request the backend cannot honour is refused with the reason:
 - **Recording and replay in the diagnostics.** Both stop while ``SPEARKA_RECORD_TURNS`` or
   ``SPEARKA_REPLAY_TURNS`` is set.
 - **Streaming text.** The common harness callback receives one liveness tick for each
-  selected token, including EOG, via a private local progress file. The file holds
-  only opaque bytes, never IDs or text, is not sent to REDS, and is removed with
-  the turn files. The final text and tools are still delivered transactionally;
-  partial text is not returned.
+  completed input position and each selected token, including EOG, via two private
+  local progress files. Positions are reported only after a successful prefill batch.
+  The files hold only opaque bytes, never IDs or text, are not sent to REDS, and are
+  removed with the turn files. Each count must match the final generation report.
+  The final text and tools are still delivered transactionally; partial text is not returned.
 - **Sampling.** Explicit ``greedy`` ignores temperature. ``harness`` applies the
   repetition penalty 1.05 over the last 64 tokens (including prompt), top-k 20,
   top-p 0.8 on untempered scores, then ``SPEARKA_TEMP`` (default 0.25, range 0 to 2).

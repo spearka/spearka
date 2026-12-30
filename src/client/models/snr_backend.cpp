@@ -565,17 +565,27 @@ static int read_text(const char *path, struct snr_result *result)
 	return 0;
 }
 
+/** @brief Separate private counts for completed input positions and selected tokens. */
+
+struct snr_progress {
+	const char *prefill;
+	const char *generated;
+	int64_t prefill_count;
+	int64_t generated_count;
+};
+
 /**
  * @brief Delivers the new liveness ticks of the local generation.
  * @param path     Private progress file; NULL when no callback was requested.
- * @param request  The call, including the upper bound and callback.
+ * @param request  The call, including the callback.
+ * @param limit    Maximum count for this file.
  * @param count    Number of ticks already delivered.
  * @param ended    Whether the client has successfully exited.
  * @return 0, or -1 with a pending error.
  */
 
 static int read_progress(const char *path, const struct snr_request *request,
-			 int64_t *count, bool ended)
+			 int64_t limit, int64_t *count, bool ended)
 {
 	struct stat st;
 
@@ -588,7 +598,7 @@ static int read_progress(const char *path, const struct snr_request *request,
 		return -1;
 	}
 	if (!S_ISREG(st.st_mode) || st.st_uid != geteuid() || (st.st_mode & 0777) != 0600 ||
-	    st.st_size < *count || st.st_size > request->max_new_tokens)
+	    st.st_size < *count || st.st_size > limit)
 		return SP_RAISE_INT(&ValueError, "invalid local SNR progress");
 
 	while (*count < st.st_size) {
@@ -606,8 +616,8 @@ static int read_progress(const char *path, const struct snr_request *request,
  * @param argv     The command.
  * @param timeout  Seconds allowed.
  * @param request  The call, for its stop function.
- * @param progress Private local progress file, or NULL.
- * @param count    Receives the number of delivered ticks.
+ * @param progress Separate local progress files and their delivered counts.
+ * @param context  Upper bound on completed input positions.
  * @param result   Receives the error when the call did not succeed.
  * @return The lines of the error output; NULL with result->error set or with a
  *         pending error.
@@ -615,8 +625,8 @@ static int read_progress(const char *path, const struct snr_request *request,
  */
 
 static const Strv *run_transport(const Strv *argv, double timeout,
-				 const struct snr_request *request, const char *progress,
-				 int64_t *count, struct snr_result *result)
+				 const struct snr_request *request, struct snr_progress *progress,
+				 int64_t context, struct snr_result *result)
 {
 	struct sp_proc_opts opts = { 0 };
 	struct sp_proc_result *done;
@@ -651,7 +661,10 @@ static const Strv *run_transport(const Strv *argv, double timeout,
 		}
 
 		if ((done->timed_out || !done->returncode) &&
-		    read_progress(progress, request, count, !done->timed_out) < 0) {
+		    (read_progress(progress->prefill, request, context, &progress->prefill_count,
+				   !done->timed_out) < 0 ||
+		     read_progress(progress->generated, request, request->max_new_tokens,
+				   &progress->generated_count, !done->timed_out) < 0)) {
 			end_processes(proc);
 			return NULL;
 		}
@@ -703,10 +716,14 @@ static int generate_in(const SnrBackend *backend, const char *directory,
 {
 	const char *prompt_path = sp_path_join(directory, "prompt", NULL);
 	const char *text_path = sp_path_join(directory, "text", NULL);
-	const char *progress = request->on_token ? sp_path_join(directory, "progress", NULL) : NULL;
-	int64_t count = 0;
+	struct snr_progress progress = {};
 	Strv *argv = backend->command->copy();
 	const Strv *lines;
+
+	if (request->on_token) {
+		progress.prefill = sp_path_join(directory, "prefill-progress", NULL);
+		progress.generated = sp_path_join(directory, "progress", NULL);
+	}
 
 	if (sp_fs_write_file(prompt_path, request->prompt, strlen(request->prompt),
 			     O_WRONLY | O_CREAT | O_EXCL, 0600) < 0)
@@ -718,10 +735,11 @@ static int generate_in(const SnrBackend *backend, const char *directory,
 	if (backend->chat)
 		argv->push("--chat");
 
-	if (progress)
-		argv->extend(Strv::of("--progress-file", progress, NULL));
+	if (progress.generated)
+		argv->extend(Strv::of("--progress-file", progress.generated,
+				      "--prefill-progress-file", progress.prefill, NULL));
 
-	lines = run_transport(argv, backend->timeout, request, progress, &count, result);
+	lines = run_transport(argv, backend->timeout, request, &progress, backend->context, result);
 
 	if (!lines)
 		return result->error ? 0 : -1;
@@ -732,7 +750,8 @@ static int generate_in(const SnrBackend *backend, const char *directory,
 		return 0;
 	}
 
-	if (progress && count != result->generated_tokens) {
+	if (progress.generated && (progress.generated_count != result->generated_tokens ||
+				   progress.prefill_count != result->prompt_tokens)) {
 		result->error = "SNR progress does not match its final report";
 		return 0;
 	}

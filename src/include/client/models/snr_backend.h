@@ -53,7 +53,7 @@ int snr_backend_context_from_env(int64_t *context);
  * one of them, it is well formed and the model ended its answer itself. A
  * refused one gives an error turn, without any call.
  *
- * The final text arrives in one piece; local liveness ticks arrive during generation.
+ * The final text arrives in one piece; local liveness ticks arrive during prefill and generation.
  * Harness sampling honours the configured temperature; explicit greedy does not.
  * The thinking profile does not apply.
  */

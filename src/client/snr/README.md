@@ -754,7 +754,9 @@ python3 src/server/snr/reference/compare_generation.py reference.tokens client.t
   last-64-token repetition penalty (1.05), top-k 20, top-p 0.8, then `--temperature 0..2`, which
   must be given. `--seed N` is an optional local unsigned 32-bit seed. No sampling settings or random
   state go to the worker. `--progress-file FILE` optionally exposes one opaque byte per selected token
-  locally as it is selected; it is not a transactional text output.
+  locally as it is selected; it is not a transactional text output. The separate
+  `--prefill-progress-file FILE` emits one opaque byte per successfully completed
+  input position, after each prefill batch. Neither file is sent to the worker.
 - **Stop**, in this order: an end-of-generation token of the model metadata, `--max-new-tokens`, then a
   full `--context`. The prompt must fit in the context.
 - **Packages**: one `--hc-package` for each main block, in order. A shorter prefix is refused, as are

@@ -2068,3 +2068,36 @@ private artifacts under `build/snr-phase4-489b7443/context-fqdn-1ca639fe`.
 Prefill 2214.34 ms, decode 14815.3 ms, one run only. This verifies the
 negotiated capacity and short inference path, not 8192 executed positions,
 not a full agentic tool loop or an independent autoregressive oracle.
+
+### Agentic prefill liveness
+
+The deployed 8192-capacity CPU v4 worker was exercised from the isolated
+skill-gate harness with the real local rule/skill and no retrieval index.
+The request reached REDS and computed multiple batches. At 18:16:55 CET,
+worker 2365845 had used 6m06 CPU, resident memory 35301708 KiB, and its
+process wchar counter was 1232585521 (not an SSH payload measurement).
+The outer harness command timed out at 600 s but the child was still
+running. The inner harness then reported no liveness at 900 s and
+cancelled the turn before any tool call. The worker exited and service
+health remained OK. Private log `build/snr-agentic-9ac4fae2/agentic-8192.log`.
+This is a failed agentic qualification, not a numerical failure.
+
+Prefill progress now uses a separate private file: the client writes one
+opaque byte for each completed input position only after a validated batch.
+The original selected-token progress file is unchanged. The harness polls
+both, with separate context/output bounds, and checks both counts against
+the final report. It keeps the existing watchdog and cancellation, does
+not add fabricated heartbeats, and never sends either file to REDS.
+The text and structured tool calls remain transactional, not partial text
+streaming. The outer 600 s command timeout is a separate limitation.
+
+The new code passed generation/client 2/2, reference 1/1 and host 3/3
+(688 SNR checks, zero failures), including prefill-count mismatch and
+cancellation during prefill. Real CPU v4 40-block run from the container,
+context capacity 8192 and batch 2, used the existing local synthetic A:
+5 input positions in three batches, 12 selected tokens, 16 decoded
+positions. Both private opaque files contained exactly 5 and 12 dots;
+text, tokens and 3973120 logits were byte-exact against archived SNR A.
+Artifacts in `build/snr-phase4-489b7443/prefill-progress-f1cc8c40`, all
+mode 0600. Prefill 6377.73 ms, decode 23024.7 ms, one run, not a benchmark.
+The long real agentic loop still needs to be qualified.

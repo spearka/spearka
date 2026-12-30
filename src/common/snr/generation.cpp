@@ -21,7 +21,7 @@ namespace snr::generation {
 const char *const usage =
 	"--prompt-file FILE --sampling greedy|harness [--temperature 0..2] [--seed N] --max-new-tokens 1..4096 --context 1..8192\n"
 	"    [--parse-special] [--output-text FILE] [--output-tokens FILE] [--output-logits FILE]\n"
-	"    [--progress-file FILE]";
+	"    [--progress-file FILE] [--prefill-progress-file FILE]";
 
 int Options::parse(int argc, char **argv, int index)
 {
@@ -36,7 +36,8 @@ int Options::parse(int argc, char **argv, int index)
 		{"--output-text", &text},
 		{"--output-tokens", &tokens},
 		{"--output-logits", &logits},
-		{"--progress-file", &progress}
+		{"--progress-file", &progress},
+		{"--prefill-progress-file", &prefill_progress}
 	};
 	const struct {
 		const char *name;
@@ -104,11 +105,15 @@ int Options::check(void) const
 
 	/* Early refusal only: link() is what prevents overwriting. */
 
-	for (const char *path : {text, tokens, logits})
+	for (const char *path : {text, tokens, logits, prefill_progress})
 		if (path && progress && !strcmp(path, progress))
 			return SP_RAISE_INT(&ValueError, "the progress file needs its own name");
 
-	for (const char *path : {text, tokens, logits, progress})
+	for (const char *path : {text, tokens, logits})
+		if (path && prefill_progress && !strcmp(path, prefill_progress))
+			return SP_RAISE_INT(&ValueError, "the prefill progress file needs its own name");
+
+	for (const char *path : {text, tokens, logits, progress, prefill_progress})
 		if (path && (!lstat(path, &st) || errno != ENOENT))
 			return SP_RAISE_INT(&OSError, "an output exists or its path is not usable");
 
@@ -260,6 +265,7 @@ struct Outputs {
 	PrivateFile tokens;
 	PrivateFile logits;
 	PrivateFile progress;
+	PrivateFile prefill_progress;
 };
 
 /** @brief Publishes all the outputs, or none. @return 0, or -1 with pending OSError. */
@@ -517,6 +523,12 @@ static int generation_run(const Options &opts, Engine *engine, Report *report, O
 				return -1;
 		}
 		report->positions += count;
+
+		/* Report only completed input positions, after the batch was checked. */
+
+		if (is_prefill && opts.prefill_progress &&
+		    out->prefill_progress.append(std::string(count, '.').data(), count) < 0)
+			return -1;
 		position += static_cast<uint32_t>(count - 1);
 		if (!last)
 			continue;
@@ -554,7 +566,7 @@ static int generation_run(const Options &opts, Engine *engine, Report *report, O
 	report->prefill_ms = decoding - start;
 	report->decode_ms = generation_now() - decoding;
 
-	if (engine->end() < 0 || out->progress.seal() < 0)
+	if (engine->end() < 0 || out->progress.seal() < 0 || out->prefill_progress.seal() < 0)
 		return -1;
 
 	lines = generation_tokens(tokens, *report);
@@ -572,12 +584,16 @@ int generate(const Options &opts, Engine *engine, Report *report)
 
 	*report = {};
 	if (!out.text.open(opts.text) && !out.tokens.open(opts.tokens) && !out.logits.open(opts.logits) &&
-	    !out.progress.open(opts.progress) && !out.progress.publish())
+	    !out.progress.open(opts.progress) && !out.prefill_progress.open(opts.prefill_progress) &&
+	    !out.progress.publish() && !out.prefill_progress.publish())
 		rc = generation_run(opts, engine, report, &out);
 
-	if (rc < 0)
+	if (rc < 0) {
 		out.progress.withdraw();
+		out.prefill_progress.withdraw();
+	}
 	out.progress.discard();
+	out.prefill_progress.discard();
 	out.text.discard();
 	out.tokens.discard();
 	out.logits.discard();
