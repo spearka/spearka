@@ -24,7 +24,7 @@ FROM ubuntu:24.04 AS build
 
 ENV DEBIAN_FRONTEND=noninteractive
 RUN apt-get update && apt-get install -y --no-install-recommends \
-        build-essential cmake pkg-config ca-certificates \
+        build-essential cmake pkg-config ca-certificates git jq \
         libcurl4-openssl-dev libpcre2-dev libsqlite3-dev libxml2-dev \
         libssl-dev libgc-dev \
     && rm -rf /var/lib/apt/lists/*
@@ -56,7 +56,8 @@ RUN SPEARKA_LLAMA_NATIVE=0 /src/server/scripts/build-llama.sh /llama.cpp --cpu \
 
 # The native SNR client uses the same immutable source, but a separate
 # shared CPU build: the embedding server and its libraries are unchanged.
-FROM llama-build AS snr-build
+FROM build AS snr-build
+COPY --from=llama-build /llama.cpp /llama.cpp
 COPY --from=repo src/ /snr-source/src/
 COPY --from=repo docker/package-snr.sh /tmp/package-snr.sh
 RUN bash /tmp/package-snr.sh /llama.cpp /snr-source /snr-out /src/server/runtime/manifest.json

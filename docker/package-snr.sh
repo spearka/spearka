@@ -13,6 +13,7 @@ manifest="${4:?runtime manifest}"
 root=/opt/spearka/snr/pinned
 build=/snr-client-build
 jobs="${SPEARKA_SNR_BUILD_JOBS:-4}"
+common="${SPEARKA_SNR_COMMON_LIBRARY:-/build/src/common/libspearkacommon.a}"
 
 revision="$(jq -er '.llama_cpp.revision' "$manifest")"
 [ "$(git -C "$llama" rev-parse HEAD)" = "$revision" ]
@@ -26,9 +27,11 @@ cmake -S "$root" -B "$root/build" -DCMAKE_BUILD_TYPE=Release \
     -DLLAMA_BUILD_TESTS=OFF -DLLAMA_BUILD_TOOLS=OFF -DLLAMA_CURL=OFF
 cmake --build "$root/build" --target llama llama-common -j"$jobs"
 
+test -f "$common"
 cmake -S "$source/src/client/snr" -B "$build" \
     -DCMAKE_BUILD_TYPE=Release -DSNR_TOKENIZER_ROOT="$root" \
-    -DSNR_STANDALONE_BIN_DIR="$build/bin"
+    -DSNR_STANDALONE_BIN_DIR="$build/bin" \
+    -DSNR_COMMON_LIBRARY="$common"
 cmake --build "$build" --target snr-generate-client -j"$jobs"
 
 install -D -m 0755 "$build/bin/snr-generate-client" \
