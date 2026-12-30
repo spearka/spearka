@@ -18,6 +18,8 @@ find_library(SNR_REFERENCE_LLAMA NAMES llama
   PATHS "${SNR_TOKENIZER_ROOT}/build/bin" NO_DEFAULT_PATH REQUIRED)
 find_library(SNR_REFERENCE_GGML_BASE NAMES ggml-base
   PATHS "${SNR_TOKENIZER_ROOT}/build/bin" NO_DEFAULT_PATH REQUIRED)
+find_library(SNR_REFERENCE_GGML NAMES ggml
+  PATHS "${SNR_TOKENIZER_ROOT}/build/bin" NO_DEFAULT_PATH REQUIRED)
 
 # Only the errors and file functions of spearkacommon are used. When imported, that
 # target is visible in its own directory only, so it comes through snrffnprotocol.
@@ -35,7 +37,7 @@ target_link_options(snr-block-reference PRIVATE -Wl,--disable-new-dtags)
 set_target_properties(snr-block-reference PROPERTIES
   BUILD_RPATH "${SNR_TOKENIZER_ROOT}/build/bin")
 target_link_libraries(snr-block-reference PRIVATE snrffnprotocol
-  ${SNR_REFERENCE_LLAMA} ${SNR_REFERENCE_GGML_BASE})
+  ${SNR_REFERENCE_LLAMA} ${SNR_REFERENCE_GGML} ${SNR_REFERENCE_GGML_BASE})
 
 # Greedy generation with the original model. It shares only the generation loop with the client.
 add_executable(snr-generate-reference EXCLUDE_FROM_ALL generate_reference.cpp)
@@ -56,3 +58,7 @@ add_test(NAME snr_generate_reference COMMAND "${Python3_EXECUTABLE}"
   "${CMAKE_CURRENT_SOURCE_DIR}/tests/generate_reference_test.py"
   "$<TARGET_FILE:snr-generate-reference>")
 set_tests_properties(snr_generate_reference PROPERTIES TIMEOUT 60)
+add_test(NAME snr_block_reference_options COMMAND "${Python3_EXECUTABLE}"
+  "${CMAKE_CURRENT_SOURCE_DIR}/tests/block_reference_test.py"
+  "$<TARGET_FILE:snr-block-reference>")
+set_tests_properties(snr_block_reference_options PROPERTIES TIMEOUT 60)

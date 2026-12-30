@@ -30,6 +30,14 @@ constexpr size_t residual_values = hidden * streams;
 constexpr size_t max_rows = 8;
 constexpr int max_threads = 8;
 
+/* Only block 0's attention and MoE weights may be placed on CUDA. The
+ * conservative 4 GiB budget includes weights and compute buffers; the extra
+ * 2 GiB is left to the other users. This is a preflight, not a reservation.
+ */
+
+constexpr uint64_t cuda_budget = 4ULL * 1024 * 1024 * 1024;
+constexpr uint64_t cuda_margin = 2ULL * 1024 * 1024 * 1024;
+
 /* The main blocks of the reference model. */
 
 constexpr size_t captured_blocks = 40;
@@ -55,6 +63,7 @@ struct Options {
 	const char *blocks[captured_blocks] = {};
 	const char *logits = NULL;
 	int threads = 4;
+	int cuda_block0 = -1;
 };
 
 /**
@@ -77,6 +86,9 @@ struct Observer {
 	Capture ple;
 	bool with_block[captured_blocks] = {true};
 	bool with_ple = false;
+	ggml_backend_dev_t cuda_device = NULL;
+	unsigned cuda_mm = 0;
+	unsigned cuda_moe_mm = 0;
 };
 
 /** @brief Owns the libllama objects. */
@@ -93,7 +105,8 @@ class ReferenceModel
 
 public:
 	/**
-	 * @brief Maps the model and creates a CPU context. Call close() even on failure.
+	 * @brief Maps the model and creates the original graph. CPU is the default.
+	 * Call close() even on failure.
 	 * @return 0, or -1 with pending error.
 	 * @exception ValueError if this is not the expected model.
 	 * @exception RuntimeError if libllama cannot load it.
@@ -187,7 +200,8 @@ static size_t parse_block(const char *text, const char *prefix, const char *suff
 
 /** @brief Copies the captured tensor after checking its exact layout. */
 
-static void capture_tensor(const ggml_tensor *tensor, Capture *capture)
+static void capture_tensor(const ggml_tensor *tensor, Capture *capture,
+			   ggml_backend_dev_t cuda_device)
 {
 	capture->count++;
 	if (capture->count > 1) {
@@ -212,8 +226,10 @@ static void capture_tensor(const ggml_tensor *tensor, Capture *capture)
 		capture->problem = "unexpected strides";
 		return;
 	}
-	if (!tensor->buffer || !ggml_backend_buffer_is_host(tensor->buffer)) {
-		capture->problem = "not in host memory";
+	if (!tensor->buffer || (!ggml_backend_buffer_is_host(tensor->buffer) &&
+	    (!cuda_device || ggml_backend_buft_get_device(
+			ggml_backend_buffer_get_type(tensor->buffer)) != cuda_device))) {
+		capture->problem = "not in expected host or selected CUDA memory";
 		return;
 	}
 
@@ -261,6 +277,25 @@ static Capture *capture_target(const ggml_tensor *tensor, Observer *observer)
 }
 
 /**
+ * @brief Recognizes a product using one of the remote stages' block-0 weights.
+ *
+ * The original graph, not SNR, creates the operation. Match the tensor name
+ * of the weight, not only a name of a derived output. HC remains on the CPU.
+ */
+
+static bool block0_product(const ggml_tensor *tensor)
+{
+	const ggml_tensor *weight = tensor->src[0];
+
+	if (!weight || (tensor->op != GGML_OP_MUL_MAT && tensor->op != GGML_OP_MUL_MAT_ID))
+		return false;
+
+	return !strncmp(weight->name, "blk.0.attn_", 11) ||
+	       !strncmp(weight->name, "blk.0.ssm_", 10) ||
+	       !strncmp(weight->name, "blk.0.ffn_", 10);
+}
+
+/**
  * @brief Evaluation callback of the scheduler.
  *
  * With ask, it selects the tensor to observe. Without, the tensor has just been
@@ -271,12 +306,22 @@ static Capture *capture_target(const ggml_tensor *tensor, Observer *observer)
 
 static bool capture_callback(ggml_tensor *tensor, bool ask, void *data)
 {
-	Capture *capture = capture_target(tensor, static_cast<Observer *>(data));
+	Observer *observer = static_cast<Observer *>(data);
+	Capture *capture = capture_target(tensor, observer);
+	const bool product = observer->cuda_device && block0_product(tensor);
 
 	if (ask)
-		return capture != NULL;
+		return capture != NULL || product;
 	if (capture)
-		capture_tensor(tensor, capture);
+		capture_tensor(tensor, capture, observer->cuda_device);
+	if (product && tensor->buffer && !ggml_backend_buffer_is_host(tensor->buffer) &&
+	    ggml_backend_buft_get_device(ggml_backend_buffer_get_type(tensor->buffer)) ==
+		observer->cuda_device) {
+		if (tensor->op == GGML_OP_MUL_MAT_ID)
+			observer->cuda_moe_mm++;
+		else
+			observer->cuda_mm++;
+	}
 
 	return true;
 }
@@ -295,19 +340,66 @@ int ReferenceModel::check_ple(void)
 	return 0;
 }
 
+/**
+ * @brief Checks an explicit CUDA device before the reference allocates model buffers.
+ *
+ * Refuses host-backed or unknown devices and unified memory, as does the worker.
+ * @return Device, or NULL with pending error.
+ */
+
+static ggml_backend_dev_t reference_cuda_device(int device)
+{
+	const char *unified = sp_env_get("GGML_CUDA_ENABLE_UNIFIED_MEMORY", "");
+	const std::string name = "CUDA" + std::to_string(device);
+	ggml_backend_dev_t dev = ggml_backend_dev_by_name(name.c_str());
+	size_t available = 0, total = 0;
+
+	if (unified && *unified && strcmp(unified, "0")) {
+		sp_raise(&ValueError, "unset GGML_CUDA_ENABLE_UNIFIED_MEMORY for the reference");
+		return NULL;
+	}
+	if (!dev || ggml_backend_dev_type(dev) != GGML_BACKEND_DEVICE_TYPE_GPU) {
+		sp_raise(&RuntimeError, "no dedicated CUDA device %d for the reference", device);
+		return NULL;
+	}
+	ggml_backend_dev_memory(dev, &available, &total);
+	fprintf(stderr, "SNR reference CUDA device=%d free_bytes=%zu total_bytes=%zu "
+		"budget_bytes=%llu margin_bytes=%llu\n", device, available, total,
+		static_cast<unsigned long long>(cuda_budget),
+		static_cast<unsigned long long>(cuda_margin));
+	if (!total || available > total || available < cuda_budget + cuda_margin) {
+		sp_raise(&MemoryError, "CUDA reference needs at least 6 GiB free");
+		return NULL;
+	}
+
+	return dev;
+}
+
 int ReferenceModel::create(const Options &opts)
 {
 	llama_model_params model_params = llama_model_default_params();
 	llama_context_params params = llama_context_default_params();
-	static ggml_backend_dev_t no_device[1] = {NULL};
+	static ggml_backend_dev_t devices[2] = {NULL, NULL};
+	static llama_model_tensor_buft_override overrides[2] = {};
 	char architecture[32];
 	size_t i;
 
-	/* An empty device list also keeps a CUDA build of libllama on the CPU. Without
-	 * the extra buffer types, the mapped weights are used as stored, not repacked.
+	/* An empty device list keeps a CUDA build of libllama on the CPU by default.
+	 * In the opt-in mixed reference, only block 0's remote weights are overridden.
+	 * Without extra CPU buffer types, the mapped weights remain as stored.
 	 */
 
-	model_params.devices = no_device;
+	if (opts.cuda_block0 >= 0) {
+		observer.cuda_device = reference_cuda_device(opts.cuda_block0);
+		if (!observer.cuda_device)
+			return -1;
+		devices[0] = observer.cuda_device;
+		/* An anchored prefix never matches HC, other blocks or the head. */
+		overrides[0] = {"^blk[.]0[.](attn_|ssm_|ffn_)",
+				ggml_backend_dev_buffer_type(observer.cuda_device)};
+		model_params.tensor_buft_overrides = overrides;
+	}
+	model_params.devices = devices;
 	model_params.n_gpu_layers = 0;
 	model_params.load_mode = LLAMA_LOAD_MODE_MMAP;
 	model_params.lazy_mode = LLAMA_LAZY_MODE_ON;
@@ -405,6 +497,8 @@ int ReferenceModel::decode(int32_t index, const llama_pos *positions, size_t pos
 	int32_t status;
 
 	observer.ple = {};
+	observer.cuda_mm = 0;
+	observer.cuda_moe_mm = 0;
 	for (Capture &capture : observer.blocks)
 		capture = {};
 
@@ -420,6 +514,13 @@ int ReferenceModel::decode(int32_t index, const llama_pos *positions, size_t pos
 	/* Wait for the end of the graph: success covers all the blocks. */
 
 	llama_synchronize(context);
+	if (observer.cuda_device) {
+		fprintf(stderr, "SNR reference position=%zu CUDA block0 mm=%u expert_mm=%u\n",
+			position, observer.cuda_mm, observer.cuda_moe_mm);
+		if (!observer.cuda_mm || !observer.cuda_moe_mm)
+			return SP_RAISE_INT(&RuntimeError, "no observed CUDA ordinary and expert "
+					    "products for this block-0 position");
+	}
 
 	return take_capture(observer.blocks[0], first_residual, position, residual);
 }
@@ -602,6 +703,14 @@ static int parse_options(int argc, char **argv, Options *opts)
 		} else if (!strcmp(argv[i], "--logits-f32")) {
 			opts->logits = value;
 			later = true;
+		} else if (!strcmp(argv[i], "--cuda-block0")) {
+			int device = -1;
+			const auto parsed = std::from_chars(value, value + strlen(value), device);
+
+			if (opts->cuda_block0 >= 0 || parsed.ec != std::errc() || *parsed.ptr ||
+			    device < 0 || device > 63)
+				return SP_RAISE_INT(&ValueError, "--cuda-block0 requires one device 0..63");
+			opts->cuda_block0 = device;
 		} else if (!strcmp(argv[i], "--threads")) {
 			if (strlen(value) != 1 || value[0] < '1' || value[0] > '0' + max_threads)
 				return SP_RAISE_INT(&ValueError, "--threads must be 1 to %d", max_threads);
@@ -617,6 +726,8 @@ static int parse_options(int argc, char **argv, Options *opts)
 	 */
 
 	if (opts->ple_before || opts->ple_after || later) {
+		if (opts->cuda_block0 >= 0)
+			return SP_RAISE_INT(&ValueError, "CUDA reference is limited to block-0 embeddings");
 		if (!opts->model || !opts->ple_before || !opts->ple_after || opts->input || opts->output)
 			return SP_RAISE_INT(&ValueError, "the PLE mode needs --model, --ple-before-f32 and "
 					    "--ple-after-f32, without the block-0 files");
@@ -661,9 +772,10 @@ static int run_reference(const Options &opts, ReferenceModel *reference)
 	if (save_rows(opts.output, residual) < 0)
 		return -1;
 
-	fprintf(stderr, "SNR reference tensor=%s rows=%zu shape=%zux%zu threads=%d backend=cpu "
+	fprintf(stderr, "SNR reference tensor=%s rows=%zu shape=%zux%zu threads=%d backend=%s "
 		"llama=%s bytes=%zu\n", first_residual, count, hidden, streams, opts.threads,
-		llama_version(), residual.size() * sizeof(float));
+		opts.cuda_block0 >= 0 ? "mixed-cuda-block0" : "cpu", llama_version(),
+		residual.size() * sizeof(float));
 
 	return 0;
 }
@@ -757,7 +869,7 @@ SP_PROGRAM int main(int argc, char **argv)
 	sp_init();
 	if (argc == 2 && !strcmp(argv[1], "--help")) {
 		printf("snr-block-reference --model FIRST_SHARD --input-f32 FILE --output-f32 FILE "
-		       "[--threads 1..%d]\n"
+		       "[--threads 1..%d] [--cuda-block0 DEVICE]\n"
 		       "snr-block-reference --model FIRST_SHARD --ple-before-f32 FILE "
 		       "--ple-after-f32 FILE [--blockN-f32 FILE ...] [--logits-f32 FILE] "
 		       "[--threads 1..%d]\n"

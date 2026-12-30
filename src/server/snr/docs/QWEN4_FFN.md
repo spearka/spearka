@@ -1861,3 +1861,25 @@ Limits of this result:
 A first attempt stopped with exit status 2 in the argument parser of `snr_ssh.py`, before any SSH connection:
 systemd had expanded the shell array of the command itself. The run above is another unit, started with
 `--expand-environment=no`.
+
+### Optional mixed-device block-0 calibration reference
+
+The independent reference executable (the pinned original llama.cpp graph)
+accepts `--cuda-block0 DEVICE` **only** with the block-0 embedding fixture.
+This mode overrides the buffer type of the original graph's block-0
+`attn_`, `ssm_` and `ffn_` weights, leaving HC, other blocks, the output
+head and the default CPU mode unchanged. No prompt or token IDs are required.
+It is not an all-CUDA graph. The evaluation callback must observe both
+ordinary and expert matrix products on the explicitly selected device at
+every position; otherwise it refuses to publish the capture. It copies an
+FP32 residual only from host memory or that same device.
+
+The preflight refuses unified memory, a non-dedicated/unavailable device and
+less than 6 GiB free (4 GiB conservative estimated budget plus 2 GiB margin);
+this estimate is not a memory reservation or a guarantee against concurrent
+GPU allocation. The mode does not stop services or retry on CPU. The
+`snr_block_reference_options` and `snr_generate_reference` negative tests
+passed 2/2 on the isolated CPU build. No numeric CUDA qualification is implied
+by these tests or by the existence of this option: a successful mixed-device
+reference run and separate comparisons with the original CPU and SNR CUDA
+captures are still required, and mixed placement may differ from the worker.
