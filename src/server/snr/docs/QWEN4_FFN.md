@@ -859,7 +859,7 @@ For `N` = 1, 2, 3, then 4, and only if the previous run passed:
 3. During the run, note the largest memory of the worker given by `nvidia-smi`. Compare it with `needed_bytes`:
    this is the first measurement of the 512 MiB.
 4. Compare the output with the CPU reference after block `N - 1`. The limit 0 of the CPU does not apply:
-   record the differences first, then choose a limit.
+   calibrate with an independent same-device reference first, then choose and record limits before testing a new fixture.
 5. Check that the memory is free again and that the other services still answer.
 
 - Stop at the first unsupported operation, abort, or need above the plan.
@@ -1910,3 +1910,77 @@ isolated. The earlier SNR CUDA difference is much larger. Both comparisons
 were metrics-only (compare_block exit 3); neither is a numerical qualification
 against a predeclared tolerance. The mixed-device CUDA oracle remains unrun.
 No inference service was stopped or altered.
+
+### Independent mixed-device CUDA calibration, 2026-12-30
+
+The original graph ran on REDS using the exact already deployed reference
+executable and the existing six-row synthetic embedding fixture. GPU capacity
+became available naturally. Unit launch invocation
+`d87ff0769fbc4d72b4c2d86da20e73b0` and the remote exit file both record a
+successful run (exit 0). Its preflight saw 7473004544 bytes free, and the
+original loader placed 855.57 MiB of weights in CUDA0. For each of positions
+0 through 5 the callback observed eight ordinary and three expert CUDA
+matrix products. The capture `l_last-0` (6 x 4 x 2048 FP32, mode 0600,
+196608 bytes) has SHA-256
+`9f86aca796f95c5f6c47b38ba95643e35150abb7dfeb0662a0c85b3809b7a193`.
+No service was stopped, and the GPU returned to 7683 MiB free with the
+inference service healthy.
+
+| Metrics-only comparison | Maximum absolute error | RMS | Normalized L2 | Worst stream |
+|---|---:|---:|---:|---:|
+| Installed original CPU vs original mixed CUDA block 0 | 0.00368583202 | 9.45029906e-05 | 0.00160495417 | 0.00304390886 |
+| Original mixed CUDA block 0 vs earlier SNR CUDA block 0 | 1.1920929e-07 | 5.98409114e-09 | 1.01627523e-07 | 2.93367942e-07 |
+
+These are metrics-only (exit 3), not retrospective PASS results.
+The original mixed graph reproduces the earlier CPU-to-CUDA discrepancy
+almost entirely: SNR and the original mixed CUDA graph now differ at the
+scale of FP32 roundoff. The executable uses the original graph, but its
+placement is mixed, not identical to the worker. This is evidence for
+block 0 only, not yet for the remaining blocks, QSA, logits or generation.
+
+### Predeclared holdout for block 0
+
+The next independent check uses eight synthetic numerical embedding rows
+(2048 FP32 components each), without tokenization, text or IDs. The rows are
+defined by `0.02 * sin((r + 1) * (i + 1) * 0.013) + 0.01 * cos((r + 3) *
+(i + 5) * 0.007)` for zero-based row r and component i. Generate once and
+compare the byte-identical fixture on both runs. To qualify this holdout
+against the mixed CUDA original, require max absolute error <= 2e-6 and
+normalized L2 error of every stream <= 1e-5. These empirical engineering
+limits are set before either holdout run, providing about 17x and 34x
+headroom respectively over the independent calibration's observed maximum
+absolute error and worst-stream error. They account for cumulative FP32
+rounding on different builds and modest input variation; they are not
+general error bounds or a guarantee of stable output tokens. Compare
+both finite full residuals, require the original GPU-placement evidence,
+and do not widen the limits if the holdout fails.
+
+**Observed holdout result (2026-12-30): WITHIN_LIMITS.** The specification and
+limits above were written before generating or running the fixture (the
+pre-run documentation diff SHA-256 was
+`8b6f0fac683d36b1199e152e40e014af9e82759b62863ae2fdd671814ab898c4`, unchanged
+at comparison). The embedding file had SHA-256
+`c121d133599c3806369e953245ef83801b9febda0d44e8a39b5619322c6a9e0c`,
+65536 bytes and mode 0600 on both machines. The original mixed CUDA unit
+(invocation `16cce1429def4c47806e47c247b6e831`) observed eight ordinary and
+three expert CUDA matrix products at every position 0 through 7. The SNR
+unit (invocation `a178442a90ca434d9aa47041330b8d31`) used SNBK v3, context
+16, CUDA device 0 and the isolated worker from `3121360c`. Both units and
+their exit files gave exit 0. Every output is 262144 bytes, mode 0600:
+
+| Artifact | SHA-256 |
+|---|---|
+| Original mixed CUDA | `82b695829ab999678dfad8a75058a00392266307cf3772c820118452f23cdf20` |
+| SNR CUDA | `25ab1f42a706f98c425d7bcf7961ca5020acdf4bbaa7b2331fe4f09d3ceba309` |
+
+The independent comparison returned exit 0, max absolute error
+1.1920929e-07, RMS 5.18238784e-09, normalized L2 4.61342689e-08, worst
+stream 2.14187042e-07, within both predeclared limits. These eight positions
+qualify the tested block-0 configuration only. The candidate's single run
+measured p50 28.2797 ms, p95 53.544 ms, total 245.808 ms and 131584 bytes
+in each direction excluding hello. This is not an end-to-end benchmark.
+The GPU recovered 7683 MiB free and the existing service was healthy.
+No data other than synthetic numerical activations crossed the SNR wire;
+the separate reference received only the numerical fixture. No service
+was stopped. Logs and captures are kept privately in
+`build/snr-phase4-489b7443/ref-cuda-2f24ea2e/holdout`.

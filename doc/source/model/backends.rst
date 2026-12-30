@@ -638,8 +638,11 @@ the CPU by default.
 
 .. warning::
 
-   The CUDA worker has never computed a block. Only the local output projection was
-   checked with the real weights, on a laptop RTX 4060: one test of 16 tokens, then
+   The CUDA worker has computed block 0 on REDS, and the mixed original graph has
+   independently reproduced its result to FP32 rounding scale. An eight-position
+   numerical holdout passed predeclared limits; this qualifies the tested
+   block-0 configuration only, not the whole model. The local output projection was checked with
+   the real weights, on a laptop RTX 4060: one test of 16 tokens, then
    two short generations with the client run by hand. The logits are within the
    chosen limits of the CPU ones but not identical to them, and the generated tokens
    were the same. See ``src/server/snr/docs/QWEN4_FFN.md``. Keep
