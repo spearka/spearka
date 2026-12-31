@@ -50,7 +50,7 @@
 #include <client/harness/tool_primitives.h>
 #include <client/learning/strategy_learning.h>
 #include <client/learning/trajectory_learning.h>
-#include <client/models/model_backend.h>
+#include <client/models/model_inference.h>
 #include <client/maintenance/request.h>
 #include <client/maintenance/turn_gate.h>
 #include <client/normative/requirement_set.h>
@@ -626,7 +626,7 @@ const char *chat_exchange_episode(TrainingStore *store, const sp_val *history,
  * @param window   The window, in tokens.
  */
 
-static void note_recording_window(ModelBackend *backend, int64_t window)
+static void note_recording_window(ModelInference *backend, int64_t window)
 {
 	RecordingBackend *recording = RecordingBackend::cast(backend);
 
@@ -643,7 +643,7 @@ static void note_recording_window(ModelBackend *backend, int64_t window)
 
 struct turn {
 	const char *user_input;
-	ModelBackend *backend;
+	ModelInference *backend;
 	const char *system_prompt;
 	Vec *task_context_items;
 	AgentRuntime *runtime;
@@ -1108,7 +1108,7 @@ struct session {
 	const char *base_prompt;
 	const char *model_name;
 	Vec *collection;
-	ModelBackend *backend;
+	ModelInference *backend;
 	const char *provider;
 	bool window_assumed;
 	bool refused; /**< No model backend: a caller must not take it for a run. */
@@ -3333,7 +3333,7 @@ static char *discover_model_name(struct session *s)
 	if (sp_empty(raw))
 		raw = "?";
 
-	model = ModelBackend::get_attr(s->backend, "model");
+	model = ModelInference::get_attr(s->backend, "model");
 	trace_model = spv_truthy(model) ? spv_to_str(model) : raw;
 
 	if (sp_endswith(raw, ".gguf"))
@@ -3462,10 +3462,10 @@ static int open_session(struct session *s)
 	if (open_corpus(s) < 0)
 		return -1;
 
-	s->backend = model_io_create_model_backend(chat_settings_argv(), &s->provider);
+	s->backend = model_io_create_model_inference(chat_settings_argv(), &s->provider);
 
 	if (!s->backend) {
-		if (sp_err_is(&ModelBackendConfigurationError)) {
+		if (sp_err_is(&ModelInferenceConfigurationError)) {
 			sp_print("%sModel backend configuration error: %s%s", C_ERR, sp_err_msg(),
 				 C_RST);
 		} else if (sp_err_is(&ReplayConditionsError)) {
@@ -3502,7 +3502,7 @@ static int open_session(struct session *s)
 
 	model_name = discover_model_name(s);
 	s->model_name = model_name;
-	thinking = ModelBackend::get_attr(s->backend, "thinking_label");
+	thinking = ModelInference::get_attr(s->backend, "thinking_label");
 
 	if (startup_banner_banner(s->collection, s->history,
 				  (int64_t)sp_count(s->base_prompt, "\n## Rule: "), model_name,

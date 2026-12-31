@@ -14,7 +14,7 @@
 #include <time.h>
 
 #include <client/context/context_engine.h>
-#include <client/models/model_backend.h>
+#include <client/models/model_inference.h>
 #include <client/runtime/budgets.h>
 #include <client/runtime/compaction.h>
 #include <common/sp_fs.h>

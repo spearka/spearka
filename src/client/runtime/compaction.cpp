@@ -12,7 +12,7 @@
 
 #include <client/runtime/compaction.h>
 #include <client/context/context_engine.h>
-#include <client/models/model_backend.h>
+#include <client/models/model_inference.h>
 #include <client/runtime/budgets.h>
 #include <common/sp_re.h>
 #include <client/state/tracing.h>
@@ -1107,14 +1107,14 @@ char *ExtractiveSummarizer::summarize(const StructuredCompactionState *structure
  * @return The summarizer.
  */
 
-ModelBackendSummarizer *ModelBackendSummarizer::create(ModelBackend *backend,
+ModelInferenceSummarizer *ModelInferenceSummarizer::create(ModelInference *backend,
 								TraceEmitter *trace,
 								const char *provider,
 								const char *model,
 								BudgetManager *budget_manager)
 {
-	ModelBackendSummarizer *self = new ModelBackendSummarizer();
-	const sp_val *own_model = ModelBackend::get_attr(backend, "model");
+	ModelInferenceSummarizer *self = new ModelInferenceSummarizer();
+	const sp_val *own_model = ModelInference::get_attr(backend, "model");
 
 	self->backend = backend;
 	self->trace = trace;
@@ -1159,7 +1159,7 @@ static sp_val *usage_token(const sp_val *usage, const char *first, const char *o
  * @return The turn; NULL with a pending error.
  */
 
-static ModelTurn *summarizer_call(ModelBackendSummarizer *self,
+static ModelTurn *summarizer_call(ModelInferenceSummarizer *self,
 					  const char *prompt)
 {
 	ConversationMessage *message;
@@ -1199,7 +1199,7 @@ static ModelTurn *summarizer_call(ModelBackendSummarizer *self,
  * @exception Exception whatever the backend raises, passed on unchanged.
  */
 
-char *ModelBackendSummarizer::summarize(const StructuredCompactionState *structured_state,
+char *ModelInferenceSummarizer::summarize(const StructuredCompactionState *structured_state,
 					const char *existing_summary, const char *source_text,
 					int64_t max_summary_chars)
 {

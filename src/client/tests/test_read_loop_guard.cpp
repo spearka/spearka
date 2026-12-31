@@ -10,7 +10,7 @@
 #include <client/agent/host.h>
 #include <client/agent/loop.h>
 #include <client/agent/tools.h>
-#include <client/models/model_backend.h>
+#include <client/models/model_inference.h>
 #include <common/sp_test.h>
 
 /**

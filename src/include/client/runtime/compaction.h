@@ -24,8 +24,8 @@ class ContextRequest;
 class ConversationSummarizer;
 class ConversationSummary;
 class ExtractiveSummarizer;
-class ModelBackend;
-class ModelBackendSummarizer;
+class ModelInference;
+class ModelInferenceSummarizer;
 class StructuredCompactionState;
 class TraceEmitter;
 class WorkingState;
@@ -405,9 +405,9 @@ public:
  * @brief Summarizer that asks the configured model backend.
  */
 
-class ModelBackendSummarizer : public ConversationSummarizer {
+class ModelInferenceSummarizer : public ConversationSummarizer {
 public:
-	ModelBackend *backend;
+	ModelInference *backend;
 	TraceEmitter *trace;		/**< May be NULL. */
 	const char *provider;
 	const char *model;			/**< May be NULL. */
@@ -424,7 +424,7 @@ public:
 	 * @return The summarizer.
 	 */
 
-	static ModelBackendSummarizer *create(ModelBackend *backend,
+	static ModelInferenceSummarizer *create(ModelInference *backend,
 						       TraceEmitter *trace,
 						       const char *provider, const char *model,
 						       BudgetManager *budget_manager);

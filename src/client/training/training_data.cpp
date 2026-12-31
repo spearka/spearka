@@ -14,7 +14,7 @@
 
 #include <client/evidence/verification.h>
 #include <client/harness/tool_router.h>
-#include <client/models/model_backend.h>
+#include <client/models/model_inference.h>
 #include <common/sp_fs.h>
 #include <common/sp_hash.h>
 #include <common/sp_proc.h>

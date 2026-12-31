@@ -24,10 +24,10 @@
 
 #include <pthread.h>
 
-#include <client/models/model_backend.h>
+#include <client/models/model_inference.h>
 #include <common/sp.h>
 
-class ModelBackend;
+class ModelInference;
 class ModelTurn;
 class RawTurn;
 class RecordingBackend;
@@ -219,9 +219,9 @@ sp_val *session_replay_conditions_from_env(const Map *environment);
  * interrupted still leaves everything it got up to that point.
  */
 
-class RecordingBackend : public ModelBackend {
+class RecordingBackend : public ModelInference {
 public:
-	ModelBackend *inner;   /**< The live backend. */
+	ModelInference *inner;   /**< The live backend. */
 	const char *path;              /**< The recording. */
 	sp_val *expected;              /**< A list; kept empty. */
 	sp_val *divergences;           /**< A list; kept empty. */
@@ -242,7 +242,7 @@ public:
 	 * @exception OSError when the file cannot be created.
 	 */
 
-	static RecordingBackend *create(ModelBackend *inner, const char *path);
+	static RecordingBackend *create(ModelInference *inner, const char *path);
 
 	/**
 	 * @brief The recording backend behind a model backend, if it is one.
@@ -251,7 +251,7 @@ public:
 	 * @return The recording backend, or NULL when backend is something else.
 	 */
 
-	static RecordingBackend *cast(ModelBackend *backend);
+	static RecordingBackend *cast(ModelInference *backend);
 
 	/**
 	 * @brief Asks the live backend for the name of its model.
@@ -372,7 +372,7 @@ public:
  * recording holds what the model actually did.
  */
 
-class ReplayBackend : public ModelBackend {
+class ReplayBackend : public ModelInference {
 public:
 	const char *path;
 	const char *model;          /**< From the header; "" when it states none. */
@@ -413,7 +413,7 @@ public:
 	 * @return The replay backend, or NULL when backend is something else.
 	 */
 
-	static ReplayBackend *cast(ModelBackend *backend);
+	static ReplayBackend *cast(ModelInference *backend);
 
 	/**
 	 * @brief The context window the recording was made with.
@@ -586,6 +586,6 @@ int session_replay_refuse_without_conditions(const ReplayBackend *backend);
  * @exception OSError, JSONDecodeError when a recording cannot be opened.
  */
 
-ModelBackend *session_replay_wrap(ModelBackend *backend, bool coding);
+ModelInference *session_replay_wrap(ModelInference *backend, bool coding);
 
 #endif

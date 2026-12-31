@@ -19,7 +19,7 @@
 #include <client/evidence/line_references.h>
 #include <client/evidence/project_build.h>
 #include <client/harness/tool_router.h>
-#include <client/models/model_backend.h>
+#include <client/models/model_inference.h>
 #include <client/normative/requirement_set.h>
 #include <client/standard/standard_answer_policy.h>
 #include <client/task/task_contract_integration.h>
@@ -291,7 +291,7 @@ static ModelTurn *retry_finalization(AgentRuntime *self,
 			   &fields);
 	self->normative_event(context, EVENT_TYPE_NORMATIVE_FINALIZATION_RETRY, spv_dict_of("retry", spv_int(window->retries), "structured_calls",
 			    spv_int((int64_t)(turn->tool_calls ? turn->tool_calls->len : 0)),
-			    "written_call", spv_bool(ModelBackend::textual_tool_call(turn->text)),
+			    "written_call", spv_bool(ModelInference::textual_tool_call(turn->text)),
 			    NULL));
 
 	activity = context->observer->model_activity("Concluding\xE2\x80\xA6");
@@ -322,7 +322,7 @@ static ModelTurn *retry_finalization(AgentRuntime *self,
 ModelTurn *AgentRuntime::finalized(AgentContext *context, ModelTurn *turn)
 {
 	while (turn && ((turn->tool_calls && turn->tool_calls->len) ||
-			ModelBackend::textual_tool_call(turn->text))) {
+			ModelInference::textual_tool_call(turn->text))) {
 		turn = retry_finalization(this, context, turn);
 
 		if (!turn && sp_err())
@@ -391,7 +391,7 @@ const char *AgentRuntime::repair_ask(AgentContext *context, const char *text)
 	 */
 
 	if ((turn->tool_calls && turn->tool_calls->len) ||
-	    ModelBackend::textual_tool_call(turn->text) ||
+	    ModelInference::textual_tool_call(turn->text) ||
 	    turn->stop_reason == STOP_REASON_MAX_TOKENS)
 		return "";
 

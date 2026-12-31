@@ -20,7 +20,7 @@ class CancellationSource;
 class CompletionEvaluation;
 class ContextItem;
 class DiffEvidence;
-class ModelBackend;
+class ModelInference;
 class ReviewFinding;
 class ReviewPolicy;
 class ReviewRepairPolicy;
@@ -69,7 +69,7 @@ typedef SessionHandle *(*reviewer_child_session_factory_fn)(
  * @return The backend; NULL with a pending error on failure.
  */
 
-typedef ModelBackend *(*reviewer_model_override_resolver_fn)(void *ctx,
+typedef ModelInference *(*reviewer_model_override_resolver_fn)(void *ctx,
 								     const char *model);
 
 /**

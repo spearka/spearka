@@ -29,7 +29,7 @@ class ExplorationPolicy;
 class ExplorationReport;
 class ExplorationRequest;
 class ExplorationService;
-class ModelBackend;
+class ModelInference;
 class SessionHandle;
 class ToolResultEnvelope;
 class TrustedRoleRegistry;
@@ -85,7 +85,7 @@ typedef SessionHandle *(*orchestration_child_session_factory_fn)(
  * @return The backend; NULL with a pending error on failure.
  */
 
-typedef ModelBackend *(*orchestration_model_override_resolver_fn)(void *ctx,
+typedef ModelInference *(*orchestration_model_override_resolver_fn)(void *ctx,
 									  const char *model);
 
 /**

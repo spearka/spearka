@@ -37,7 +37,7 @@ class Finalization;
 class Gateway;
 class Host;
 class MixedRecord;
-class ModelBackend;
+class ModelInference;
 class NullRuntimeObserver;
 class ProgressMonitor;
 class ProjectCommands;
@@ -279,7 +279,7 @@ public:
 class AgentContext {
 public:
 	WorkingState *working_state;
-	ModelBackend *backend;
+	ModelInference *backend;
 	ContextEngine *context_engine;
 	TraceEmitter *trace;
 	const char *system_prompt;

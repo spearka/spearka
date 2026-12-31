@@ -7,7 +7,7 @@
  */
 
 #include <client/agent/host.h>
-#include <client/models/model_backend.h>
+#include <client/models/model_inference.h>
 #include <client/models/thinking.h>
 #include <common/sp_fs.h>
 #include <common/sp_test.h>
@@ -64,7 +64,7 @@ static const char *const reference_recording =
  * @brief A backend that answers canned turns, the model a recording is made from.
  */
 
-class FakeBackend : public ModelBackend {
+class FakeBackend : public ModelInference {
 public:
 	/**
 	 * @brief Names the backend.
@@ -78,11 +78,11 @@ public:
 	}
 
 	ModelTurn *complete(const char *system, const Vec *conversation, const Vec *tools,
-			    bool use_tools, model_backend_token_fn on_token,
+			    bool use_tools, model_inference_token_fn on_token,
 			    void *on_token_ctx) override;
 	RawTurn *complete_messages(const sp_val *messages, const sp_val *tools, int64_t max_tokens,
-				   model_backend_token_fn on_token, void *on_token_ctx,
-				   model_backend_stop_fn stop, void *stop_ctx) override;
+				   model_inference_token_fn on_token, void *on_token_ctx,
+				   model_inference_stop_fn stop, void *stop_ctx) override;
 	sp_val *attr(const char *name) override;
 };
 
@@ -90,7 +90,7 @@ public:
  * @brief A backend without turns or attributes.
  */
 
-class BareBackend : public ModelBackend {
+class BareBackend : public ModelInference {
 public:
 	/**
 	 * @brief Names the backend.
@@ -110,7 +110,7 @@ public:
 	 */
 
 	ModelTurn *complete(const char *system, const Vec *conversation, const Vec *tools,
-			    bool use_tools, model_backend_token_fn on_token,
+			    bool use_tools, model_inference_token_fn on_token,
 			    void *on_token_ctx) override
 	{
 		return NULL;
@@ -124,7 +124,7 @@ public:
  */
 
 ModelTurn *FakeBackend::complete(const char *system, const Vec *conversation, const Vec *tools,
-				 bool use_tools, model_backend_token_fn on_token, void *on_token_ctx)
+				 bool use_tools, model_inference_token_fn on_token, void *on_token_ctx)
 {
 	Vec *calls = Vec::create();
 
@@ -141,8 +141,8 @@ ModelTurn *FakeBackend::complete(const char *system, const Vec *conversation, co
  */
 
 RawTurn *FakeBackend::complete_messages(const sp_val *messages, const sp_val *tools,
-				       int64_t max_tokens, model_backend_token_fn on_token,
-				       void *on_token_ctx, model_backend_stop_fn stop,
+				       int64_t max_tokens, model_inference_token_fn on_token,
+				       void *on_token_ctx, model_inference_stop_fn stop,
 				       void *stop_ctx)
 {
 	sp_val *call = spv_dict_of("id", spv_str("c2"), "name", spv_str("x"),
@@ -214,7 +214,7 @@ static void test_record_and_replay(void)
 		      "\"bounded\", \"thinking_budget\": 512}");
 	SP_EXPECT_STR(replay->thinking_label(),
 		      "bounded, 512 reasoning tokens per model call");
-	SP_EXPECT_STR(spv_as_str(ModelBackend::get_attr(replay, "model")), "m-\xc3\xa9");
+	SP_EXPECT_STR(spv_as_str(ModelInference::get_attr(replay, "model")), "m-\xc3\xa9");
 	SP_EXPECT_STR(replay->complete("", NULL, NULL, true, NULL, NULL)->text,
 		      "h\xc3\xa9");
 	SP_EXPECT_STR(replay->complete("", NULL, NULL, true, NULL, NULL)->text,

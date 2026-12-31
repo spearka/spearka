@@ -11,7 +11,7 @@
 
 #include <client/context/context_engine.h>
 #include <client/evidence/agent_recording.h>
-#include <client/models/model_backend.h>
+#include <client/models/model_inference.h>
 #include <client/runtime/budgets.h>
 #include <client/runtime/cancellation.h>
 #include <client/runtime/compaction.h>
@@ -985,7 +985,7 @@ static ContextRequest *compact_context(AgentContext *context,
 
 	service = CompactionService::create(
 		context->context_engine,
-		ModelBackendSummarizer::create(
+		ModelInferenceSummarizer::create(
 			context->backend, context->trace, context->provider, context->model,
 			context->budget_manager),
 		context->compaction_policy, context->trace);
@@ -1177,7 +1177,7 @@ int AgentRuntime::compose_context(AgentContext *context, const Vec *conversation
 	if (context->output_reserve) {
 		output_reserve = spv_as_int(context->output_reserve, 0);
 	} else {
-		sp_val *value = ModelBackend::get_attr(context->backend, "max_tokens");
+		sp_val *value = ModelInference::get_attr(context->backend, "max_tokens");
 
 		if ((spv_is_int(value) || spv_is_bool(value)) && spv_as_int(value, 0) >= 0)
 			output_reserve = spv_as_int(value, 0);

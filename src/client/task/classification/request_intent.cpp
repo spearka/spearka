@@ -10,7 +10,7 @@
 
 #include <client/task/classification/request_intent.h>
 
-#include <client/models/model_backend.h>
+#include <client/models/model_inference.h>
 
 /*
  * A sentence that deliberates about a change rather than asking for it. The
@@ -367,7 +367,7 @@ static sp_val *verdict(const char *text)
  * @exception KeyboardInterrupt when the call was interrupted.
  */
 
-sp_val *request_intent_judge(ModelBackend *backend, const char *question,
+sp_val *request_intent_judge(ModelInference *backend, const char *question,
 			     BudgetManager *budget_manager, enum budget_kind budget_kind)
 {
 	ConversationMessage *message;

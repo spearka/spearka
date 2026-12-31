@@ -17,7 +17,7 @@
 #include <common/sp_term.h>
 
 #include <client/cli/model_io.h>
-#include <client/models/model_backend.h>
+#include <client/models/model_inference.h>
 #include <client/state/session_replay.h>
 
 #define REPLACEMENT 0xfffd
@@ -25,7 +25,7 @@
 /** One conversation. */
 
 struct snr_chat {
-	ModelBackend *backend;
+	ModelInference *backend;
 	const char *system; /**< "" for none; kept by /reset. */
 	Vec *history;       /**< Of ConversationMessage *: answered turns only. */
 };
@@ -183,34 +183,34 @@ static int parse_arguments(int argc, char **argv, const char **path)
  *
  * @return The backend, in chat mode; NULL with a pending error.
  * @exception RuntimeError when a recording is configured.
- * @exception ModelBackendConfigurationError when the configuration is incomplete.
+ * @exception ModelInferenceConfigurationError when the configuration is incomplete.
  */
 
-static ModelBackend *create_backend(void)
+static ModelInference *create_backend(void)
 {
 	const char *provider;
-	ModelBackend *backend;
-	ModelBackend *snr;
+	ModelInference *backend;
+	ModelInference *snr;
 
 	/* A replay would answer without SNR, and a recording would copy the text. */
 
 	if (!sp_empty(sp_strip(sp_env_get(SESSION_REPLAY_REPLAY_ENV, ""))) ||
 	    !sp_empty(sp_strip(sp_env_get(SESSION_REPLAY_RECORD_ENV, ""))))
-		return static_cast<ModelBackend *>(sp_raise(&RuntimeError, "unset %s and %s: this chat "
+		return static_cast<ModelInference *>(sp_raise(&RuntimeError, "unset %s and %s: this chat "
 							  "neither replays nor records a turn",
 							  SESSION_REPLAY_REPLAY_ENV,
 							  SESSION_REPLAY_RECORD_ENV));
 
-	backend = model_io_create_model_backend(Strv::of("--provider", SNR_BACKEND_PROVIDER, NULL),
+	backend = model_io_create_model_inference(Strv::of("--provider", SNR_BACKEND_PROVIDER, NULL),
 						&provider);
 
 	if (!backend)
 		return NULL;
 
 	if (!sp_streq(backend->kind(), "snr"))
-		return static_cast<ModelBackend *>(sp_raise(&RuntimeError, "the selected backend is not SNR"));
+		return static_cast<ModelInference *>(sp_raise(&RuntimeError, "the selected backend is not SNR"));
 
-	snr = static_cast<ModelBackend *>(backend);
+	snr = static_cast<ModelInference *>(backend);
 	snr->chat = true;
 
 	return snr;

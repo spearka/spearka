@@ -1440,7 +1440,7 @@ static const struct text_case text_cases[] = {
 	  "\n"
 	  "CLI runner for real local-model trials and deterministic manifest output. The\n"
 	  "``--real`` path launches the normal ``spearka-chat`` CLI in an isolated\n"
-	  "fixture. It therefore exercises the configured ModelBackend and security\n"
+	  "fixture. It therefore exercises the configured ModelInference and security\n"
 	  "boundary; it never imports a fake provider. ``--smoke`` only validates\n"
 	  "fixture/manifest/report plumbing and is not a quality measurement.\n"
 	  "\n"
@@ -1450,7 +1450,7 @@ static const struct text_case text_cases[] = {
 	  "  --task TASKS\n"
 	  "  --repetitions REPETITIONS\n"
 	  "  --output OUTPUT\n"
-	  "  --real                run the normal local ModelBackend CLI\n"
+	  "  --real                run the normal local ModelInference CLI\n"
 	  "  --smoke               fixture/manifest smoke run; not a quality result\n"
 	  "  --timeout TIMEOUT\n"
 	  "  --acceptance-timeout ACCEPTANCE_TIMEOUT\n"
@@ -1464,7 +1464,7 @@ static const struct text_case text_cases[] = {
 	  "                 [--acceptance-timeout ACCEPTANCE_TIMEOUT] [--resume] [--report]\n"
 	  "\n"
 	  "CLI runner for real local-model trials and deterministic manifest output. The ``--real`` path launches the normal ``spearka-chat``\n"
-	  "CLI in an isolated fixture. It therefore exercises the configured ModelBackend and security boundary; it never imports a fake\n"
+	  "CLI in an isolated fixture. It therefore exercises the configured ModelInference and security boundary; it never imports a fake\n"
 	  "provider. ``--smoke`` only validates fixture/manifest/report plumbing and is not a quality measurement.\n"
 	  "\n"
 	  "options:\n"
@@ -1473,7 +1473,7 @@ static const struct text_case text_cases[] = {
 	  "  --task TASKS\n"
 	  "  --repetitions REPETITIONS\n"
 	  "  --output OUTPUT\n"
-	  "  --real                run the normal local ModelBackend CLI\n"
+	  "  --real                run the normal local ModelInference CLI\n"
 	  "  --smoke               fixture/manifest smoke run; not a quality result\n"
 	  "  --timeout TIMEOUT\n"
 	  "  --acceptance-timeout ACCEPTANCE_TIMEOUT\n"
@@ -1977,7 +1977,7 @@ static Args *runner_parser(void)
 			"CLI runner for real local-model trials and deterministic manifest output.\n"
 			"\n"
 			"The ``--real`` path launches the normal ``spearka-chat`` CLI in an isolated\n"
-			"fixture.  It therefore exercises the configured ModelBackend and security\n"
+			"fixture.  It therefore exercises the configured ModelInference and security\n"
 			"boundary; it never imports a fake provider.  ``--smoke`` only validates\n"
 			"fixture/manifest/report plumbing and is not a quality measurement.\n");
 
@@ -1988,7 +1988,7 @@ static Args *runner_parser(void)
 	LIST(p, "--task", .dest = "tasks");
 	ARG(p, "--repetitions", .dflt = spv_int(1), .type = &sp_args_type_int);
 	ARG(p, "--output", .dflt_set = true);
-	FLAG(p, "--real", .help = "run the normal local ModelBackend CLI");
+	FLAG(p, "--real", .help = "run the normal local ModelInference CLI");
 	FLAG(p, "--smoke", .help = "fixture/manifest smoke run; not a quality result");
 	ARG(p, "--timeout", .dflt = spv_int(180), .type = &sp_args_type_int);
 	ARG(p, "--acceptance-timeout", .dflt = spv_int(60), .type = &sp_args_type_int,

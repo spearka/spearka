@@ -11,7 +11,7 @@
 #include <stdlib.h>
 
 #include <client/cli/model_io.h>
-#include <client/models/model_backend.h>
+#include <client/models/model_inference.h>
 
 /**
  * @brief The last flag of each kind wins; anything else is refused.
@@ -35,7 +35,7 @@ static void test_provider_from_argv(void)
 	SP_EXPECT_INT(model_io_model_provider_from_argv(Strv::of("--provider=bad", NULL),
 							&provider, &model),
 		      -1);
-	SP_EXPECT(sp_err_is(&ModelBackendConfigurationError));
+	SP_EXPECT(sp_err_is(&ModelInferenceConfigurationError));
 	SP_EXPECT_STR(sp_err_msg(), "--provider must be openai-compatible, anthropic or snr");
 	sp_err_clear();
 	SP_EXPECT_INT(model_io_model_provider_from_argv(Strv::of("--provider", "snr", NULL),

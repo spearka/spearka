@@ -18,7 +18,7 @@
 #include <client/agent/integration/agent_context.h>
 #include <client/harness/tool_registry.h>
 #include <client/harness/tool_router.h>
-#include <client/models/model_backend.h>
+#include <client/models/model_inference.h>
 #include <client/runtime/budgets.h>
 #include <client/standard/standard_answer_policy.h>
 #include <client/task/classification/request_intent.h>

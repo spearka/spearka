@@ -16,7 +16,7 @@
 #include <client/agent/host.h>
 #include <client/agent/integration/agent_core_turn.h>
 #include <client/cli/model_io.h>
-#include <client/models/model_backend.h>
+#include <client/models/model_inference.h>
 #include <client/models/thinking.h>
 #include <common/sp_fs.h>
 #include <common/sp_hash.h>
@@ -541,17 +541,17 @@ static int64_t env_window(void)
  * @return The conditions dict, empty when they are not all known.
  */
 
-static sp_val *recorded_conditions(ModelBackend *inner, int64_t window)
+static sp_val *recorded_conditions(ModelInference *inner, int64_t window)
 {
 	ThinkingPolicy *policy = NULL;
 	sp_val *fields, *thinking;
-	int64_t cap = token_count(ModelBackend::get_attr(inner, "response_cap"));
+	int64_t cap = token_count(ModelInference::get_attr(inner, "response_cap"));
 
 	if (!cap)
 		cap = token_count(spv_int(AGENT_CORE_TURN_RESPONSE_MAX_TOKENS));
 
 	if (!window)
-		window = token_count(ModelBackend::get_attr(inner, "context_window"));
+		window = token_count(ModelInference::get_attr(inner, "context_window"));
 
 	if (!window)
 		window = env_window();
@@ -561,7 +561,7 @@ static sp_val *recorded_conditions(ModelBackend *inner, int64_t window)
 
 	fields = spv_dict_of(SESSION_REPLAY_CONTEXT_WINDOW_FIELD, spv_int(window),
 			     SESSION_REPLAY_RESPONSE_CAP_FIELD, spv_int(cap), NULL);
-	thinking = ModelBackend::get_attr(inner, "thinking");
+	thinking = ModelInference::get_attr(inner, "thinking");
 
 	if (thinking)
 		policy = static_cast<ThinkingPolicy*>(spv_as_ptr(thinking));
@@ -870,10 +870,10 @@ sp_val *RecordingBackend::attr(const char *name)
  * @exception OSError when the file cannot be created.
  */
 
-RecordingBackend *RecordingBackend::create(ModelBackend *inner, const char *path)
+RecordingBackend *RecordingBackend::create(ModelInference *inner, const char *path)
 {
 	RecordingBackend *self = new RecordingBackend();
-	const sp_val *model = ModelBackend::get_attr(inner, "model");
+	const sp_val *model = ModelInference::get_attr(inner, "model");
 	char *directory, *text;
 	sp_val *header;
 
@@ -918,7 +918,7 @@ RecordingBackend *RecordingBackend::create(ModelBackend *inner, const char *path
  * @return The recording backend, or NULL when backend is something else.
  */
 
-RecordingBackend *RecordingBackend::cast(ModelBackend *backend)
+RecordingBackend *RecordingBackend::cast(ModelInference *backend)
 {
 	return dynamic_cast<RecordingBackend *>(backend);
 }
@@ -1001,7 +1001,7 @@ void RecordingBackend::record_tool_result(RecordingBackend *self,
 
 sp_val *RecordingBackend::max_tokens() const
 {
-	return ModelBackend::get_attr(this->inner, "max_tokens");
+	return ModelInference::get_attr(this->inner, "max_tokens");
 }
 
 /**
@@ -1012,7 +1012,7 @@ sp_val *RecordingBackend::max_tokens() const
 
 bool RecordingBackend::streams_cancellably() const
 {
-	return spv_truthy(ModelBackend::get_attr(this->inner, "streams_cancellably"));
+	return spv_truthy(ModelInference::get_attr(this->inner, "streams_cancellably"));
 }
 
 /**
@@ -1023,7 +1023,7 @@ bool RecordingBackend::streams_cancellably() const
 
 const char *RecordingBackend::thinking_label() const
 {
-	return opt_text(ModelBackend::get_attr(this->inner, "thinking_label"));
+	return opt_text(ModelInference::get_attr(this->inner, "thinking_label"));
 }
 
 /**
@@ -1442,7 +1442,7 @@ ReplayBackend *ReplayBackend::create(const char *path, const sp_val *conditions)
  * @return The replay backend, or NULL when backend is something else.
  */
 
-ReplayBackend *ReplayBackend::cast(ModelBackend *backend)
+ReplayBackend *ReplayBackend::cast(ModelInference *backend)
 {
 	return dynamic_cast<ReplayBackend *>(backend);
 }
@@ -1695,7 +1695,7 @@ int session_replay_refuse_without_conditions(const ReplayBackend *backend)
  * @exception OSError, JSONDecodeError when a recording cannot be opened.
  */
 
-ModelBackend *session_replay_wrap(ModelBackend *backend, bool coding)
+ModelInference *session_replay_wrap(ModelInference *backend, bool coding)
 {
 	const char *replay = sp_strip(sp_env_get(SESSION_REPLAY_REPLAY_ENV, ""));
 	const char *record;

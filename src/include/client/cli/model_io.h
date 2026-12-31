@@ -9,7 +9,7 @@
 
 #include <common/sp.h>
 
-class ModelBackend;
+class ModelInference;
 class OpenaiClient;
 class Spinner;
 
@@ -27,7 +27,7 @@ class Spinner;
  * @param model     Receives the model name, or NULL when none was given.
  * @return 1 when the provider was named, 0 when it is the default, or -1 with
  *         a pending error.
- * @exception ModelBackendConfigurationError when the provider is none of the three.
+ * @exception ModelInferenceConfigurationError when the provider is none of the three.
  */
 
 int model_io_model_provider_from_argv(const Strv *argv, const char **provider,
@@ -39,21 +39,7 @@ int model_io_model_provider_from_argv(const Strv *argv, const char **provider,
 	"install it from https://github.com/anthropics/anthropic-cli/releases " \
 	"(linux_amd64 tarball, extract `ant` into ~/.local/bin)"
 
-/**
- * @brief Offers an interactive `ant auth login` when no Anthropic credential resolves.
- *
- * Opening a browser is an outward-facing side effect, so it is proposed and
- * never automatic, and only on a terminal. The login runs as a plain child
- * process outside the command policy: it is session setup, like starting the
- * model server.
- *
- * @return 0 when a credential is available, or -1 with a pending error.
- * @exception ModelBackendConfigurationError when standard input is not a
- *            terminal, the operator declined, `ant` is missing or could not
- *            run, or the sign-in did not complete.
- */
 
-int model_io_offer_anthropic_login(void);
 
 /**
  * @brief Builds the model backend the command line and the environment ask for.
@@ -67,13 +53,13 @@ int model_io_offer_anthropic_login(void);
  * @param argv      The arguments after the program name.
  * @param provider  Receives the provider name, as model_io_model_provider_from_argv().
  * @return The backend; NULL with a pending error.
- * @exception ModelBackendConfigurationError on a bad provider, a failed sign-in,
+ * @exception ModelInferenceConfigurationError on a bad provider, a failed sign-in,
  *            an incomplete SNR configuration, --model with the "snr" provider, or
  *            SPEARKA_API_BASE set while no provider is named.
  * @exception ReplayConditionsError when a recording of the agent core states no conditions.
  */
 
-ModelBackend *model_io_create_model_backend(const Strv *argv,
+ModelInference *model_io_create_model_inference(const Strv *argv,
 						    const char **provider);
 
 /**
@@ -181,7 +167,7 @@ typedef int64_t (*model_io_discover_fn)(void *ctx, const char *api_base, const c
  *                      "server <endpoint>" or "default: <why>".
  * @return The window in tokens; 0 with a pending error.
  * @exception ValueError when SPEARKA_CTX is set and is not an integer.
- * @exception ModelBackendConfigurationError when the "snr" provider has no valid context.
+ * @exception ModelInferenceConfigurationError when the "snr" provider has no valid context.
  */
 
 int64_t model_io_resolve_context_window(const sp_val *env, const char *api_base,

@@ -9,7 +9,7 @@
 #include <client/task/work_order.h>
 
 #include <common/sp_re.h>
-#include <client/models/model_backend.h>
+#include <client/models/model_inference.h>
 
 /*
  * `## A. command_wire.h -- the subtype becomes a parameter`. Lettered on

@@ -24,7 +24,7 @@
 #include <client/harness/tool_registry.h>
 #include <client/harness/tool_selection.h>
 #include <client/learning/trajectory_learning.h>
-#include <client/models/model_backend.h>
+#include <client/models/model_inference.h>
 #include <client/normative/mixed/mixed_orchestration.h>
 #include <client/normative/normative_precedence.h>
 #include <client/runtime/budgets.h>
@@ -507,7 +507,7 @@ static int attach_training_recorder(TaskController *self, TaskRequest *request)
 	size_t i;
 
 	for (i = 0; i < 2; i++) {
-		value = context->backend ? ModelBackend::get_attr(context->backend, keys[i]) : NULL;
+		value = context->backend ? ModelInference::get_attr(context->backend, keys[i]) : NULL;
 
 		if (value && !spv_is_none(value))
 			spv_set(generation, keys[i], value);

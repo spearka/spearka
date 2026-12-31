@@ -18,7 +18,7 @@
 #include <client/evidence/agent_recording.h>
 #include <client/exploration/progress_monitor.h>
 #include <client/harness/tool_exposure.h>
-#include <client/models/model_backend.h>
+#include <client/models/model_inference.h>
 #include <client/runtime/budgets.h>
 #include <client/runtime/cancellation.h>
 #include <client/runtime/compaction.h>
@@ -1516,7 +1516,7 @@ static ExplorationReport *build_report(const ExplorationRequest *request,
 static AgentContext *child_context(
 	ExplorationService *self, const ExplorationRequest *request,
 	AgentContext *parent, WorkingState *state, Vec *items,
-	ModelBackend *backend, CancellationToken *token,
+	ModelInference *backend, CancellationToken *token,
 	const Vec *tools, orchestration_tool_executor_fn tool_executor,
 	void *tool_executor_ctx, BudgetManager *budget_manager)
 {
@@ -1601,7 +1601,7 @@ ExplorationReport *ExplorationService::explore(const ExplorationRequest *request
 	LinkedCancellationToken *child_token;
 	CancellationSource *local_source;
 	ExplorationReport *report;
-	ModelBackend *backend;
+	ModelInference *backend;
 	WorkingState *state;
 	AgentContext *child;
 	AgentResult *result;

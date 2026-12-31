@@ -11,7 +11,7 @@
 #include <client/evidence/agent_recording.h>
 #include <client/evidence/verification.h>
 #include <client/exploration/progress_monitor.h>
-#include <client/models/model_backend.h>
+#include <client/models/model_inference.h>
 #include <client/runtime/budgets.h>
 #include <client/runtime/cancellation.h>
 #include <client/runtime/compaction.h>
@@ -172,7 +172,7 @@ AgentContext *AgentContext::create()
  * @return The name; "" when the backend states none.
  */
 
-static const char *backend_type_name(const ModelBackend *backend)
+static const char *backend_type_name(const ModelInference *backend)
 {
 	Strv *words;
 	Buf *name;
@@ -201,9 +201,9 @@ static const char *backend_type_name(const ModelBackend *backend)
  * @return The name, possibly ""; NULL when the backend states none.
  */
 
-static const char *backend_model(ModelBackend *backend)
+static const char *backend_model(ModelInference *backend)
 {
-	sp_val *value = ModelBackend::get_attr(backend, "model");
+	sp_val *value = ModelInference::get_attr(backend, "model");
 	ReplayBackend *replay;
 
 	if (value)

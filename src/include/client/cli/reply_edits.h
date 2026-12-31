@@ -11,7 +11,7 @@
 
 class AgentContext;
 class AgentRuntime;
-class ModelBackend;
+class ModelInference;
 
 /**
  * @brief Pattern of a fenced code block: its language, then its content.
@@ -123,7 +123,7 @@ const char *reply_edits_guess_target_file(const char *user_input, const Strv *to
  * @return True when at least one targeted edit was applied.
  */
 
-bool reply_edits_try_surgical_edits(ModelBackend *backend, const char *system_prompt,
+bool reply_edits_try_surgical_edits(ModelInference *backend, const char *system_prompt,
 				    const Vec *conversation, const char *rel,
 				    const char *full_block, sp_val *executed,
 				    Strv *tool_log, const Vec *context_items,

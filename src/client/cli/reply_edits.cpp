@@ -20,7 +20,7 @@
 #include <client/cli/terminal_ui.h>
 #include <client/cli/tool_routing.h>
 #include <client/harness/tool_primitives.h>
-#include <client/models/model_backend.h>
+#include <client/models/model_inference.h>
 
 /**
  * @brief Compiles a pattern once and keeps it.
@@ -325,7 +325,7 @@ static void count_token(void *ctx)
  * @return True when at least one targeted edit was applied.
  */
 
-bool reply_edits_try_surgical_edits(ModelBackend *backend, const char *system_prompt,
+bool reply_edits_try_surgical_edits(ModelInference *backend, const char *system_prompt,
 				    const Vec *conversation, const char *rel,
 				    const char *full_block, sp_val *executed,
 				    Strv *tool_log, const Vec *context_items,

@@ -7,7 +7,7 @@
 #include <client/runtime/planning.h>
 #include <client/agent/integration/agent_context.h>
 #include <client/evidence/agent_recording.h>
-#include <client/models/model_backend.h>
+#include <client/models/model_inference.h>
 #include <client/runtime/budgets.h>
 #include <common/sp_re.h>
 #include <client/state/session_store.h>

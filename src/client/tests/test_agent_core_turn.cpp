@@ -13,7 +13,7 @@
 #include <client/agent/integration/agent_model_turn.h>
 #include <client/completion/verdict.h>
 #include <client/harness/tool_router.h>
-#include <client/models/model_backend.h>
+#include <client/models/model_inference.h>
 
 /**
  * @brief The repair request: exit status, origin and the bounded output.

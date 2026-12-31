@@ -13,7 +13,7 @@
 #include <client/agent/dispatch.h>
 #include <client/context/context_selection.h>
 #include <client/harness/tool_registry.h>
-#include <client/models/model_backend.h>
+#include <client/models/model_inference.h>
 
 SP_EXC_DEFINE(tool_selection_ToolContractError, RuntimeError);
 

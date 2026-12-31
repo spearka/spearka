@@ -25,7 +25,7 @@
 
 #include <client/runtime/budgets.h>
 
-class ModelBackend;
+class ModelInference;
 class BudgetManager;
 
 /**
@@ -138,7 +138,7 @@ bool request_intent_answered(const Vec *conversation);
  * @exception KeyboardInterrupt when the call was interrupted.
  */
 
-sp_val *request_intent_judge(ModelBackend *backend, const char *question,
+sp_val *request_intent_judge(ModelInference *backend, const char *question,
 			     BudgetManager *budget_manager, enum budget_kind budget_kind);
 
 /**

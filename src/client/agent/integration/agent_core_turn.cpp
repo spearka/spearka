@@ -33,7 +33,7 @@
 #include <client/learning/causal_review.h>
 #include <client/learning/strategy_learning.h>
 #include <client/learning/trajectory_learning.h>
-#include <client/models/model_backend.h>
+#include <client/models/model_inference.h>
 #include <client/runtime/cancellation.h>
 #include <client/runtime/failure_policy.h>
 #include <client/state/session_replay.h>
@@ -115,7 +115,7 @@ const Set *agent_core_turn_core_metric_fields(void)
 		return fields;
 
 	fields = Set::create();
-	metrics = ModelBackend::call_metrics();
+	metrics = ModelInference::call_metrics();
 
 	for (i = 0; i < metrics->len; i++)
 		Set::add(fields, metrics->items[i]);
@@ -137,11 +137,11 @@ const Set *agent_core_turn_core_metric_fields(void)
  * @return The cap; 0 with a pending error when the process-wide one cannot be read.
  */
 
-static int64_t effective_cap(ModelBackend *backend)
+static int64_t effective_cap(ModelInference *backend)
 {
 	ReplayBackend *replay = ReplayBackend::cast(backend);
 	sp_val *cap = replay ? replay->response_cap()
-			     : ModelBackend::get_attr(backend, "response_cap");
+			     : ModelInference::get_attr(backend, "response_cap");
 
 	return spv_is_int(cap) ? spv_as_int(cap, 0) : AGENT_CORE_TURN_RESPONSE_MAX_TOKENS;
 }
@@ -1014,7 +1014,7 @@ struct core_turn {
 	EpisodeCollector *learning;
 	sp_val *pending_advisory;		/**< call id -> advisory text */
 	Host *host;
-	ModelBackend *backend;
+	ModelInference *backend;
 	TaskScope *scope;
 	bool replayed;
 	const char *objective;
@@ -1568,7 +1568,7 @@ static RawTurn *core_model(void *ctx, sp_val *messages, sp_val *tools,
 	else if (recording)
 		thinking = recording->thinking_label();
 	else
-		thinking = spv_as_str(ModelBackend::get_attr(t->backend, "thinking_label"));
+		thinking = spv_as_str(ModelInference::get_attr(t->backend, "thinking_label"));
 
 	fields.session_id = context->session_id();
 	fields.provider = context->provider;
@@ -1955,7 +1955,7 @@ static char *core_system(struct core_turn *t, const Strv *names,
 	if (!cwd)
 		return NULL;
 
-	model = spv_as_str(ModelBackend::get_attr(t->backend, "model"));
+	model = spv_as_str(ModelInference::get_attr(t->backend, "model"));
 
 	if (sp_empty(model) && ReplayBackend::cast(t->backend))
 		model = ReplayBackend::cast(t->backend)->model;
@@ -2183,7 +2183,7 @@ AgentResult *AgentRuntime::run_core(AgentContext *context, bool defer_completion
 				spv_int(0), NULL);
 	t->streams_cancellably =
 		recording ? recording->streams_cancellably()
-			  : spv_truthy(ModelBackend::get_attr(t->backend, "streams_cancellably"));
+			  : spv_truthy(ModelInference::get_attr(t->backend, "streams_cancellably"));
 
 	/*
 	 * The conditions this session runs under are read off the backend,
@@ -2254,8 +2254,8 @@ AgentResult *AgentRuntime::run_core(AgentContext *context, bool defer_completion
 
 	t->compress_at = 0;
 
-	if (spv_is_int(ModelBackend::get_attr(t->backend, "context_compress_at")))
-		t->compress_at = spv_as_int(ModelBackend::get_attr(t->backend, "context_compress_at"),
+	if (spv_is_int(ModelInference::get_attr(t->backend, "context_compress_at")))
+		t->compress_at = spv_as_int(ModelInference::get_attr(t->backend, "context_compress_at"),
 					    0);
 
 	if (t->compress_at > 0 && t->window) {

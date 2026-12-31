@@ -31,7 +31,7 @@
 	"CLI runner for real local-model trials and deterministic manifest output.\n" \
 	"\n"                                                                           \
 	"The ``--real`` path launches the normal ``spearka-chat`` CLI in an isolated\n" \
-	"fixture.  It therefore exercises the configured ModelBackend and security\n"  \
+	"fixture.  It therefore exercises the configured ModelInference and security\n"  \
 	"boundary; it never imports a fake provider.  ``--smoke`` only validates\n"    \
 	"fixture/manifest/report plumbing and is not a quality measurement.\n"
 
@@ -553,7 +553,7 @@ static Args *make_parser(void)
 			.dflt = spv_int(1), .type = &sp_args_type_int }));
 	parser->add("--output", NULL);
 	parser->add("--real", SP_TEMP(struct sp_args_opt, {
-		.action = SP_ARGS_STORE_TRUE, .help = "run the normal local ModelBackend CLI" }));
+		.action = SP_ARGS_STORE_TRUE, .help = "run the normal local ModelInference CLI" }));
 	parser->add("--smoke", SP_TEMP(struct sp_args_opt, {
 		.action = SP_ARGS_STORE_TRUE,
 		.help = "fixture/manifest smoke run; not a quality result" }));

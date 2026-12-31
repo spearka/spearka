@@ -380,6 +380,7 @@ static int session_publish(const SessionResult &result, const char *directory, u
 	const char *name = sp_path_join(directory, sp_fmt("request-%u", number), NULL);
 	const char *text_path = NULL, *tokens_path = NULL, *logits_path = NULL, *marker_path = NULL;
 	std::string lines;
+	const char *report = NULL;
 	int rc = -1;
 
 	if (!name || mkdir(name, 0700) < 0)
@@ -406,6 +407,16 @@ static int session_publish(const SessionResult &result, const char *directory, u
 			     O_WRONLY | O_CREAT | O_EXCL, 0600) < 0 ||
 	    sp_fs_write_file(logits_path, reinterpret_cast<const char *>(result.last_logits.data()),
 			     result.last_logits.size() * sizeof(float), O_WRONLY | O_CREAT | O_EXCL, 0600) < 0)
+		goto out;
+
+	report = sp_fmt("%zu %zu %zu %zu %.9g %.9g %s\n",
+				     result.prompt, result.tokens.size() - result.prompt,
+				     result.reused, result.evaluated, result.prefill_ms,
+				     result.decode_ms, result.stop == generation::Stop::EOG ? "eog" :
+				     result.stop == generation::Stop::MAX_TOKENS ? "max_tokens" : "context");
+
+	if (sp_fs_write_file(sp_path_join(name, "report", NULL), report, strlen(report),
+			     O_WRONLY | O_CREAT | O_EXCL, 0600) < 0)
 		goto out;
 
 	/* Commit the private marker last - its presence signals complete request. */

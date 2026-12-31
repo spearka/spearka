@@ -32,7 +32,7 @@
 #include <client/exploration/progress_monitor.h>
 #include <client/harness/tool_registry.h>
 #include <client/harness/tool_router.h>
-#include <client/models/model_backend.h>
+#include <client/models/model_inference.h>
 #include <client/normative/normative_claims.h>
 #include <client/normative/requirement_set.h>
 #include <client/runtime/budgets.h>
@@ -1563,7 +1563,7 @@ static int legacy_loop(struct legacy_turn *t)
 		 */
 
 		if ((force_final && calls->len) ||
-		    (!calls->len && ModelBackend::textual_tool_call(turn->text))) {
+		    (!calls->len && ModelInference::textual_tool_call(turn->text))) {
 			t->self->enter_finalizing(context, "tool call written as text", false);
 
 			if (sp_err())
@@ -2545,7 +2545,7 @@ static AgentResult *on_budget_exceeded(struct legacy_turn *t, const struct caugh
 		/* A written tool call in the grace call is a missing summary, not one to retry. */
 
 		if (summary && !summary->tool_calls->len &&
-		    !ModelBackend::textual_tool_call(summary->text)) {
+		    !ModelInference::textual_tool_call(summary->text)) {
 			const char *said = sp_strip(agent_notes_strip_fabrications(
 				sp_or(summary->text, "")));
 

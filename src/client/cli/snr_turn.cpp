@@ -15,7 +15,7 @@
 #include <common/sp_proc.h>
 
 #include <client/cli/model_io.h>
-#include <client/models/model_backend.h>
+#include <client/models/model_inference.h>
 #include <client/state/session_replay.h>
 
 /**
@@ -51,14 +51,14 @@ static const char *read_prompt(const char *path)
  * @return 0, or -1 with a pending error.
  * @exception RuntimeError when the turn failed or a recording is configured.
  * @exception FileExistsError when the output exists.
- * @exception ModelBackendConfigurationError, OSError, ValueError, KeyboardInterrupt.
+ * @exception ModelInferenceConfigurationError, OSError, ValueError, KeyboardInterrupt.
  */
 
 static int run_turn(const char *prompt_path, const char *output_path)
 {
 	const char *provider;
 	const char *prompt;
-	ModelBackend *backend;
+	ModelInference *backend;
 	Vec *conversation;
 	ModelTurn *turn;
 
@@ -80,7 +80,7 @@ static int run_turn(const char *prompt_path, const char *output_path)
 	if (!prompt)
 		return -1;
 
-	backend = model_io_create_model_backend(Strv::of("--provider", SNR_BACKEND_PROVIDER, NULL),
+	backend = model_io_create_model_inference(Strv::of("--provider", SNR_BACKEND_PROVIDER, NULL),
 						&provider);
 
 	if (!backend)
@@ -88,7 +88,7 @@ static int run_turn(const char *prompt_path, const char *output_path)
 
 	/* This command measures the model on its raw prompt, without a template. */
 
-	static_cast<ModelBackend *>(backend)->chat = false;
+	static_cast<ModelInference *>(backend)->chat = false;
 
 	conversation = Vec::create();
 	conversation->push(ConversationMessage::of("user", NULL, TextBlock::create(prompt), NULL));

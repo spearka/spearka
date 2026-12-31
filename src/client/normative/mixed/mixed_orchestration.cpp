@@ -22,7 +22,7 @@
 #include <client/harness/tool_exposure.h>
 #include <client/harness/tool_router.h>
 #include <client/harness/tool_selection.h>
-#include <client/models/model_backend.h>
+#include <client/models/model_inference.h>
 #include <client/normative/normative_claims.h>
 #include <client/normative/normative_constraints.h>
 #include <client/normative/normative_coverage.h>
@@ -47,9 +47,9 @@
  * question goes to that backend unchanged.
  */
 
-class Metered : public ModelBackend {
+class Metered : public ModelInference {
 public:
-	ModelBackend *inner; /**< The backend being metered. */
+	ModelInference *inner; /**< The backend being metered. */
 	sp_val *tokens;      /**< The record's token dict. */
 	const char *phase;   /**< Bucket the next request is counted in. */
 
@@ -60,14 +60,14 @@ public:
 	 * @param tokens  Dict the counts go in.
 	 */
 
-	Metered(ModelBackend *inner, sp_val *tokens);
+	Metered(ModelInference *inner, sp_val *tokens);
 
 	ModelTurn *complete(const char *system, const Vec *conversation, const Vec *tools,
-			    bool use_tools, model_backend_token_fn on_token,
+			    bool use_tools, model_inference_token_fn on_token,
 			    void *on_token_ctx) override;
 	RawTurn *complete_messages(const sp_val *messages, const sp_val *tools, int64_t max_tokens,
-				   model_backend_token_fn on_token, void *on_token_ctx,
-				   model_backend_stop_fn stop, void *stop_ctx) override;
+				   model_inference_token_fn on_token, void *on_token_ctx,
+				   model_inference_stop_fn stop, void *stop_ctx) override;
 	const char *discover_model_name() override;
 	sp_val *attr(const char *name) override;
 
@@ -240,7 +240,7 @@ static void metered_count(Metered *self, const sp_val *usage)
  */
 
 ModelTurn *Metered::complete(const char *system, const Vec *conversation, const Vec *tools,
-			     bool use_tools, model_backend_token_fn on_token, void *on_token_ctx)
+			     bool use_tools, model_inference_token_fn on_token, void *on_token_ctx)
 {
 	Metered *metered = this;
 	ModelTurn *turn = metered->inner->complete(system, conversation,
@@ -266,8 +266,8 @@ ModelTurn *Metered::complete(const char *system, const Vec *conversation, const 
  */
 
 RawTurn *Metered::complete_messages(const sp_val *messages, const sp_val *tools,
-				    int64_t max_tokens, model_backend_token_fn on_token,
-				    void *on_token_ctx, model_backend_stop_fn stop,
+				    int64_t max_tokens, model_inference_token_fn on_token,
+				    void *on_token_ctx, model_inference_stop_fn stop,
 				    void *stop_ctx)
 {
 	Metered *metered = this;
@@ -311,7 +311,7 @@ sp_val *Metered::attr(const char *name)
  * @param tokens  Dict the counts go in.
  */
 
-Metered::Metered(ModelBackend *inner, sp_val *tokens)
+Metered::Metered(ModelInference *inner, sp_val *tokens)
 {
 	this->inner = inner;
 	this->tokens = tokens;

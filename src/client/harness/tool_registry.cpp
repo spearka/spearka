@@ -12,7 +12,7 @@
 #include <common/sp_fs.h>
 #include <common/sp_re.h>
 
-#include <client/models/model_backend.h>
+#include <client/models/model_inference.h>
 
 /*
  * Offered on the writes that can be refused as outside the requested scope,

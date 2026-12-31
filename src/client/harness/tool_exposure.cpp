@@ -15,7 +15,7 @@
 
 #include <client/agent/integration/agent_notes.h>
 #include <client/harness/tool_registry.h>
-#include <client/models/model_backend.h>
+#include <client/models/model_inference.h>
 #include <client/task/classification/answer_scope.h>
 #include <client/task/classification/request_intent.h>
 

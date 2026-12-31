@@ -30,7 +30,7 @@
 #include <client/harness/tool_registry.h>
 #include <client/harness/tool_router.h>
 #include <client/models/anthropic_client.h>
-#include <client/models/model_backend.h>
+#include <client/models/model_inference.h>
 #include <client/models/openai_client.h>
 #include <client/runtime/cancellation.h>
 #include <client/standard/standard_tools.h>
@@ -1061,7 +1061,7 @@ static sp_val *runtime_facts(void *ctx)
 {
 	struct coding_turn *turn = static_cast<struct coding_turn*>(ctx);
 	AgentContext *ac = turn->agent_context;
-	ModelBackend *backend = ac ? ac->backend : NULL;
+	ModelInference *backend = ac ? ac->backend : NULL;
 	ToolExecutionContext *context = turn_context(turn);
 	Workspace *workspace = session_workspace_workspace();
 	const char *kind = "", *reason = "";
@@ -1083,12 +1083,12 @@ static sp_val *runtime_facts(void *ctx)
 	if (!sp_empty(kind))
 		mode = sp_fmt("%s; this turn: %s (%s)", mode, kind, reason);
 
-	model = spv_str_or(ModelBackend::get_attr(backend, "model"), NULL);
+	model = spv_str_or(ModelInference::get_attr(backend, "model"), NULL);
 
 	if (sp_empty(model))
 		model = ac && ac->model ? ac->model : "";
 
-	client = ModelBackend::get_attr(backend, "client");
+	client = ModelInference::get_attr(backend, "client");
 
 	if (client && client->kind == SPV_PTR && sp_streq(client->tag, "openai_client"))
 		endpoint = ((OpenaiClient *)spv_as_ptr(client))->base_url;
@@ -1098,7 +1098,7 @@ static sp_val *runtime_facts(void *ctx)
 	if (sp_empty(endpoint))
 		endpoint = sp_env_get("SPEARKA_API_BASE", "");
 
-	thinking = ModelBackend::get_attr(backend, "thinking_label");
+	thinking = ModelInference::get_attr(backend, "thinking_label");
 	facts = spv_dict_of("code", spv_str(code), "mode", spv_str(mode), "model", spv_str(model),
 			    "endpoint", spv_str(endpoint), NULL);
 	spv_set(facts, "thinking", thinking ? spv_copy(thinking) : spv_str(""));

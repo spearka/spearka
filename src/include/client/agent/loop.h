@@ -44,7 +44,7 @@ class ToolRecord;
  * @param messages    List of the messages to send, in wire form.
  * @param tools       List of tool definitions; empty for a summary request.
  * @param max_tokens  Output limit of the reply.
- * @return The completion as the wire returned it (models/model_backend.h);
+ * @return The completion as the wire returned it (models/model_inference.h);
  *         NULL with a pending error, which ends the turn.
  */
 

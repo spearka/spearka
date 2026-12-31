@@ -18,7 +18,7 @@
 #include <client/cli/terminal_ui.h>
 #include <client/cli/tool_routing.h>
 #include <client/completion/verdict.h>
-#include <client/models/model_backend.h>
+#include <client/models/model_inference.h>
 #include <client/models/openai_client.h>
 #include <client/state/session_replay.h>
 
@@ -46,7 +46,7 @@ static const char *tool_guide;
  * @param model     Receives the model name, or NULL.
  * @return 1 when the provider was named, 0 when it is the default, or -1 with
  *         a pending error.
- * @exception ModelBackendConfigurationError when the provider is unknown.
+ * @exception ModelInferenceConfigurationError when the provider is unknown.
  */
 
 int model_io_model_provider_from_argv(const Strv *argv, const char **provider,
@@ -65,7 +65,7 @@ int model_io_model_provider_from_argv(const Strv *argv, const char **provider,
 		} else if (sp_streq(arg, "--model") || sp_startswith(arg, "--model=") ||
 			   sp_streq(arg, "--local") || sp_streq(arg, "--remote") ||
 			   sp_streq(arg, "--pod") || sp_streq(arg, "--reds")) {
-			return SP_RAISE_INT(&ModelBackendConfigurationError,
+			return SP_RAISE_INT(&ModelInferenceConfigurationError,
 					    "SPEARKA uses native SNR inference; server and model selection are obsolete");
 		}
 
@@ -76,7 +76,7 @@ int model_io_model_provider_from_argv(const Strv *argv, const char **provider,
 	 * It cannot select anything: SNR is the only inference mechanism. */
 
 	if (!sp_empty(chosen) && !sp_streq(chosen, SNR_BACKEND_PROVIDER))
-		return SP_RAISE_INT(&ModelBackendConfigurationError,
+		return SP_RAISE_INT(&ModelInferenceConfigurationError,
 				    "SPEARKA uses native SNR inference; other providers are not supported");
 
 	*provider = SNR_BACKEND_PROVIDER;
@@ -85,92 +85,7 @@ int model_io_model_provider_from_argv(const Strv *argv, const char **provider,
 	return 0;
 }
 
-/**
- * @brief Offers an interactive `ant auth login` when no Anthropic credential resolves.
- *
- * A non-interactive run fails closed with the manual instructions instead of
- * hanging on a prompt nobody sees. The login needs the network, a browser and
- * write access to the credential directory, hence a plain child process
- * outside the command policy.
- *
- * @return 0 when a credential is available, or -1 with a pending error.
- * @exception ModelBackendConfigurationError when there is no terminal, the
- *            operator declined, `ant` is missing or could not run, or the
- *            sign-in did not complete.
- */
 
-int model_io_offer_anthropic_login(void)
-{
-	struct sp_proc_result *done;
-	char *answer;
-	char *ant;
-
-	if (ModelBackend::anthropic_credentials_available())
-		return 0;
-
-	if (!sp_term_isatty(0))
-		return SP_RAISE_INT(&ModelBackendConfigurationError,
-				    "no Anthropic credential and no terminal to open a session: "
-				    "export ANTHROPIC_API_KEY, or run `ant auth login` first");
-
-	sp_print("%sNo Anthropic credential found "
-		 "(no ANTHROPIC_API_KEY, no `ant` session).%s",
-		 C_WARN, C_RST);
-	sp_print("Open a browser to sign in now?");
-	sp_print("  %s❯%s 1. Yes, run `ant auth login` %s(Enter)%s", C_ACCENT, C_RST, C_DIM, C_RST);
-	sp_print("    2. No, abort");
-
-	answer = sp_term_input("  ");
-
-	if (answer) {
-		answer = sp_lower(sp_strip(answer));
-	} else {
-		if (!sp_err_is(&EOFError) && !sp_err_is(&KeyboardInterrupt))
-			return -1;
-
-		sp_err_clear();
-		answer = (char*)"2";
-	}
-
-	if (!sp_empty(answer) && !sp_streq(answer, "1") && !sp_streq(answer, "o") &&
-	    !sp_streq(answer, "y") && !sp_streq(answer, "oui") && !sp_streq(answer, "yes"))
-		return SP_RAISE_INT(&ModelBackendConfigurationError, "Anthropic sign-in declined");
-
-	ant = sp_fs_which("ant", NULL);
-
-	if (!ant)
-		return SP_RAISE_INT(&ModelBackendConfigurationError, "`ant` is not on PATH — %s",
-				    MODEL_IO_ANT_INSTALL_HINT);
-
-	/*
-	 * No timeout and no output capture: the program prints the authorize
-	 * URL when it cannot reach a browser, and that text is the user's only
-	 * way through.
-	 */
-
-	done = sp_proc_run(Strv::of(ant, "auth", "login", NULL), NULL);
-
-	if (!done) {
-		char *reason;
-
-		if (!sp_err_is(&OSError))
-			return -1;
-
-		reason = sp_strdup(sp_err_msg());
-		sp_err_clear();
-
-		return SP_RAISE_INT(&ModelBackendConfigurationError,
-				    "could not run `ant auth login`: %s", reason);
-	}
-
-	if (!ModelBackend::anthropic_credentials_available())
-		return SP_RAISE_INT(&ModelBackendConfigurationError,
-				    "sign-in did not complete — check `ant auth status`");
-
-	sp_print("%sAnthropic session open.%s", C_OK, C_RST);
-
-	return 0;
-}
 
 /**
  * @brief Builds the model backend the command line and the environment ask for.
@@ -180,15 +95,15 @@ int model_io_offer_anthropic_login(void)
  * @param argv      The arguments after the program name.
  * @param provider  Receives the provider name.
  * @return The backend; NULL with a pending error.
- * @exception ModelBackendConfigurationError on a bad provider, a failed sign-in,
+ * @exception ModelInferenceConfigurationError on a bad provider, a failed sign-in,
  *            an incomplete SNR configuration, or an endpoint without a provider.
  * @exception ReplayConditionsError when a recording of the agent core states no conditions.
  */
 
-ModelBackend *model_io_create_model_backend(const Strv *argv,
+ModelInference *model_io_create_model_inference(const Strv *argv,
 						    const char **provider)
 {
-	ModelBackend *native;
+	ModelInference *native;
 	const char *model;
 
 	if (model_io_model_provider_from_argv(argv, provider, &model) < 0)
@@ -207,7 +122,7 @@ ModelBackend *model_io_create_model_backend(const Strv *argv,
 	 */
 
 	if (!sp_empty(sp_strip(sp_env_get(SESSION_REPLAY_REPLAY_ENV, "")))) {
-		ModelBackend *backend = session_replay_wrap(NULL, false);
+		ModelInference *backend = session_replay_wrap(NULL, false);
 		ReplayBackend *replay;
 
 		if (!backend)
@@ -233,7 +148,7 @@ ModelBackend *model_io_create_model_backend(const Strv *argv,
 
 	/* Native inference only; an error is not grounds for another provider. */
 
-	native = ModelBackend::create();
+	native = ModelInference::create();
 
 	if (!native)
 		return NULL;
@@ -548,7 +463,7 @@ int64_t model_io_served_context_window(const char *api_base, double timeout, con
  * @param source        Receives where the window came from.
  * @return The window in tokens; 0 with a pending error.
  * @exception ValueError when SPEARKA_CTX is set and is not an integer.
- * @exception ModelBackendConfigurationError when the "snr" provider has no valid context.
+ * @exception ModelInferenceConfigurationError when the "snr" provider has no valid context.
  */
 
 int64_t model_io_resolve_context_window(const sp_val *env, const char *api_base,

@@ -15,7 +15,7 @@
 #include <client/evidence/diff_evidence.h>
 #include <client/evidence/verification.h>
 #include <client/exploration/progress_monitor.h>
-#include <client/models/model_backend.h>
+#include <client/models/model_inference.h>
 #include <client/runtime/budgets.h>
 #include <client/runtime/cancellation.h>
 #include <client/runtime/compaction.h>
@@ -1777,7 +1777,7 @@ static ReviewResult *failed_result(const ReviewRequest *request,
 static AgentContext *child_context(
 	ReviewService *self, const ReviewRequest *request,
 	AgentContext *parent, WorkingState *state, Vec *items,
-	ModelBackend *backend, CancellationToken *token,
+	ModelInference *backend, CancellationToken *token,
 	const Vec *tools, reviewer_tool_executor_fn tool_executor,
 	void *tool_executor_ctx, BudgetManager *budget_manager)
 {
@@ -1874,7 +1874,7 @@ ReviewResult *ReviewService::review(const ReviewRequest *request,
 	CancellationSource *local_source;
 	AgentResult *runtime_result;
 	ReviewResult *result;
-	ModelBackend *backend;
+	ModelInference *backend;
 	WorkingState *state;
 	AgentContext *child;
 	struct trace_fields fields;

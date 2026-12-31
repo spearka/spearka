@@ -5,7 +5,7 @@
  * those of the reference implementation on the same inputs.
  */
 
-#include <client/models/model_backend.h>
+#include <client/models/model_inference.h>
 #include <client/task/classification/request_intent.h>
 #include <common/sp_test.h>
 

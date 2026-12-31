@@ -22,7 +22,7 @@
 #include <client/cli/model_io.h>
 #include <client/cli/snr_chat.h>
 #include <client/cli/snr_turn.h>
-#include <client/models/model_backend.h>
+#include <client/models/model_inference.h>
 #include <client/spearka-chat/chat.h>
 #include <client/state/state_paths.h>
 
@@ -190,12 +190,12 @@ static void configure(void)
  * @return The backend; NULL with a pending error.
  */
 
-static ModelBackend *selected(void)
+static ModelInference *selected(void)
 {
 	const char *provider = NULL;
-	ModelBackend *backend;
+	ModelInference *backend;
 
-	backend = model_io_create_model_backend(Strv::of("--provider", "snr", NULL), &provider);
+	backend = model_io_create_model_inference(Strv::of("--provider", "snr", NULL), &provider);
 	SP_EXPECT_STR(provider, "snr");
 
 	return backend;
@@ -207,12 +207,12 @@ static ModelBackend *selected(void)
  * @return The backend; NULL with a pending error.
  */
 
-static ModelBackend *selected_raw(void)
+static ModelInference *selected_raw(void)
 {
-	ModelBackend *backend = selected();
+	ModelInference *backend = selected();
 
 	if (backend)
-		static_cast<ModelBackend *>(backend)->chat = false;
+		static_cast<ModelInference *>(backend)->chat = false;
 
 	return backend;
 }
@@ -227,7 +227,7 @@ static ModelBackend *selected_raw(void)
 static ModelTurn *turn_on(const char *prompt)
 {
 	Vec *conversation = Vec::create();
-	ModelBackend *backend = selected_raw();
+	ModelInference *backend = selected_raw();
 
 	SP_EXPECT(backend != NULL);
 
@@ -298,7 +298,7 @@ static void expect_clean(void)
 static void expect_kind(const Strv *arguments, const char *kind)
 {
 	const char *provider = NULL;
-	ModelBackend *backend = model_io_create_model_backend(arguments, &provider);
+	ModelInference *backend = model_io_create_model_inference(arguments, &provider);
 
 	SP_EXPECT_STR(backend ? backend->kind() : sp_err_msg(), kind);
 	sp_err_clear();
@@ -312,7 +312,7 @@ static void test_selection(void)
 {
 	const char *provider = NULL;
 	const char *source = NULL;
-	ModelBackend *backend;
+	ModelInference *backend;
 
 	configure();
 	expect_kind(Strv::of("--provider", "snr", NULL), "snr");
@@ -321,9 +321,9 @@ static void test_selection(void)
 
 	/* The endpoint is set, but no provider is named. */
 
-	backend = model_io_create_model_backend(Strv::create(), &provider);
+	backend = model_io_create_model_inference(Strv::create(), &provider);
 	SP_EXPECT(backend == NULL);
-	SP_EXPECT(sp_err_is(&ModelBackendConfigurationError));
+	SP_EXPECT(sp_err_is(&ModelInferenceConfigurationError));
 	SP_EXPECT(sp_contains(sp_err_msg(), "--provider openai-compatible"));
 	sp_err_clear();
 
@@ -337,19 +337,19 @@ static void test_selection(void)
 	/* An incomplete configuration is an error: no server is used instead. */
 
 	sp_env_unset("SPEARKA_SNR_HOST");
-	backend = model_io_create_model_backend(Strv::create(), &provider);
+	backend = model_io_create_model_inference(Strv::create(), &provider);
 	SP_EXPECT(backend == NULL);
 	SP_EXPECT_STR(provider, "snr");
-	SP_EXPECT(sp_err_is(&ModelBackendConfigurationError));
+	SP_EXPECT(sp_err_is(&ModelInferenceConfigurationError));
 	SP_EXPECT(sp_contains(sp_err_msg(), "SPEARKA_SNR_HOST"));
 	sp_err_clear();
 	configure();
 	sp_env_set("SPEARKA_API_BASE", UNUSED_SERVER);
 
-	backend = model_io_create_model_backend(Strv::of("--provider=snr", "--model=x", NULL),
+	backend = model_io_create_model_inference(Strv::of("--provider=snr", "--model=x", NULL),
 						&provider);
 	SP_EXPECT(backend == NULL);
-	SP_EXPECT(sp_err_is(&ModelBackendConfigurationError));
+	SP_EXPECT(sp_err_is(&ModelInferenceConfigurationError));
 	sp_err_clear();
 
 	/* The window is the worker's, not SPEARKA_CTX, and no server is asked. */
@@ -378,7 +378,7 @@ static void refuse_setting(const char *name, const char *value)
 		sp_env_unset(name);
 
 	SP_EXPECT(selected() == NULL);
-	SP_EXPECT(sp_err_is(&ModelBackendConfigurationError));
+	SP_EXPECT(sp_err_is(&ModelInferenceConfigurationError));
 	SP_EXPECT(sp_contains(sp_err_msg(), name));
 	sp_err_clear();
 }
@@ -664,7 +664,7 @@ static void test_unsupported(void)
 	ConversationMessage *user;
 	Vec *conversation = Vec::create();
 	Vec *tools = Vec::create();
-	ModelBackend *backend;
+	ModelInference *backend;
 
 	configure();
 	unlink(in_root("client.args"));
@@ -720,7 +720,7 @@ static bool stop_after_tick(void *ctx)
 static void test_raw_turn(void)
 {
 	sp_val *message = spv_dict_of("role", spv_str("user"), "content", spv_str(PROMPT), NULL);
-	ModelBackend *backend;
+	ModelInference *backend;
 	double started;
 	int calls = 0;
 	int ticks = 0;
@@ -1272,7 +1272,7 @@ static sp_val *read_file_schema(void)
 
 static RawTurn *answered(const sp_val *messages, bool offered, const char *answer)
 {
-	ModelBackend *backend = selected();
+	ModelInference *backend = selected();
 	sp_val *function = spv_dict_of("name", spv_str("read_file"), "description", spv_str("reads"),
 				       "parameters", read_file_schema(), NULL);
 	sp_val *tools = spv_list();
@@ -1355,7 +1355,7 @@ static void test_tool_calls(void)
 						      spv_str("question"), NULL));
 	Vec *conversation = Vec::create();
 	Vec *tools = Vec::create();
-	ModelBackend *backend;
+	ModelInference *backend;
 	ModelTurn *canonical;
 	const sp_val *call;
 	RawTurn *turn;
@@ -1448,12 +1448,12 @@ static void test_chat_backend(void)
 	sp_val *user = spv_dict_of("role", spv_str("user"), "content", spv_str("question"), NULL);
 	sp_val *parts = spv_dict_of("role", spv_str("user"), "content", spv_list(), NULL);
 	Vec *conversation = Vec::create();
-	ModelBackend *backend;
+	ModelInference *backend;
 	RawTurn *turn;
 
 	configure();
 	unlink(in_root("client.args"));
-	backend = static_cast<ModelBackend *>(selected());
+	backend = static_cast<ModelInference *>(selected());
 	SP_EXPECT(backend != NULL);
 
 	if (!backend)
@@ -1479,9 +1479,9 @@ static void test_chat_backend(void)
 	 * statement can never widen the guard beyond the derived threshold.
 	 */
 
-	SP_EXPECT_INT(spv_as_int(ModelBackend::get_attr(backend, "context_compress_at"), -1),
+	SP_EXPECT_INT(spv_as_int(ModelInference::get_attr(backend, "context_compress_at"), -1),
 		      backend->context - backend->context / SNR_BACKEND_CONTEXT_SHARE);
-	SP_EXPECT_INT(spv_as_int(ModelBackend::get_attr(backend, "context_compress_at"), -1), 56);
+	SP_EXPECT_INT(spv_as_int(ModelInference::get_attr(backend, "context_compress_at"), -1), 56);
 	expect_clean();
 }
 

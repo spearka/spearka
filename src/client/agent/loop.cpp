@@ -13,7 +13,7 @@
 #include <client/agent/hermes/tool_guardrails.h>
 #include <client/agent/host.h>
 #include <client/agent/tools.h>
-#include <client/models/model_backend.h>
+#include <client/models/model_inference.h>
 
 /**
  * @brief Builds a result for a conversation that has not stopped yet.
