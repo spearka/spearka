@@ -196,7 +196,7 @@ Embedding on another machine
 Embeddings are computed by an OpenAI-compatible ``/v1/embeddings`` endpoint,
 named by ``SPEARKA_EMBED_URL`` or ``active-embed-url.conf`` in the configuration
 directory.  Without
-one, ``spearka-chat`` starts ``llama-server`` in router mode on loopback
+one, the native launcher starts the SPEARKA embedding endpoint on loopback
 (``server/scripts/serve-embed.sh``, port 8011) when the GGUF models are
 installed, and later sessions reuse it.  That server lists the models of the
 registry under their names — ``BAAI/bge-m3`` and
@@ -294,7 +294,7 @@ half-filled from each is quietly inconsistent.  ``RemoteEmbeddingError`` is
 raised and never swallowed.
 
 For the same reason, an index is rebuilt rather than extended after a change
-of embedding stack: the GGUF models served by ``llama-server`` do not
+of embedding stack: the GGUF models served by the native pooled encoder do not
 reproduce, bit for bit, the vectors of the PyTorch models the Python
 implementation used.  **Changing the batch size changes the vectors** as
 well, on 16-bit weights well above float32 noise, though far below anything

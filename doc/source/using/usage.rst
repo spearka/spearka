@@ -58,19 +58,11 @@ Command line
      - the permission mode, as above
    * - ``spearka-chat --no-network``
      - no network in any mode
-   * - ``spearka-chat --local`` / ``--remote`` / ``--reds``
-     - use an inference server instead of the native SNR runtime; without a
-       flag, an interactive launch shows a picker and preselects ``snr``.
-       ``--pod`` is an alias of ``--remote``
-   * - ``spearka-chat --remote --pod-host H --pod-port P``
-     - point at a remote pod without editing ``local.conf``
-   * - ``spearka-chat --provider anthropic --model <id>``
-     - use the Anthropic API instead of an OpenAI-compatible endpoint; it
-       answers normative and general questions, and does not drive the coding
-       core
-   * - ``spearka-chat --ctx 65536 --temp 0.1 …``
-     - session settings, each also an environment variable; ``--help`` lists
-       them all and the flag wins
+   * - ``spearka-chat``
+     - starts native SNR with the worker and model packages in local.conf
+   * - ``spearka-chat --temp 0.1 …``
+     - session settings; actual context and generation limits are configured
+       by the native SNR variables
    * - ``spearka-chat --fresh``
      - start without this corpus's stored conversation, and leave it stored
    * - ``spearka-chat --record FILE`` / ``--replay FILE``

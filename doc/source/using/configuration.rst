@@ -44,8 +44,7 @@ tracked content; nothing is written there.
        ``spearka-image``). Written by ``spearka-chat setup machine-config``
        (``scripts/spearka-configure``), which keeps what follows its
        local-additions marker. It also names the native worker and packages
-       (``SPEARKA_SNR_*``;
-       ``SPEARKA_REDS_KEY``)
+       (``SPEARKA_SNR_*``)
    * - ``client/local.conf.template``
      - yes
      - its shape, every setting commented, and a full example configuration
@@ -114,14 +113,11 @@ Endpoint and model
    * - ``--thinking-budget`` · ``SPEARKA_THINKING_BUDGET``
      - reasoning tokens per model call, with ``bounded`` only; no default
    * - ``SPEARKA_TOKEN_TIMINGS``
-     - ``0`` stops asking llama.cpp for per-token counts (default: asked)
+     - Native SNR reports the evaluated and reused token counts in session metrics
    * - ``SPEARKA_RESPONSE_MAX_TOKENS``
      - cap on one model response of a coding turn, reasoning included
        (default 49152); a response cut there is retried and then reported as
        truncated, never as complete
-   * - ``ANTHROPIC_API_KEY``
-     - Anthropic credential; an ``ant auth login`` session is used when it is
-       unset
 
 Corpora and retrieval
 *********************
@@ -315,8 +311,6 @@ The state directory
      rules-learned.md                  the rules taught with /recall
      history-adhoc-<tag>.json          per-corpus conversation history
      trajectories.jsonl                rated trajectories, for fine-tuning
-     active-backend.conf               the backend chosen last
-     llama-server.log                  the local server spearka-chat --local starts
 
 ``<tag>`` is derived from the corpus root, so history follows the tree rather
 than the directory you happened to launch from. A session resumes

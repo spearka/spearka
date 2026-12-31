@@ -10,7 +10,7 @@ and have the same state you do.
 | | where | why |
 |---|---|---|
 | harness (`/opt/spearka/bin`) | image | built in the image from the checkout, reproducible |
-| **embedder**: `llama-server` and the GGUF model `BAAI/bge-m3` (1.2 GB) | image | downloading them on first run is a surprise on a machine that may have no HF access |
+| **embedder**: `native embedding encoder` and the GGUF model `BAAI/bge-m3` (1.2 GB) | image | downloading them on first run is a surprise on a machine that may have no HF access |
 | **browser**: SPEARKA Chrome's embedded Playwright, the extension and its pairing host (`/run/spearka-browser`) | every image | built from the reviewed source tree, nothing downloaded at launch; `spearka` extracts the extension for the user's Chrome (`spearka-chrome/README.md`) |
 | **vector index** (8.5 GB) | image, *if the building host has one* (private only) | re-indexing takes hours *and* needs every corpus tree present — the one thing a newcomer does not have |
 | knowledge (rules, skills, benches), notes | image, *if present* (public: tracked files only) | a deployment's own content; `build.sh` says which it found |
@@ -295,7 +295,7 @@ contract, not about a registry. It should cost a deliberate word.
 ```sh
 scripts/docker/build.sh --profile private                    # never `docker build`
 scripts/docker/spearka-docker.sh                               # this machine's registered trees
-scripts/docker/spearka-docker.sh --endpoint http://127.0.0.1:8082/v1 --mount ~/soo/so3/build/tmp/toolchains
+scripts/docker/spearka-docker.sh --mount ~/soo/so3/build/tmp/toolchains
 ```
 
 A fully baked image needs nothing mounted; the endpoint is `SPEARKA_API_BASE`, used
