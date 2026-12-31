@@ -22,6 +22,7 @@
 /llama.cpp-next/
 # Celui que client/deploy/install.sh construit pour les embeddings.
 /llama.cpp-embed/
+/llama.cpp-native/
 
 # ─────────────────────────────────────────────────────────────────────────
 # Sorties générées.
