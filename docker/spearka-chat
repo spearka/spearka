@@ -1,52 +1,11 @@
 #!/bin/bash
 # Copyright (c) 2026 REDS Institute (HEIG-VD), Author: daniel.rossier@heig-vd.ch
 #
-# SPEARKA on the current directory, from a shell in the container. The model is
-# the one the launcher was given; an option here overrides it.
+# SPEARKA inside the container always uses native SNR. Other agents, such as
+# claude, are independent executables, never inference paths of spearka-chat.
 
-# A first word that is not an option names a command (corpus, setup…): it
-# needs no model.
 case "${1:-}" in
-    ""|-*) ;;
+    --help|-h) exec /opt/spearka/bin/spearka-chat --help ;;
+    ""|-*) exec /opt/spearka/entrypoint.sh "$@" ;;
     *) exec /opt/spearka/bin/spearka-chat "$@" ;;
 esac
-
-MODEL=()
-
-case " $* " in
-    *" --provider"*) ;;
-    *) [ -n "$SPEARKA_CHAT_PROVIDER" ] \
-           && MODEL=(--provider "$SPEARKA_CHAT_PROVIDER" ${SPEARKA_CHAT_MODEL:+--model "$SPEARKA_CHAT_MODEL"}) ;;
-esac
-
-# With no model named anywhere the session would only refuse to start, naming
-# SNR variables: say here how a container is given a model.
-
-case " $* " in
-    *" --provider"*|*" --api-base"*|*" --reds "*|*" --remote "*|*" --local "*|*" --help "*|*" -h "*) ;;
-    *) if [ -z "$SPEARKA_CHAT_PROVIDER" ] && [ -z "$SPEARKA_API_BASE" ] &&
-           [ -z "$SPEARKA_SNR_HOST" ]; then
-           cat >&2 <<'MSG'
-spearka-chat: no model is configured, so SPEARKA could not answer.
-
-Leave this shell, name the model in ~/.config/spearka/local.conf on your
-machine, and run spearka again:
-
-    SPEARKA_PROVIDER=snr                native runtime (default)
-    SPEARKA_SNR_HOST=<account>@<host>
-    # configure the worker, packages and limits as in the SNR backend docs
-
-or  SPEARKA_PROVIDER=anthropic          a hosted model, with its key
-    SPEARKA_MODEL=<model name>
-    ANTHROPIC_API_KEY=<key>
-
-or  REDS_HOST=<account>@<host>        an inference host reached through ssh
-    SPEARKA_REDS_KEY=<ssh identity file>
-
-`claude` needs none of this: it logs in with your own account.
-MSG
-           exit 1
-       fi ;;
-esac
-
-exec /opt/spearka/entrypoint.sh "${MODEL[@]}" "$@"
