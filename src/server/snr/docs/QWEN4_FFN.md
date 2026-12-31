@@ -2101,3 +2101,49 @@ text, tokens and 3973120 logits were byte-exact against archived SNR A.
 Artifacts in `build/snr-phase4-489b7443/prefill-progress-f1cc8c40`, all
 mode 0600. Prefill 6377.73 ms, decode 23024.7 ms, one run, not a benchmark.
 The long real agentic loop still needs to be qualified.
+
+
+### CPU worker thread characterization (2026-12-31)
+
+The same real 40-block CPU worker (SHA-256
+`601400be53c904a138d4a99d99eca2e440e58664c6a2e567566e1f230e0f2b5b`)
+was used for four sequential runs with SNBK v4, batch 8, context 64 and
+greedy 12. The two local synthetic prompts A/B are the previously recorded
+five/six-token fixtures. Both peers still exchange only FP32 activation rows
+and protocol metadata; changing worker threads changes neither payload nor
+the local tokenizer, PLE, HC or head. The worker host had 16 physical cores,
+32 logical CPUs and 111,941 MiB available RAM before the test; the test
+was bounded to 8 CPU threads without stopping any service. Order A2, A8, B8,
+B2 was chosen before running. The gate was exact bytes, including against the
+previously saved CPU SNR fixtures, not an independent autoregressive oracle.
+
+| Prompt | Threads | HELLO ms | Prefill ms | Decode ms | Batched attention cut ms | Batched MoE cut ms |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| A | 2 | 10261.4 | 1762.1 | 9874.32 | 753.098 | 659.748 |
+| A | 8 | 10185.8 | 7420.95 | 14147.5 | 3701.97 | 3360.33 |
+| B | 8 | 10224.5 | 1871.92 | 17661.5 | 823.238 | 694.461 |
+| B | 2 | 10515.9 | 2266.88 | 9888.29 | 1081.13 | 843.974 |
+
+All four transport runs exited 0 and the predeclared cmp gate exited 0:
+8,194,560 distinct logits across the two fixture shapes and 24 generated
+tokens, including text, are byte-identical at both thread counts and to saved
+CPU SNR. A's logits are SHA-256
+`83a00ac8396a95654beec22cfcce2c3dcfabd99081be83ac9bc011bdd263552d`,
+B's `9600d26fc5ae66c0a2e4f20ac22b18052d303cfec78a0313fa641766987bfa5d`.
+Per direction bytes were A 10,516,512 sent / 10,516,536 received and B
+11,171,872 / 11,171,896 at either setting. HELLO is separate from prefill.
+Cut timings include remote kernels and SSH/codec turnaround; they do not
+isolate network-only time. These are one run per pair, with variable load:
+eight threads did not reliably accelerate prefill and decode was slower in
+both pairs. Keep two threads as the default; do not claim a speedup from
+thread tuning. The optional 1..8 setting and phase instrumentation are for
+subsequent controlled profiling, not a change to protocol or defaults.
+The next priorities are actual kernel batching and avoiding repeated
+prefill across isolated harness turns, with independent validity checks.
+
+Private artifacts: `build/snr-phase4-489b7443/threads-profile-54e766a7`,
+directory mode 700 and logits/compare mode 600. Host unit
+`spearka-snr-threads-ab-54e766a7.service`, invocation
+`556fd349363d4b5b8e2d7641a233a2d5`, completed at 14:12:26 CET, exit 0;
+no remaining worker and historical service health OK. Targeted client CTest
+5/5 and harness CTest 3/3 passed; 716 SNR harness checks, 0 failures.

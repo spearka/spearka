@@ -85,6 +85,7 @@ class BlockRunner
 	hc::HyperConnection attn = {};
 	hc::HyperConnection ffn = {};
 	std::vector<double> timings[STEP_COUNT];
+	double batch_elapsed[STEP_COUNT] = {};
 	uint32_t layer = 0;
 
 public:
@@ -131,6 +132,10 @@ public:
 	/** @brief Prints the durations of the steps, each name after a prefix. */
 
 	void report(const char *prefix);
+
+	/** @brief Accumulates timings for batches only, without any activation values. */
+
+	void batch_totals(double totals[STEP_COUNT]) const;
 };
 
 /**
@@ -152,6 +157,8 @@ class ModelRunner
 	std::vector<double> row_times;
 	std::vector<double> batch_times;
 	size_t batch_positions = 0;
+	double batch_init_ms = 0;
+	double batch_ple_ms = 0;
 
 public:
 	/**

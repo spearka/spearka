@@ -58,6 +58,9 @@ class SplitEngine final : public generation::Engine
 	uint32_t backend = 0;
 	bool chat = false;
 	unsigned batch = 1;
+	double hello_ms = 0;
+	double prefill_embedding_ms = 0;
+	double prefill_head_ms = 0;
 
 	int check_model(void) const;
 
@@ -158,6 +161,8 @@ void SplitEngine::close(void)
 void SplitEngine::report(void)
 {
 	runner.report();
+	fprintf(stderr, "SNR hello_ms=%.6g prefill_embedding_ms=%.6g prefill_head_ms=%.6g\n",
+		hello_ms, prefill_embedding_ms, prefill_head_ms);
 	fprintf(stderr, "SNBK backend=%s sent_bytes=%" PRIu64 " received_bytes=%" PRIu64 "\n",
 		block::backend_name(backend), client->sent, client->received);
 	fprintf(stderr, "SNR head backend=%s device_bytes=%zu\n", output.device_bytes() ? "cuda" : "cpu",
@@ -175,7 +180,11 @@ int SplitEngine::tokenize(const std::string &text, bool parse_special,
 
 int SplitEngine::begin(void)
 {
-	return block::hello_backend(&*client, worker_backend, &backend);
+	const double start = block::now_ms();
+	const int rc = block::hello_backend(&*client, worker_backend, &backend);
+
+	hello_ms = block::now_ms() - start;
+	return rc;
 }
 
 int SplitEngine::step(int32_t token, uint32_t position, floats *logits)
@@ -194,10 +203,12 @@ int SplitEngine::prefill(const std::vector<int32_t> &tokens, uint32_t position, 
 {
 	std::vector<floats> rows(tokens.size()), residuals;
 	const size_t n = tokens.size();
+	double start = block::now_ms();
 
 	for (size_t i = 0; i < n; i++)
 		if (vocabulary.embed(tokens[i], &rows[i]) < 0)
 			return -1;
+	prefill_embedding_ms += block::now_ms() - start;
 	if (n == 1) {
 		residuals.resize(1);
 		if (runner.run(&*client, position, tokens[0], rows[0], &residuals[0]) < 0)
@@ -205,11 +216,13 @@ int SplitEngine::prefill(const std::vector<int32_t> &tokens, uint32_t position, 
 	} else if (runner.run_batch(&*client, position, tokens, rows, &residuals) < 0) {
 		return -1;
 	}
+	start = block::now_ms();
 	logits->assign(n, {});
 	for (size_t i = 0; i < n; i++)
 		if ((all || (last && i + 1 == n)) &&
 		    output.run(residuals[i], head_threads, NULL, &(*logits)[i]) < 0)
 			return -1;
+	prefill_head_ms += block::now_ms() - start;
 
 	return 0;
 }

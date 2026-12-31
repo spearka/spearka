@@ -785,6 +785,17 @@ The outputs are optional, but at least one is required:
 
 ### Bounded network prefill (SNBK v4)
 
+For CPU block/generate runs, `--worker-threads 1..8` explicitly sets the worker
+thread count; unset retains its default of two. CUDA rejects this setting. The
+harness equivalent is `SPEARKA_SNR_WORKER_THREADS`. Only use spare CPU capacity.
+
+The generation report includes HELLO, local prefill embedding and head durations.
+For batches with at least two rows, `SNBK batch_phase` gives aggregate HC,
+PLE and cut elapsed times over every block. The attention and MoE cut measurements
+include transport and remote computation, not network-only latency. Single-row
+prefill tails are included in row measurements, not batch phases. Timing logs
+contain neither activation values nor prompts or token IDs.
+
 `--prefill-batch 2..8` opts into v4 on both sides of the SSH transport (CPU worker only).
 The explicit v4 context can hold up to 8192 positions (v3 keeps its 4096 limit);
 this is a capacity limit, not a claim of long-context numerical qualification.

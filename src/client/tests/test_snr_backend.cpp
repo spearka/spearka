@@ -172,6 +172,7 @@ static void configure(void)
 	sp_env_set("SPEARKA_SNR_SAMPLING", "greedy");
 	sp_env_unset("SPEARKA_SNR_SEED");
 	sp_env_unset("SPEARKA_SNR_PREFILL_BATCH");
+	sp_env_unset("SPEARKA_SNR_WORKER_THREADS");
 	sp_env_unset("SPEARKA_TEMP");
 	sp_env_unset("SPEARKA_SNR_BACKEND");
 	sp_env_unset("SPEARKA_SNR_DEVICE");
@@ -426,6 +427,15 @@ static void test_configuration(void)
 	refuse_setting("SPEARKA_SNR_CONTEXT", "4097");
 	refuse_setting("SPEARKA_SNR_PREFILL_BATCH", "1");
 	refuse_setting("SPEARKA_SNR_PREFILL_BATCH", "9");
+	refuse_setting("SPEARKA_SNR_WORKER_THREADS", "0");
+	refuse_setting("SPEARKA_SNR_WORKER_THREADS", "9");
+	refuse_setting("SPEARKA_SNR_WORKER_THREADS", "many");
+	configure();
+	sp_env_set("SPEARKA_SNR_BACKEND", "cuda");
+	sp_env_set("SPEARKA_SNR_WORKER_THREADS", "8");
+	SP_EXPECT(selected() == NULL);
+	SP_EXPECT(sp_contains(sp_err_msg(), "SPEARKA_SNR_WORKER_THREADS"));
+	sp_err_clear();
 	configure();
 	sp_env_set("SPEARKA_SNR_PREFILL_BATCH", "8");
 	sp_env_set("SPEARKA_SNR_CONTEXT", "8192");
@@ -520,6 +530,16 @@ static void test_turn(void)
 	SP_EXPECT_STR(turn ? turn->error : "pending", NULL);
 	SP_EXPECT(sp_contains(text_of("client.args"), "--prefill-batch\n8\n"));
 	SP_EXPECT(sp_contains(text_of("ssh.args"), "--protocol 4"));
+	SP_EXPECT(!sp_contains(text_of("ssh.args"), "--threads"));
+	expect_clean();
+
+	configure();
+	sp_env_set("SPEARKA_SNR_WORKER_THREADS", "8");
+	turn = turn_on(PROMPT);
+	SP_EXPECT_STR(turn ? turn->error : "pending", NULL);
+	SP_EXPECT(sp_contains(text_of("ssh.args"), "--threads 8"));
+	SP_EXPECT(!has_line("client.args", "--threads"));
+	SP_EXPECT(!has_line("client.args", "--worker-threads"));
 	expect_clean();
 
 	configure();

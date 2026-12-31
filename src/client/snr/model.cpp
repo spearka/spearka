@@ -72,6 +72,14 @@ static void block_lap(std::vector<double> *timings, double *mark)
 	*mark = now;
 }
 
+/** @brief Accumulates the duration since the preceding mark. */
+static void batch_lap(double *elapsed, double *mark)
+{
+	const double now = now_ms();
+	*elapsed += now - *mark;
+	*mark = now;
+}
+
 /** @brief Prints the median, the 95th percentile and the sum of a step, and sorts its values. */
 
 static void block_report(const char *prefix, const char *name, std::vector<double> *values)
@@ -152,23 +160,31 @@ int BlockRunner::run_batch(BlockClient *client, uint32_t position,
 {
 	const size_t n = initial.size();
 	std::vector<floats> middle(n), mixed(n), inject(n), result;
+	double mark = now_ms();
 
 	for (size_t i = 0; i < n; i++)
 		if (attn.pre(initial[i], &mixed[i], &inject[i]) < 0)
 			return -1;
+	batch_lap(&batch_elapsed[STEP_ATTN_PRE], &mark);
 	if (client->exchange_rows(attention_op, layer, position, mixed, &result) < 0)
 		return -1;
+	batch_lap(&batch_elapsed[STEP_ATTENTION], &mark);
 	for (size_t i = 0; i < n; i++) {
-		if (attn.post(initial[i], result[i], inject[i], &middle[i]) < 0 ||
-		    ffn.pre(middle[i], &mixed[i], &inject[i]) < 0)
+		if (attn.post(initial[i], result[i], inject[i], &middle[i]) < 0)
 			return -1;
+		batch_lap(&batch_elapsed[STEP_ATTN_POST], &mark);
+		if (ffn.pre(middle[i], &mixed[i], &inject[i]) < 0)
+			return -1;
+		batch_lap(&batch_elapsed[STEP_FFN_PRE], &mark);
 	}
 	if (client->exchange_rows(moe_op, layer, position, mixed, &result) < 0)
 		return -1;
+	batch_lap(&batch_elapsed[STEP_MOE], &mark);
 	last->assign(n, {});
 	for (size_t i = 0; i < n; i++)
 		if (ffn.post(middle[i], result[i], inject[i], &(*last)[i]) < 0)
 			return -1;
+	batch_lap(&batch_elapsed[STEP_FFN_POST], &mark);
 
 	return 0;
 }
@@ -179,6 +195,12 @@ void BlockRunner::report(const char *prefix)
 
 	for (step = 0; step < STEP_COUNT; step++)
 		block_report(prefix, step_names[step], &timings[step]);
+}
+
+void BlockRunner::batch_totals(double totals[STEP_COUNT]) const
+{
+	for (size_t i = 0; i < STEP_COUNT; i++)
+		totals[i] += batch_elapsed[i];
 }
 
 int ModelRunner::create(const Packages &packages)
@@ -265,6 +287,7 @@ int ModelRunner::run_batch(BlockClient *client, uint32_t position, const std::ve
 	ple::SequenceState advanced = history;
 	std::vector<floats> current(n), next;
 	double start = now_ms();
+	double mark = start;
 
 	if (!n || n > max_batch_rows || tokens.size() != n || position >= max_batch_context ||
 	    n > max_batch_context - position)
@@ -274,14 +297,17 @@ int ModelRunner::run_batch(BlockClient *client, uint32_t position, const std::ve
 		if (blocks[0].init(rows[i], &current[i]) < 0)
 			return -1;
 
+	batch_lap(&batch_init_ms, &mark);
 	for (uint32_t layer = 0; layer < count; layer++) {
 		if (layer == ple_layer) {
+			mark = now_ms();
 			next.assign(n, {});
 			for (size_t i = 0; i < n; i++)
 				if (memory.run({tokens[i]}, position + static_cast<uint32_t>(i),
 					       current[i], &advanced, &next[i]) < 0)
 					return -1;
 			current.swap(next);
+			batch_lap(&batch_ple_ms, &mark);
 		}
 		if (blocks[layer].run_batch(client, position, current, &next) < 0)
 			return -1;
@@ -314,6 +340,13 @@ void ModelRunner::report(void)
 	if (!batch_times.empty()) {
 		fprintf(stderr, "SNBK prefill_batches=%zu prefill_batch_positions=%zu\n",
 			batch_times.size(), batch_positions);
+		double totals[STEP_COUNT] = {};
+		for (uint32_t i = 0; i < count; i++)
+			blocks[i].batch_totals(totals);
+		fprintf(stderr, "SNBK batch_phase=hc_init total_ms=%.6g\n", batch_init_ms);
+		fprintf(stderr, "SNBK batch_phase=ple total_ms=%.6g\n", batch_ple_ms);
+		for (size_t i = 0; i < STEP_COUNT; i++)
+			fprintf(stderr, "SNBK batch_phase=%s total_ms=%.6g\n", step_names[i], totals[i]);
 		block_report("", "batch_end_to_end", &batch_times);
 	}
 }

@@ -248,7 +248,8 @@ static int add_remote(Strv *command)
 	const char *worker;
 	const char *list;
 	const char *backend;
-	int64_t memory;
+	int64_t memory, threads;
+	const char *thread_setting = sp_strip(sp_env_get("SPEARKA_SNR_WORKER_THREADS", ""));
 	Strv *shards;
 	size_t i;
 
@@ -272,6 +273,15 @@ static int add_remote(Strv *command)
 
 	if (add_cuda_number(command, "--device", "SPEARKA_SNR_DEVICE", backend, 0, MAX_DEVICE) < 0)
 		return -1;
+
+	if (!sp_empty(thread_setting)) {
+		if (!sp_streq(backend, "cpu"))
+			return SP_RAISE_INT(&ModelBackendConfigurationError,
+					    "SPEARKA_SNR_WORKER_THREADS needs a CPU worker");
+		if (bounded("SPEARKA_SNR_WORKER_THREADS", thread_setting, 1, 8, &threads) < 0)
+			return -1;
+		command->extend(Strv::of("--worker-threads", sp_fmt("%lld", (long long)threads), NULL));
+	}
 
 	shards = sp_split(list, ":");
 

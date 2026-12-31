@@ -183,6 +183,8 @@ def parse_options():
 	parser.add_argument("--backend", choices=("cpu", "cuda"),
 			    help="worker backend (default: cuda for ffn, cpu for the others); in the "
 			    "block and generate modes, the client stops if the worker runs on another one")
+	parser.add_argument("--worker-threads", type=int, metavar="N",
+			    help="block and generate: explicit CPU worker threads (1 to 8)")
 	parser.add_argument("--device", type=int, metavar="N",
 			    help="CUDA device of the worker, with the cuda backend (default: 0)")
 	parser.add_argument("--rounds", type=int, help="ffn: synthetic requests (default: 20)")
@@ -267,6 +269,9 @@ def parse_options():
 	if options.backend is None:
 		options.backend = "cuda" if options.mode == "ffn" else "cpu"
 	check_devices(parser, options)
+	if options.worker_threads is not None and (options.mode == "ffn" or
+						 options.backend != "cpu" or not 1 <= options.worker_threads <= 8):
+		parser.error("--worker-threads needs a CPU block or generate worker, 1 to 8")
 	if options.input_f32 is not None:
 		if options.rounds is not None:
 			parser.error("--rounds is incompatible with --input-f32")
@@ -442,6 +447,8 @@ def relay_and_publish(options, worker, client, outputs):
 def run_snbk(options):
 	"""Run the block client or the generation client with the block worker."""
 	worker = [options.worker, *worker_backend(options)]
+	if options.worker_threads is not None:
+		worker.extend(("--threads", str(options.worker_threads)))
 	client = [options.client, "--stdio", "--worker-backend", options.backend]
 	if options.mode == "generate":
 		outputs = generation_outputs(options)

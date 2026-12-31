@@ -434,6 +434,17 @@ class Checker:
 			status, errors = self.run_client(worker, [*options, "--prefill-batch", str(size),
 								  "--prefill-progress-file", prefill])
 			require(status == 0, errors)
+			phases = {}
+			for line in errors.splitlines():
+				if line.startswith("SNBK batch_phase="):
+					name, value = line.split()[1:]
+					phases[name.split("=")[1]] = float(value.split("=")[1])
+			require(set(phases) == {"hc_init", "ple", "hc_attn_pre", "attention_cut",
+					       "hc_attn_post", "hc_ffn_pre", "moe_cut", "hc_ffn_post"},
+				"missing batch timing phases")
+			require(all(math.isfinite(v) and v >= 0 for v in phases.values()), "bad batch timing")
+			require("SNR hello_ms=" in errors and "prefill_embedding_ms=" in errors and
+				"prefill_head_ms=" in errors, "missing local generation timing")
 			require(worker.tokens == [*SIMPLE.tokens, *SIMPLE.chosen[:-1]], "wrong batch tokens")
 			batches = (len(SIMPLE.tokens) + size - 1) // size + len(SIMPLE.chosen) - 1
 			require(worker.requests == 1 + 2 * BLOCKS * batches, "wrong batch request count")
@@ -656,6 +667,9 @@ class Checker:
 				("other mode", arguments[2:]),
 				("device of a CPU worker", [*arguments, "--device", "0"]),
 				("oversized batch", [*arguments, "--prefill-batch", "9"]),
+				("zero worker threads", [*arguments, "--worker-threads", "0"]),
+				("oversized worker threads", [*arguments, "--worker-threads", "9"]),
+				("CUDA threads", [*arguments, "--worker-threads", "8", "--backend", "cuda"]),
 				("CUDA batch", [*arguments, "--prefill-batch", "3", "--backend", "cuda"]),
 				("device of a CPU head", [*arguments, "--head-device", "0"]),
 				("limit of a CPU head", [*arguments, "--head-memory-limit", "1024"]),

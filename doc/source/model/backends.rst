@@ -567,6 +567,9 @@ any connection.
      - optional 2 to 8, CPU worker only; explicitly selects SNBK v4 on both peers,
        grouping consecutive prompt positions without changing FP32 values. Unset uses v3.
        Requires a v4 worker; no implicit downgrade or fallback.
+   * - ``SPEARKA_SNR_WORKER_THREADS``
+     - optional 1 to 8 CPU worker threads; unset retains the worker default (2).
+       Refused for CUDA, and never sent to the local client. Set only within available CPU capacity.
    * - ``SPEARKA_SNR_MAX_NEW_TOKENS``
      - largest number of generated tokens, 1 to 4096
    * - ``SPEARKA_SNR_SAMPLING``
