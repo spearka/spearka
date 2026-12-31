@@ -14,7 +14,7 @@ package "task" <<Frame>> {
       + request_intent_mutation_intent(const char*, const Re*, bool) : const char*
       + request_intent_advisory(const char*, const Re*) : bool
       + request_intent_follow_up(const char*) : bool
-      + request_intent_judge(ModelBackend*, const char*, BudgetManager*, budget_kind) : sp_val*
+      + request_intent_judge(ModelInference*, const char*, BudgetManager*, budget_kind) : sp_val*
       + request_intent_resolve(bool, const sp_val*) : bool
     }
     class RequestScope {
@@ -49,12 +49,12 @@ package "task" <<Frame>> {
 }
 
 package "models" <<Frame>> {
-  class ModelBackend
+  class ModelInference
 }
 package "runtime" <<Frame>> {
   class BudgetManager
 }
 
-request_intent_h ..> ModelBackend : judge
+request_intent_h ..> ModelInference : judge
 request_intent_h ..> BudgetManager : judge
 @enduml

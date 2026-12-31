@@ -6,7 +6,7 @@ participant "AgentRuntime\n(legacy_loop)" as RT
 participant "StandardAnswerPolicy" as Pol
 participant "tool_executor\n(route_call -> ToolRouter)" as Router
 participant "StandardToolService" as Std
-participant "ModelBackend" as MB
+participant "ModelInference" as MB
 participant "Finalization\n(agent_finalization)" as Fin
 participant "answer guards" as Guards
 

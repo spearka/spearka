@@ -37,14 +37,13 @@ PATH) from a host terminal in the tree to work on. It runs the container with
 ``--network host``, binds the state directory (``~/.local/state/spearka`` by default) at ``/state`` and the tree
 under ``/corpora``, and keeps the image's index in a named volume
 ``spearka-index-*`` so that it is not copied at every start. Inside,
-``spearka-chat`` goes through ``docker/entrypoint.sh``, which starts a CPU
-``llama-server`` for query embeddings (``docker/embed-endpoint.sh``, which
-runs ``server/scripts/serve-embed.sh``) before it execs the program ``spearka-chat``.
-Notice that the chat model is never in the container: ``SPEARKA_API_BASE``
-points at the launcher's ssh ControlMaster tunnel (local port 8082 by
-default), which ``spearka-network-watch`` checks and re-opens, towards the
-``llama-server`` that ``server/inference/serve.sh`` runs on the inference
-host. Corpus indexing can be offloaded too: ``spearka-chat corpus`` sends batches
+``spearka-chat`` goes through ``docker/entrypoint.sh``, which starts the native CPU
+embedding endpoint (``docker/embed-endpoint.sh``, which runs
+``server/scripts/serve-embed.sh``) before it execs ``spearka-chat``.
+The native SNR client runs in the container. It owns the SSH channel to
+the block worker and reuses compatible Transformer state between calls.
+Other CLI agents such as Claude are independent of the chat's inference.
+Corpus indexing can be offloaded too: ``spearka-chat corpus`` sends batches
 over ssh in the ``EmbedProtocol`` format to ``spearka-embed-server``
 (``embed/run-worker.sh``), which relays them to the host's own embedding
 endpoint. ``spearka-connect`` starts ``spearka-chat bridge serve`` and the OpenAI
@@ -92,7 +91,7 @@ Image tiers
 
 ``scripts/docker/build-tiered.sh`` builds the chain harness, base,
 project. ``docker/Dockerfile.harness`` gives four targets: ``runtime`` (the
-system libraries, ``llama-server`` and the embedding
+system libraries, native encoder and the embedding
 models), ``tools`` (``tunnel-client``), ``code`` (the programs of
 ``/opt/spearka/bin``, the client data files, the entrypoint, the in-container
 commands and ``/run/spearka-browser``, Playwright's MCP server and the SPEARKA

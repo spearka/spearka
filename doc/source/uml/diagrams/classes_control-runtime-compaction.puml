@@ -62,10 +62,10 @@ package "runtime" <<Frame>> {
     + {static} create() : ExtractiveSummarizer*
     + summarize(...) : char*
   }
-  class ModelBackendSummarizer {
+  class ModelInferenceSummarizer {
     + provider : const char*
     + model : const char*
-    + {static} create(ModelBackend*, TraceEmitter*, const char*, const char*, BudgetManager*) : ModelBackendSummarizer*
+    + {static} create(ModelInference*, TraceEmitter*, const char*, const char*, BudgetManager*) : ModelInferenceSummarizer*
     + summarize(...) : char*
   }
   class compact_plan_step <<struct>>
@@ -86,7 +86,7 @@ package "context" <<Frame>> {
   class ContextItem
 }
 package "models" <<Frame>> {
-  class ModelBackend
+  class ModelInference
 }
 package "state" <<Frame>> {
   class TraceEmitter
@@ -121,7 +121,7 @@ StructuredCompactionState ..> WorkingState : from_working_state()
 compaction_validation_result ..> StructuredCompactionState : compaction_validate_compaction()
 Object <|-- ConversationSummarizer
 ConversationSummarizer <|-- ExtractiveSummarizer
-ConversationSummarizer <|-- ModelBackendSummarizer
-ModelBackendSummarizer o--> "1" ModelBackend : backend
-ModelBackendSummarizer o--> "0..1" BudgetManager : budget_manager
+ConversationSummarizer <|-- ModelInferenceSummarizer
+ModelInferenceSummarizer o--> "1" ModelInference : backend
+ModelInferenceSummarizer o--> "0..1" BudgetManager : budget_manager
 @enduml

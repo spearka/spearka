@@ -163,7 +163,7 @@ A retrieval query against the vector index
 runs ``retrieve_one()`` per selected corpus. The query vector comes from
 ``embedding_embed_query()`` (``src/client/retrieval/embedding.cpp``), which is
 never offloaded: it calls the endpoint named by ``SPEARKA_EMBED_URL``, by
-default the ``llama-server`` that ``docker/embed-endpoint.sh`` starts on
+default the native embedding endpoint that ``docker/embed-endpoint.sh`` starts on
 loopback. The
 dense list from ``VectorCollection::query()``
 (``src/client/retrieval/vector_store.cpp``) and one lexical list per

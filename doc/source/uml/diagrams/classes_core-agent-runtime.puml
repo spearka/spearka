@@ -17,7 +17,7 @@ package "agent (integration)" {
 
   class AgentContext {
     +working_state : WorkingState*
-    +backend : ModelBackend*
+    +backend : ModelInference*
     +context_engine : ContextEngine*
     +trace : TraceEmitter*
     +system_prompt : const char*
@@ -88,7 +88,7 @@ package "agent (integration)" {
 }
 
 package "models" as ext_models #FFFFFF {
-  class ModelBackend
+  class ModelInference
   class ModelTurn
 }
 
@@ -110,7 +110,7 @@ AgentRuntime ..> AgentContext : runs
 AgentRuntime ..> AgentResult : returns
 AgentRuntime ..> model_turn_mixin_complete_model_turn_opts
 AgentRuntime ..> ModelTurn
-AgentContext o--> "1" ModelBackend : backend
+AgentContext o--> "1" ModelInference : backend
 AgentContext o--> "0..1" Verdict : core_verdict
 AgentContext *--> "0..1" Finalization : finalization
 AgentContext o--> "1" RuntimeObserver : observer

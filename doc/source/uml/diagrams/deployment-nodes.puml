@@ -7,8 +7,6 @@ actor "Operator" as op
 node "Developer workstation" as ws {
   component "host terminal" as term
   artifact "spearka\n(scripts/docker/spearka)" as launcher
-  component "ssh tunnel (ControlMaster)\n-L 8082:localhost:8010" as tunnel
-  component "spearka-network-watch" as netw
   folder "~/.local/state/spearka" as hstate
   folder "working tree" as htree
   component "Chrome\n+ SPEARKA Chrome extension" as chrome
@@ -19,7 +17,9 @@ node "Developer workstation" as ws {
       component "spearka-chat\n(/opt/spearka/bin)" as rag
       component "spearka-connect\nspearka-chat bridge" as bridge
       component "spearka-chat corpus" as corpus
-      component "llama-server\n(serve-embed.sh, CPU)" as cemb
+      component "Native embeddings\n(serve-embed.sh, CPU)" as cemb
+      component "Native SNR client\n(snr-generate-client)" as tunnel
+      component "Claude CLI\n(independent)" as claude
       component "controller.py\n(/run/spearka-browser)" as bctl
       component "Playwright MCP\n(node playwright-core/cli.js mcp)" as pw
       folder "/state" as cstate
@@ -29,9 +29,9 @@ node "Developer workstation" as ws {
   }
 }
 
-node "Inference host (GPU)" as gpu {
-  component "llama-server, chat model\n(serve.sh, spearka-inference.service)\n:8010" as llama
-  component "llama-server, embeddings\n(serve-embed.sh) :8011" as gemb
+node "SNR inference host" as gpu {
+  component "snr-block-server\n40 blocks; persistent state" as llama
+  component "Native embeddings\n(serve-embed.sh) :8011" as gemb
   component "spearka-embed-server\n(embed/run-worker.sh)" as worker
 }
 
@@ -45,15 +45,14 @@ cloud "ChatGPT" as chatgpt
 op --> term
 term --> launcher : cd <tree> && spearka
 launcher --> docker : docker run
-launcher --> tunnel : opens
-netw --> tunnel : checks, re-opens
 hstate --> cstate : bind mount
 htree --> corpora : bind mount
 chat --> rag
 rag --> idx
 rag --> cemb : /v1/embeddings
-rag --> tunnel : SPEARKA_API_BASE
-tunnel --> llama : ssh
+rag --> tunnel : private frames
+tunnel <--> llama : persistent SSH / activations
+term ..> claude : container shell
 bridge --> rag : SpearkaProcess
 rag --> bctl : MCP over stdio
 bctl --> pw : stdio

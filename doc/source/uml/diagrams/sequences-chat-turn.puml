@@ -10,7 +10,7 @@ participant "KnowledgeStore" as KS
 participant "DeterministicContextSelector" as Sel
 participant "TaskController" as Ctl
 participant "AgentRuntime" as RT
-participant "ModelBackend" as MB
+participant "ModelInference" as MB
 
 Operator -> Chat : terminal_ui_read_user_input()
 Chat -> Chat : slash_command() / bang_command()

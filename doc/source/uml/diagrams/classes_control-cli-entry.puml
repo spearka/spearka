@@ -55,15 +55,6 @@ package "cli" <<Frame>> {
 }
 
 package "spearka-chat setup" <<Frame>> {
-  class backend_select_choose_opts <<struct>> {
-    + reader : backend_select_reader_fn
-    + out : FILE*
-  }
-  class backend_select_choose_result <<struct>> {
-    + backend : const char*
-    + model : const char*
-    + remember : bool
-  }
   class machine_config_private_dir <<struct>> {
     + var : const char*
     + name : const char*
@@ -90,5 +81,4 @@ chat_h ..> TaskController : create() / run()
 chat_h ..> TaskRequest : create()
 chat_h ..> TrainingController : creates
 chat_h ..> CompactionPolicy : creates
-backend_select_choose_opts ..> backend_select_choose_result
 @enduml

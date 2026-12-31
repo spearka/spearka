@@ -339,7 +339,7 @@ operation in flight.
 *State: recording and replaying model sessions*
 
 ``RecordingBackend`` and ``ReplayBackend`` (``session_replay.h``) are both
-``ModelBackend``: the first wraps the real backend and writes its turns and
+``ModelInference``: the first wraps the live inference and writes its turns and
 tool results to a file, the second plays such a file back instead of calling
 a model. ``ResultComparison`` checks each replayed tool result against the
 recorded one and reports the divergences.

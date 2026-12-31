@@ -223,13 +223,13 @@ The wire interfaces the run-time processes provide (lollipop) and require
 processes but the embedding server and the browser's run ``spearka-chat``.  ``spearka-chat bridge serve`` serves MCP
 over HTTP on ``/mcp`` (``client/bridge/chatgpt_bridge.h``), used by ChatGPT
 and by ``spearka-chat supervisor local`` through ``BridgeClient``, and runs the
-chat on pipes through ``SpearkaProcess``.  The chat talks to a model through
-``OpenaiClient`` or ``AnthropicClient`` (``client/models``) and embeds its
+chat on pipes through ``SpearkaProcess``.  The chat uses native SNR through
+``ModelInference`` (``client/models``) and embeds its
 queries through ``/v1/embeddings``.  ``spearka-chat corpus mcp`` serves the
 index as MCP over stdio (``client/cli/corpus_mcp.h``) and, when indexing is
 offloaded, ``spearka-chat corpus reindex`` sends ``EmbedProtocol`` batches over
 ssh to ``spearka-embed-server``, whose ``EmbedServer`` relays them to the
-embedding ``llama-server``; ``bootstrap-runtime.sh --verify --probe`` checks
+native embedding endpoint; ``bootstrap-runtime.sh --verify --probe`` checks
 that path end to end.
 
 The browser tools reach the user's Chrome through three processes outside

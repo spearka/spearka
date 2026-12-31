@@ -9,7 +9,7 @@ package "Dockerfile.harness" as dh {
     **spearka:<v>-runtime**
     --
     system libraries
-    llama-server, embedding models (GGUF)
+    native embedding encoder, GGUF models
     empty /corpora, /opt/spearka/state, knowledge/
   ]
   artifact tools [
@@ -21,6 +21,7 @@ package "Dockerfile.harness" as dh {
     **spearka:<v>-code**
     --
     /opt/spearka/bin (spearka-chat, ...)
+    native SNR client and transport
     client data files, entrypoint.sh
     /run/spearka-browser (Playwright MCP, node,
     SPEARKA Chrome extension, controller.py)

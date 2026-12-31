@@ -139,7 +139,7 @@ Coding Core: runtime adapter
 ``AgentRuntime`` (``agent/integration/agent_runtime.h``) is stateless: all
 task state lives in ``AgentContext`` (``agent/integration/agent_context.h``),
 which has about a hundred fields; only those that carry the design are shown.
-The context holds the ``ModelBackend``, the ``Finalization`` state and the
+The context holds the ``ModelInference``, the ``Finalization`` state and the
 coding core's ``Verdict``, and builds the coding ``Host`` through its
 ``coding_host`` callback. The enum ``runtime_terminal_reason`` records why a
 run ended and drives the result and its repair path. ``RuntimeObserver``
@@ -211,8 +211,8 @@ loop consumes.
 
 .. _uml_classes_core_models_backends:
 
-Model Backend: backends and thinking settings
----------------------------------------------
+ModelInference: session ownership
+---------------------------------
 
 .. raw:: html
 
@@ -231,20 +231,17 @@ Model Backend: backends and thinking settings
 
 .. rst-class:: center
 
-*ModelBackend and its OpenAI-compatible and Anthropic implementations*
+*ModelInference and recording/replay instrumentation*
 
-``ModelBackend`` has two entry points: ``complete()`` on the neutral
-transcript, used by ``AgentRuntime``, compaction and planning, and ``complete_messages()`` on raw
-messages, used by the coding core. ``OpenaiCompatibleBackend`` and
-``AnthropicBackend`` each wrap a client; the session replay backends of
-``state/`` subclass it too. ``ThinkingPolicy`` (``models/thinking.h``) turns a
-thinking profile and budget into request fields. Settings reach the backends
-through the ``*_opts`` structs.
+``ModelInference`` owns the native transport and persistent worker. Both
+``complete()`` and ``complete_messages()`` call SNR. Recording and replay
+preserve the canonical turn contract without providing alternative inference.
+The live session owns its private files, request counter and process.
 
 .. _uml_classes_core_models_clients:
 
-Model Backend: HTTP clients
----------------------------
+Native SNR transport
+--------------------
 
 .. raw:: html
 
@@ -263,15 +260,12 @@ Model Backend: HTTP clients
 
 .. rst-class:: center
 
-*The OpenAI and Anthropic clients, their transports and credentials*
+*Native SNR process and transport ownership*
 
-``OpenaiClient`` (``models/openai_client.h``) and ``AnthropicClient``
-(``models/anthropic_client.h``) own their retry policy and delegate I/O to an
-abstract transport, so tests can script one. The HTTP transports,
-``OpenaiHttpTransport`` and ``AnthropicHttpTransport``, are declared in the
-``.cpp`` files and shown without members. ``AnthropicCredentials`` selects,
-by ``credentials_kind``, a static token or a profile whose
-``anthropic_access_token`` is cached and refreshed.
+The local client renders and tokenizes the conversation, maintains its local
+model packages and exchanges activations with the worker over SSH.
+The worker retains KV caches and linear-attention recurrent state between
+compatible requests; a divergent prefix invalidates that state.
 
 .. _uml_classes_core_models_service:
 
@@ -298,7 +292,7 @@ Model Backend: inference service control
 *Controllers of the managed inference service on the GPU host*
 
 ``InferenceServiceController`` (``models/inference_service.h``) stops and
-restarts ``llama-server`` on the inference host, for instance to free the GPU
+restarts an explicitly configured training-managed external workload on the inference host, for instance to free the GPU
 for training. ``SshInferenceServiceController`` does it over SSH with the
 training launcher's runner; ``FakeInferenceServiceController`` is the test
 double. ``gpu_workload_owner`` tells whether the GPU is free, used by the
@@ -307,7 +301,7 @@ managed service or by another workload; the training hand-off
 
 .. _uml_classes_core_models_readiness:
 
-Model Backend: remote readiness
+ModelInference: remote readiness
 -------------------------------
 
 .. raw:: html
@@ -404,5 +398,4 @@ the model once against the ``NormativeEvidence`` and grade the repaired
 answer.
 
 Classes shown without members: ``NullRuntimeObserver`` (it only overrides
-``RuntimeObserver``), and the HTTP transports ``OpenaiHttpTransport`` and
-``AnthropicHttpTransport`` (declared in ``.cpp`` files).
+``RuntimeObserver``).

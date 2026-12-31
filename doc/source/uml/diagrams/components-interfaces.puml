@@ -10,8 +10,8 @@ component "spearka-chat\n(the chat)" as rag
 component "spearka-chat corpus\nmcp, reindex" as corpus
 component "spearka-embed-server" as emb
 component "bootstrap-runtime.sh\n~--verify ~--probe" as probe
-component "llama-server\n(chat model)" as llama_chat
-component "llama-server\n(embedding models)" as llama_emb
+component "SNR block worker\n(session state)" as llama_chat
+component "Native embedding encoder\n(GGUF models)" as llama_emb
 component "controller.py\n(browser controller)" as bctl
 component "Playwright MCP\n(mcp --extension)" as pw
 component "SPEARKA Chrome\n(extension)" as ext
@@ -19,8 +19,7 @@ component "native-host.py" as nhost
 
 interface "MCP over HTTP\n/mcp" as i_bridge
 interface "MCP over stdio\n(list_corpora, search_corpus)" as i_corpus
-interface "OpenAI chat\n/chat/completions" as i_chat
-interface "Anthropic\n/v1/messages" as i_msg
+interface "SNR tensor protocol\n(persistent SSH)" as i_chat
 interface "/v1/embeddings" as i_emb
 interface "EmbedProtocol\n(stdin/stdout over ssh)" as i_proto
 interface "MCP over stdio\n(browser_* tools)" as i_brw
@@ -34,8 +33,7 @@ brg ..> rag : SpearkaProcess
 
 corpus -up- i_corpus
 llama_chat - i_chat
-rag ..> i_chat : OpenaiClient
-rag ..> i_msg : AnthropicClient
+rag ..> i_chat : ModelInference
 rag ..> i_emb
 llama_emb - i_emb
 

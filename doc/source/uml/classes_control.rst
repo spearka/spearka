@@ -50,13 +50,12 @@ CLI: session entry
 loop. It holds a ``ConversationLock`` (``conversation_sessions.h``) so that
 two terminals cannot write the same history, and for each turn builds a
 ``TaskRequest`` and calls ``TaskController::run()``. It is not a class.
-Settings, backend selection, machine configuration and fine-tuning commands
-are modules of free functions; backend selection and machine configuration
-are the ``spearka-chat setup`` commands (``src/client/cli/``), drawn in their
+Settings, machine configuration and fine-tuning commands
+are modules of free functions; machine configuration
+is a ``spearka-chat setup`` command (``src/client/cli/``), drawn in its
 frame. The structs shown are what they pass around:
 ``chat_settings_env_option`` and ``chat_settings_env_switch`` describe the
-command-line flags that map to environment variables,
-``backend_select_choose_result`` records the backend the operator chose, and
+command-line flags that map to environment variables, and
 ``FinetuneCommand`` holds a parsed ``/finetune`` command.
 
 CLI: terminal and liveness
@@ -693,7 +692,7 @@ narrative ``ConversationSummary``. The structured state is projected from
 the ``WorkingState``, and ``compaction_validate_compaction()`` checks a
 candidate against that projection. The narrative comes from a
 ``ConversationSummarizer``: ``ExtractiveSummarizer`` is deterministic, and
-``ModelBackendSummarizer`` asks a model, charged to a budget. The
+``ModelInferenceSummarizer`` asks a model, charged to a budget. The
 ``compact_plan_step``, ``compact_action``, ``compact_failure``,
 ``compact_verification`` and ``evidence_reference`` structs are drawn
 without members. They are reduced copies of the working-state records.

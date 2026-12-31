@@ -2,7 +2,7 @@
 !include style.iuml
 
 package "models" #EEEEEE {
-  abstract class ModelBackend
+  abstract class ModelInference
   class ModelTurn
   class RawTurn
   class ThinkingPolicy
@@ -14,13 +14,13 @@ package "agent" #EEEEEE {
 
 package "state" {
   class RecordingBackend {
-    +inner : ModelBackend*
+    +inner : ModelInference*
     +path : const char*
     +expected : sp_val*
     +divergences : sp_val*
     +result_key : const char*
     +result_index : int64_t
-    +{static} create(ModelBackend*, const char*) : RecordingBackend*
+    +{static} create(ModelInference*, const char*) : RecordingBackend*
     +complete(...) : ModelTurn*
     +complete_messages(...) : RawTurn*
     +{static} record_tool_result(RecordingBackend*, const ToolRecord*)
@@ -60,9 +60,9 @@ package "state" {
   }
 }
 
-ModelBackend <|-- RecordingBackend
-ModelBackend <|-- ReplayBackend
-RecordingBackend o-- "1" ModelBackend : inner
+ModelInference <|-- RecordingBackend
+ModelInference <|-- ReplayBackend
+RecordingBackend o-- "1" ModelInference : inner
 ReplayBackend *-- "*" ModelTurn : turns
 ReplayBackend *-- "*" RawTurn : raw_turns
 ReplayBackend *-- "0..1" ResultComparison : comparison

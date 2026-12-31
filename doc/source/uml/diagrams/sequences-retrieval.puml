@@ -4,7 +4,7 @@ autonumber
 participant "spearka-chat/chat.cpp\n(model_turn)" as Chat
 participant "corpus_search" as Search
 participant "embedding" as Emb
-participant "embedding endpoint\n(llama-server, /v1)" as EP
+participant "embedding endpoint\n(native encoder, /v1)" as EP
 participant "VectorCollection" as Coll
 
 Chat -> Search : corpus_search_retrieve_context(corpora, query, top_k)
