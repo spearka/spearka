@@ -43,8 +43,8 @@ tracked content; nothing is written there.
        ``env.sh`` and by the image scripts (``scripts/docker/build.sh``,
        ``spearka-image``). Written by ``spearka-chat setup machine-config``
        (``scripts/spearka-configure``), which keeps what follows its
-       local-additions marker.  It also names the pod of ``--remote``
-       (``POD_*``) and the inference host of ``--reds`` (``REDS_*``,
+       local-additions marker. It also names the native worker and packages
+       (``SPEARKA_SNR_*``;
        ``SPEARKA_REDS_KEY``)
    * - ``client/local.conf.template``
      - yes
@@ -100,19 +100,10 @@ Endpoint and model
 
    * - Flag / variable
      - Meaning
-   * - ``--api-base`` · ``SPEARKA_API_BASE``
-     - OpenAI-compatible endpoint URL; the ``openai-compatible`` provider must
-       be named with it
-   * - ``--provider`` · ``SPEARKA_CHAT_PROVIDER``
-     - ``snr`` (default), ``openai-compatible`` or ``anthropic``
-   * - ``SPEARKA_CHAT_MODEL``
-     - the ``--model`` that goes with ``SPEARKA_CHAT_PROVIDER``
    * - ``SPEARKA_SNR_*``
-     - the worker, packages and limits of ``snr`` (:ref:`snr_backend`)
-   * - ``--model``
-     - model id
-   * - ``--ctx`` · ``SPEARKA_CTX``
-     - context window in tokens (default: asked of the server, else 32768)
+     - worker, local packages and native inference limits (:ref:`snr_backend`)
+   * - ``SPEARKA_SNR_CONTEXT``
+     - actual SNR context cap, including prompt and output; no HTTP discovery
    * - ``--temp`` · ``SPEARKA_TEMP``
      - sampling temperature (default 0.25)
    * - ``--max-tokens`` · ``SPEARKA_MAX_TOKENS``

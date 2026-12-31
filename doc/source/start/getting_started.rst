@@ -22,7 +22,7 @@ Prerequisites
   own rights and no isolation; the container isolates them (:ref:`isolation`);
 * a C compiler, CMake and the build libraries for a native installation
   (:ref:`installation`), or Docker for the container;
-* a model endpoint: an OpenAI-compatible server, local or remote
+* a configured native SNR worker and local model packages
   (:ref:`backends`).
 
 The full list is in :ref:`installation`.
@@ -33,8 +33,7 @@ Install
 The container path
 ------------------
 
-If you have access to a model server and want to *use* SPEARKA, Docker is the
-only prerequisite:
+To use SPEARKA in a container, install Docker and configure native SNR:
 
 .. code-block:: console
 
@@ -43,14 +42,13 @@ only prerequisite:
    $ scripts/docker/build.sh        # spearka:<version>-public: builds the harness and llama.cpp, fetches the embedding model
 
 Then run it as :doc:`/start/container_run` shows: the image carries the harness
-and the embedder, and you mount your own checkouts and point it at a model
-endpoint.  Its ``docker run`` line carries three ``--security-opt`` flags
+and the embedder, and you mount your own checkouts and configure SNR through local.conf.  Its ``docker run`` line carries three ``--security-opt`` flags
 without which the harness refuses to run any command (:ref:`container`).
 
 On a workstation that also has a native installation,
 ``scripts/docker/build.sh --profile private`` builds the image
-``scripts/docker/spearka-docker.sh`` runs, and ``spearka-docker.sh --reds --auto``
-opens the tunnel and chats (:ref:`image-profiles`, :ref:`container`).
+``scripts/docker/spearka-docker.sh`` runs, and ``spearka-docker.sh --auto``
+starts the native session (:ref:`image-profiles`, :ref:`container`).
 
 At the institute there is a shorter path still: the institute images carry
 the shared trees and their index, and ``spearka`` runs them with nothing but
@@ -64,24 +62,19 @@ natively as :ref:`installation` describes.  The launcher it leaves is
 ``client/spearka-chat.sh``; linking it onto your ``PATH`` as ``spearka-chat`` is
 the usual arrangement, and the rest of this page assumes it.
 
-Configure a model backend
-=========================
+Configure native SNR
+====================
 
-``spearka-chat`` uses the native SNR runtime by default, configured as
-:ref:`snr_backend` describes. Without a flag it asks which backend to use, and
-``snr`` is preselected. An inference server is an explicit choice:
+``spearka-chat`` uses the native SNR runtime exclusively. Configure its
+worker, packages and limits as :ref:`snr_backend` describes.
 
 .. code-block:: console
 
-   $ spearka-chat                                            # the native SNR runtime
-   $ spearka-chat --local                                    # llama-server on 127.0.0.1:8080
-   $ spearka-chat --provider openai-compatible \
-                  --api-base http://gpu-host:8080/v1         # any OpenAI-compatible endpoint
-   $ spearka-chat --provider anthropic --model <model-id>    # the Anthropic API
+   $ spearka-chat
 
-The Anthropic backend serves questions and normative answers; changes run on
-the :term:`coding core`, which needs SNR or an OpenAI-compatible endpoint. Serving a model
-yourself is covered in :doc:`/model/model`.
+In the container shell, run ``spearka-chat`` or a separate application such
+as ``claude``. They do not share an inference path.
+Preparing the worker is covered in :doc:`/model/inference_host`.
 
 Use a project
 =============
