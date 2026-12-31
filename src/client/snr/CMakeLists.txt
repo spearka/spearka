@@ -35,6 +35,22 @@ set(SNR_TOKENIZER_ROOT "" CACHE PATH "Optional compatible qwen4exp llama.cpp bui
 if(SNR_TOKENIZER_ROOT)
   find_library(SNR_TOKENIZER_LIBRARY NAMES llama PATHS "${SNR_TOKENIZER_ROOT}/build/bin" NO_DEFAULT_PATH REQUIRED)
   find_library(SNR_TOKENIZER_GGML_LIBRARY NAMES ggml-base PATHS "${SNR_TOKENIZER_ROOT}/build/bin" NO_DEFAULT_PATH REQUIRED)
+  # Native RAG encoder uses the same pinned shared llama/GGML implementation.
+  add_executable(spearka-embed-native EXCLUDE_FROM_ALL embedding_native.cpp)
+  target_compile_features(spearka-embed-native PRIVATE cxx_std_20)
+  target_compile_options(spearka-embed-native PRIVATE -Wall -Wextra)
+  target_include_directories(spearka-embed-native SYSTEM PRIVATE
+    "${SNR_TOKENIZER_ROOT}/include" "${SNR_TOKENIZER_ROOT}/ggml/include"
+    "${SNR_TOKENIZER_ROOT}/vendor")
+  target_link_libraries(spearka-embed-native PRIVATE ${SNR_TOKENIZER_LIBRARY} ${SNR_TOKENIZER_GGML_LIBRARY})
+  target_link_options(spearka-embed-native PRIVATE -Wl,--disable-new-dtags)
+  set_target_properties(spearka-embed-native PROPERTIES BUILD_RPATH "${SNR_TOKENIZER_ROOT}/build/bin")
+  if(DEFINED SPEARKA_BIN_DIR)
+    set_target_properties(spearka-embed-native PROPERTIES RUNTIME_OUTPUT_DIRECTORY "${SPEARKA_BIN_DIR}")
+  elseif(DEFINED SNR_STANDALONE_BIN_DIR)
+    set_target_properties(spearka-embed-native PROPERTIES RUNTIME_OUTPUT_DIRECTORY "${SNR_STANDALONE_BIN_DIR}")
+  endif()
+
   add_library(snrtext STATIC EXCLUDE_FROM_ALL text.cpp)
   target_compile_features(snrtext PUBLIC cxx_std_20)
   target_compile_options(snrtext PRIVATE -Wall -Wextra -Wno-unused-parameter)
