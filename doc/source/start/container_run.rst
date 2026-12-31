@@ -18,10 +18,9 @@ What you need
   family of trees — ``so3``, its documentation, ``u-boot``, ``avz``, ``qemu``,
   ``atf`` and the libraries vendored under ``so3/usr`` — and expects them where
   `Laying out your checkouts`_ says.
-* **A model endpoint**: any OpenAI-compatible server (``llama-server``, vLLM…)
-  reachable from your machine.  The image does not contain a model.  The
-  Anthropic API can answer questions and normative requests, but changes run
-  on the :term:`coding core`, which needs an OpenAI-compatible endpoint.
+* **Native SNR configuration**: a reachable SSH worker and the local
+  tokenizer, embedding, output head, PLE and hyper-connection packages
+  (:ref:`snr_backend`). Other CLI agents run independently.
 
 Getting the image
 =================
@@ -90,21 +89,20 @@ container reaches it through an SSH tunnel you open on your machine.
       $ bash /tmp/spearka --install --image $IMAGE
 
 4. **Run** it on the corpus you want to work in, by its path under
-   ``/corpora``.  The tunnel to the inference server (port 8010 there, 8082
-   here) is opened the first time and reused while it lasts; the image prints
+   ``/corpora``.  The native SNR client opens its own persistent SSH channel; the image prints
    the corpora it found and the standard it bound, then opens the chat.
 
    .. code-block:: console
 
-      $ spearka --reds <account>@<inference host> --key ~/.ssh/id_reds \
+      $ spearka \
             --corpus opencn/opencn-ng --ask
       $ spearka --list                       # every corpus and its path
 
    What does not change from one run to the next goes in a configuration
    file rather than on every command line: ``~/.config/spearka/local.conf``
    (``$SPEARKA_CONFIG_DIR/local.conf`` when that is set), one shell
-   assignment per line.  ``REDS_HOST`` and ``SPEARKA_REDS_KEY`` there
-   save the two options above, ``SPEARKA_IMAGE`` saves ``--image``.
+   assignment per line.  ``SPEARKA_SNR_*`` names the worker, packages and limits;
+   ``SPEARKA_IMAGE`` saves ``--image``.
 
    To go from one image to another, give each a short name there and pass it
    to ``--image``; without the option, ``SPEARKA_IMAGE`` or the project's own
@@ -141,25 +139,9 @@ container reaches it through an SSH tunnel you open on your machine.
    Nothing of the project is copied to ``~/.config/spearka``: the launcher
    reads ``spearka-private/local.conf`` on every start.
 
-   Without the launcher, the same run by hand:
-
-   .. code-block:: console
-
-      $ ssh -o IdentitiesOnly=yes -i ~/.ssh/id_reds -N -f \
-            -L 8082:localhost:8010 <account>@<inference host>
-
-      $ mkdir -p ~/.local/state/spearka
-      $ docker run --rm -it \
-            --cap-drop ALL --security-opt no-new-privileges \
-            --memory 16g --memory-swap 16g --pids-limit 4096 \
-            --network host \
-            --user "$(id -u):$(id -g)" \
-            -e SPEARKA_API_BASE=http://127.0.0.1:8082/v1 \
-            -e SPEARKA_MODEL_NAME=qwen4 \
-            -e SPEARKA_STATE_DIR=/state -e HOME=/state/home \
-            -v ~/.local/state/spearka:/state \
-            -w /corpora/opencn/opencn-ng \
-            reds-gitlab.heig-vd.ch:5050/reds-general/spear/spear:<version>-base --ask
+   The launcher maps the explicitly configured native local packages and
+   forwards the authorized SSH agent and known hosts. Use it rather than
+   reconstructing a Docker invocation manually.
 
    Docker is what bounds and confines the commands (:ref:`isolation`).  The
    launcher gives the container three quarters of the machine's memory;
@@ -188,7 +170,7 @@ container reaches it through an SSH tunnel you open on your machine.
 
    .. code-block:: console
 
-      $ spearka --reds <account>@<inference host> --key ~/.ssh/id_reds \
+      $ spearka \
             --mount ~/opencn/opencn-ng:opencn/opencn-ng --corpus opencn/opencn-ng --ask
 
    The index describes the baked revision; after large changes to your tree,
@@ -220,17 +202,9 @@ container reaches it through an SSH tunnel you open on your machine.
    Three commands are there:
 
    ``spearka-chat``
-      SPEARKA, as the steps above start it.  It needs a model: the inference
-      host, or a hosted one named in the configuration file, in which case no
-      tunnel is opened.
-
-      .. code-block:: console
-
-         $ cat ~/.config/spearka/local.conf
-         SPEARKA_IMAGE=<registry>/spearka:<version>-<entity>
-         SPEARKA_PROVIDER=anthropic
-         SPEARKA_MODEL=<model name>
-         ANTHROPIC_API_KEY=<key>
+      SPEARKA, as the steps above start it. It uses native SNR exclusively.
+      Set the worker and packages in local.conf before starting the chat.
+      Claude CLI can be started independently from the same shell.
 
    ``spearka-connect``
       When the container has the SPEARKA checkout bound (``SPEARKA_SOURCE``,
@@ -449,21 +423,16 @@ To see the list an image expects, ask it:
 Running it
 ==========
 
+Configure native SNR as :ref:`snr_backend` describes, and launch the image
+on the checkout:
+
 .. code-block:: console
 
-   $ mkdir -p ~/.local/state/spearka
-   $ docker run --rm -it \
-         --cap-drop ALL --security-opt no-new-privileges \
-         --memory 2g --memory-swap 2g --pids-limit 256 --cpus 8 \
-         --network host \
-         --user "$(id -u):$(id -g)" \
-         -e SPEARKA_API_BASE=http://127.0.0.1:8080/v1 \
-         -e SPEARKA_STATE_DIR=/state -e HOME=/state/home \
-         -e SPEARKA_DB_PATH=/state/vector-store \
-         -v ~/.local/state/spearka:/state \
-         -v ~/soo:/corpora/soo \
-         -w /corpora/soo/so3/so3 \
-         ghcr.io/spearka/spearka:<version>-public
+   $ cd ~/soo/so3/so3
+   $ spearka --image ghcr.io/spearka/spearka:<version>-public --ask
+
+The launcher supplies the Docker runtime options and the configured native
+SNR paths. Resource limits must fit the local model packages.
 
 Each line has a reason:
 
@@ -476,9 +445,8 @@ Each line has a reason:
    One bound for the container as a whole — the harness, its index and every
    command — with no escape into swap.
 
-``--network host`` and ``SPEARKA_API_BASE``
-   The model endpoint.  With host networking ``127.0.0.1`` means your machine,
-   so a server — or an SSH tunnel to one — listening locally is reachable as is.
+``--network host``
+   The native worker is reached over SSH; the local embedding endpoint uses loopback.
 
 ``--user`` and the state volume
    Conversations, :term:`workspace knowledge`, the audit trail and — through
@@ -492,8 +460,7 @@ Each line has a reason:
 
 Anything after the image name goes to the :term:`harness` unchanged, as it would to
 ``spearka-chat``, e.g. ``--auto``, ``--fresh`` or ``--temp 0.1`` (:ref:`usage`).
-The launcher's own backend flags — ``--reds``, ``--local`` — do not apply: the
-endpoint is ``SPEARKA_API_BASE``.
+The inference mechanism is native SNR, configured by ``SPEARKA_SNR_*``.
 
 The first session: indexing
 ===========================
@@ -530,4 +497,4 @@ When something is wrong
 
 The chat opens but every answer fails
    The endpoint is not reachable from the container: check
-   ``curl $SPEARKA_API_BASE/models`` on the host.
+   the native worker path and SSH connectivity on the host.
