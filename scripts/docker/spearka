@@ -14,8 +14,6 @@
 # rules, skills and index of the corpus.
 #
 #     spearka [--image IMAGE] [--pull]
-#           [--reds USER@HOST [--key FILE] [--port N] | --endpoint URL
-#            | --provider anthropic [--model NAME]]
 #           [--tree NAME | --corpus PATH]
 #           [--mount HOST_DIR:PATH]... [--toolchains DIR]... [--state DIR]
 #           [--import-file HOST_FILE]...
@@ -28,14 +26,7 @@
 #               configuration file
 #   --pull      docker pull it first; a registry image not here yet is
 #               pulled anyway, its registry trusted and logged in to on the way
-#   --reds      the inference host SPEARKA talks to, as ssh names it; a tunnel
-#               is opened from this machine to its port (--port, default 8010)
-#               unless one is already up. --key names the ssh identity when
-#               the host needs one named.
-#   --endpoint  any OpenAI-compatible URL instead of the tunnel
-#   --provider  snr (native default), openai-compatible (an inference server)
-#               or anthropic, with --model naming the hosted model.
-#               Anthropic's key is ANTHROPIC_API_KEY.
+#   Native SNR is configured with SPEARKA_SNR_* in local.conf.
 #   --tree      the current directory is your checkout of the image's corpus
 #               NAME, wherever it is on this machine
 #   --corpus    work in the image's own copy of a tree, named by its path
@@ -94,12 +85,9 @@
 #
 #     SPEARKA_IMAGE=registry.example/spearka:1.0-acme
 #     SPEARKA_IMAGE_BETA=registry.example/spearka:1.1-acme   # --image beta
-#     SPEARKA_PROVIDER=anthropic
-#     SPEARKA_MODEL=<model name>
-#     ANTHROPIC_API_KEY=<key>
-#
-# or REDS_HOST and SPEARKA_REDS_KEY for an inference host. An option overrides
-# the file.
+#     SPEARKA_SNR_HOST=<account>@<host>
+#     SPEARKA_SNR_WORKER=<remote worker path>
+#     # See the SNR deployment guide for packages and limits.
 #
 # The checkout of SPEARKA this script belongs to (or SPEARKA_SOURCE in the file)
 # is bound read-write at /opt/llm/spearka, whatever the current directory:
@@ -310,14 +298,6 @@ DEFAULT_IMAGE="spearka:$VERSION-base"
 [ -n "${SPEARKA_REGISTRY_IMAGE:-}" ] && DEFAULT_IMAGE="$SPEARKA_REGISTRY_IMAGE:$VERSION-base"
 IMAGE="${SPEARKA_IMAGE:-${PROJECT_REGISTRY_IMAGE:-${PROJECT_LOCAL_IMAGE:-$DEFAULT_IMAGE}}}"
 IMAGE_EXPLICIT=0
-REDS_HOST="${REDS_HOST:-}"
-REDS_KEY="${SPEARKA_REDS_KEY:-}"
-REDS_PORT="${REDS_PORT:-8010}"
-LPORT="${SPEARKA_TUNNEL_PORT:-8082}"
-ENDPOINT="${SPEARKA_API_BASE:-}"
-MODEL_NAME="${SPEARKA_MODEL_NAME:-qwen4}"
-PROVIDER="${SPEARKA_PROVIDER:-${SPEARKA_CHAT_PROVIDER:-}}"
-MODEL="${SPEARKA_MODEL:-}"
 STATE="${SPEARKA_STATE_DIR:-$(spearka_user_dir "${XDG_STATE_HOME:-$HOME/.local/state}")}"
 KEEP_AWAKE=0
 HOST_SESSION="${SPEARKA_HOST_SESSION:-0}"
@@ -365,12 +345,13 @@ while [ $# -gt 0 ]; do
             [ $# -ge 2 ] || die "--image requires an image or its short name"
             named_image "$2"; IMAGE_EXPLICIT=1; shift 2 ;;
         --pull)     PULL=1; shift ;;
-        --reds)     REDS_HOST="$2"; PROVIDER=openai-compatible; shift 2 ;;
-        --key)      REDS_KEY="$2"; shift 2 ;;
-        --port)     REDS_PORT="$2"; shift 2 ;;
-        --endpoint) ENDPOINT="$2"; PROVIDER=openai-compatible; shift 2 ;;
-        --provider) PROVIDER="$2"; shift 2 ;;
-        --model)    MODEL="$2"; shift 2 ;;
+        --reds|--key|--port|--endpoint|--model)
+            die "$1 is no longer an inference option; configure SPEARKA_SNR_*" ;;
+        --provider)
+            [ "${2:-}" = snr ] || die "spearka-chat uses SNR only"
+            shift 2 ;;
+        --provider=snr) shift ;;
+        --provider=*) die "spearka-chat uses SNR only" ;;
         --tree)     TREE="$2"; shift 2 ;;
         --corpus)   CORPUS="$2"; shift 2 ;;
         --mount)    MOUNTS+=("$2"); shift 2 ;;
@@ -444,13 +425,11 @@ if [ "$INSTALL" = 1 ]; then
 # Read by spearka before its options; shell, one assignment per line.
 SPEARKA_IMAGE=$IMAGE
 
-# The model spearka-chat talks to: a hosted one,
-#SPEARKA_PROVIDER=anthropic
-#SPEARKA_MODEL=<model name>
-#ANTHROPIC_API_KEY=<key>
-# or an inference host reached through ssh.
-#REDS_HOST=<account>@<host>
-#SPEARKA_REDS_KEY=<ssh identity file>
+# Native SNR configuration for spearka-chat:
+#SPEARKA_SNR_HOST=<account>@<host>
+#SPEARKA_SNR_WORKER=<remote worker path>
+# See the SNR deployment guide for all native settings.
+# Claude runs independently inside the container.
 EOF
         echo "wrote     $CONF"
     fi
@@ -1139,171 +1118,9 @@ if [ "$LIST" = 1 ]; then
     exit 0
 fi
 
-# The model SPEARKA talks to. The tunnel stays on this machine: the image
-# carries no key, and with host networking 127.0.0.1 is the same thing on
-# both sides. On failure WHY says what is missing.
+# Native SNR session settings; WHY explains a configuration error.
 BACKEND=()
 WHY=""
-
-# ── the inference tunnel keeps itself up ────────────────────────────────
-#
-# A VPN drop or a laptop suspend kills the SSH forward without closing its
-# listener: the port stays held, nothing answers, and every SPEARKA request
-# hangs. So the tunnel is not opened once and trusted -- an effective
-# connectivity check (a GET on /models, not a liveness probe) decides, and
-# a supervision loop re-opens it with a bounded backoff for as long as the
-# launcher's container runs. The loop ends with the container: it is a
-# child of this script, and it exits when its parent does.
-
-TUNNEL_LOG="$STATE/tunnel-watch.log"
-TUNNEL_PID="$STATE/tunnel-watch.pid"
-TUNNEL_DIR="$STATE/reds-tunnel"
-TUNNEL_CM="$TUNNEL_DIR/cm"
-TUNNEL_FWD="$TUNNEL_DIR/forward"
-
-tunnel_answers() { curl -sf -m 5 "$ENDPOINT/models" >/dev/null 2>&1; }
-
-SSH_KEEP_OPTS=(-o ConnectTimeout=12 -o ExitOnForwardFailure=yes \
-               -o ServerAliveInterval=15 -o ServerAliveCountMax=3)
-[ -n "$REDS_KEY" ] && SSH_KEEP_OPTS+=(-o IdentitiesOnly=yes -i "$REDS_KEY")
-
-# The loop's own recovery, handed to network_watch as its callback: one
-# redial per backoff window, while this script's container lives.
-#
-# Ownership is the ControlMaster socket: it lives in a private directory
-# named after the exact endpoint (host and port), and only a master THIS
-# launcher opened with -M -S answers on it. Recovery ends the tunnel with
-# `ssh -O exit` on that socket -- never a PID, never a port scan -- and a
-# port held by anything else is reported, never signalled. The one-time
-# migration for an old unmanaged tunnel on that port: end it by hand once.
-#
-# The callback runs under /bin/sh with no functions from this script, so
-# it execs a small script written next to the state.
-
-# The one place the launcher's tunnel becomes a ControlMaster: a socket
-# named for the exact endpoint, so recovery can end THIS tunnel with
-# ssh -O exit and nothing else. Records the forward it serves.
-
-tunnel_open_master() {
-    mkdir -p "$TUNNEL_DIR" && chmod 700 "$TUNNEL_DIR"
-    TUNNEL_CM="$TUNNEL_DIR/cm-$(printf '%s' "$REDS_HOST" | tr -c 'A-Za-z0-9._-' '_')-$LPORT"
-    rm -f "$TUNNEL_CM"
-
-    ssh "${SSH_KEEP_OPTS[@]}" -M -S "$TUNNEL_CM" \
-        -L "$LPORT:localhost:$REDS_PORT" -N -f "$REDS_HOST" || {
-        rm -f "$TUNNEL_CM"
-        return 1
-    }
-
-    printf '%s\n' "$REDS_HOST $LPORT $REDS_PORT" > "$TUNNEL_FWD"
-}
-
-tunnel_recover_cmd() {
-    mkdir -p "$TUNNEL_DIR"
-    chmod 700 "$TUNNEL_DIR"
-
-    local cm_name
-    cm_name="cm-$(printf '%s' "$REDS_HOST" | tr -c 'A-Za-z0-9._-' '_')-$LPORT"
-    TUNNEL_CM="$TUNNEL_DIR/$cm_name"
-
-    cat > "$TUNNEL_DIR/recover.sh" <<EOF
-#!/bin/sh
-# Written by spearka: one redial of the ssh forward :$LPORT -> $REDS_HOST:$REDS_PORT.
-end() { echo "spearka tunnel: \$*" >> "$TUNNEL_LOG"; }
-
-if curl -sf -m 5 '$ENDPOINT/models' >/dev/null 2>&1; then exit 0; fi
-
-if [ -S "$TUNNEL_CM" ] && ssh ${SSH_KEEP_OPTS[*]} -S "$TUNNEL_CM" -O check '$REDS_HOST' >/dev/null 2>&1; then
-    fwd="\$(cat "$TUNNEL_FWD" 2>/dev/null)"
-    if [ "\$fwd" != "$REDS_HOST $LPORT $REDS_PORT" ]; then
-        end "the master on the tunnel socket serves a different endpoint; not touching it"
-        exit 1
-    fi
-
-    ssh ${SSH_KEEP_OPTS[*]} -S "$TUNNEL_CM" -O exit '$REDS_HOST' 2>>"$TUNNEL_LOG"
-    i=0
-    while [ -S "$TUNNEL_CM" ] && [ \$i -lt 10 ]; do sleep 1; i=\$((i + 1)); done
-    rm -f "$TUNNEL_CM"
-elif [ -S "$TUNNEL_CM" ]; then
-    # A socket no master answers on: a dead master's remains.
-    rm -f "$TUNNEL_CM"
-fi
-
-if (exec 3<>/dev/tcp/127.0.0.1/$LPORT) 2>/dev/null; then
-    end "port $LPORT is held by a process this launcher does not own; not signalled (end it once by hand, then the next window re-opens)"
-    exit 1
-fi
-
-if ! ssh ${SSH_KEEP_OPTS[*]} -M -S "$TUNNEL_CM" -L '$LPORT:localhost:$REDS_PORT' -N -f '$REDS_HOST' 2>>"$TUNNEL_LOG"; then
-    end "ssh forward did not open (is $REDS_HOST reachable, VPN? key authorised?)"
-    rm -f "$TUNNEL_CM"
-    exit 1
-fi
-
-printf '%s\n' "$REDS_HOST $LPORT $REDS_PORT" > "$TUNNEL_FWD"
-end "tunnel re-opened :$LPORT -> $REDS_HOST:$REDS_PORT"
-EOF
-    chmod 700 "$TUNNEL_DIR/recover.sh"
-
-    # bash, not /bin/sh: the port probe uses /dev/tcp, which dash lacks.
-    printf '%s\n' "exec /bin/bash '$TUNNEL_DIR/recover.sh'"
-}
-
-# The checker is the harness's spearka-network-watch. An installed launcher
-# finds it beside itself (spearka-init puts it there); one run from the
-# repository finds the checkout's build, then the resolved checkout's, then
-# whatever the PATH has.
-
-resolve_watch() {
-    local cand
-    for cand in "$HERE/spearka-network-watch" "$HERE/bin/spearka-network-watch" \
-                "$HERE/../../bin/spearka-network-watch" \
-                ${SOURCE:+"$SOURCE/bin/spearka-network-watch"}; do
-        if [ -x "$cand" ]; then
-            readlink -f "$cand"
-            return 0
-        fi
-    done
-    command -v spearka-network-watch
-}
-
-WATCH_BIN="$(resolve_watch || true)"
-
-start_tunnel_watch() {
-    if [ -z "$WATCH_BIN" ]; then
-        # A missing watcher is said, not passed: this run then has no
-        # automatic tunnel recovery, and the operator should know that
-        # before the first VPN drop, not after.
-        echo "spearka: no spearka-network-watch beside $0, in a build of SPEARKA_SOURCE ($SOURCE) or on PATH: no tunnel watcher is started" >&2
-        return 0
-    fi
-
-    # One watch per state directory, held by a real lock rather than a
-    # recorded pid: the watcher runs under flock for its whole life, so
-    # two launchers cannot redial the same port against each other --
-    # the second finds the lock held and starts nothing. Nothing shared is
-    # written before that lock is taken, so a losing launcher cannot
-    # disturb the winner's recovery script, socket metadata or port.
-
-    mkdir -p "$TUNNEL_DIR"
-    chmod 700 "$TUNNEL_DIR"
-
-    if ! ( flock -n 200 || exit 1
-           # The recovery script and its command line are written INSIDE
-           # the lock, never outside it, so no other launcher can race
-           # their writing.
-           RECOVER_CMD="$(tunnel_recover_cmd)"
-           SPEARKA_NET_CHECK_INFERENCE="$ENDPOINT" \
-           SPEARKA_NET_RECOVER_CMD="$RECOVER_CMD" \
-           nohup setsid "$WATCH_BIN" watch \
-               >>"$TUNNEL_LOG" 2>&1 &
-           echo $! > "$TUNNEL_PID" ) 200>"$TUNNEL_DIR/watch.lock"; then
-        echo "spearka: a tunnel watcher already holds $TUNNEL_DIR: nothing started here" >&2
-        return 0
-    fi
-
-    echo "spearka: the inference tunnel re-opens itself while this runs (log: $TUNNEL_LOG)" >&2
-}
 
 # Resolve a local SNR file only inside a bind the launcher already grants.
 # No extra directory or credential is exposed to enable a model.
@@ -1328,9 +1145,9 @@ snr_container_path() {
 
 # Pass only the operator's explicit SNR settings; remote paths stay remote.
 # Local paths must be visible through the existing state or checkout bind.
-snr_backend_args() {
+snr_args() {
     local name value mapped
-    BACKEND=(-e SPEARKA_CHAT_PROVIDER=snr)
+    BACKEND=()
     for name in HOST WORKER SHARDS MEMORY_LIMIT BLOCKS CONTEXT MAX_NEW_TOKENS SAMPLING PREFILL_BATCH SEED WORKER_THREADS \
                 BACKEND DEVICE HEAD_BACKEND HEAD_DEVICE HEAD_MEMORY_LIMIT TIMEOUT; do
         name="SPEARKA_SNR_$name"
@@ -1344,97 +1161,11 @@ snr_backend_args() {
         [ -n "$value" ] || continue
         if ! mapped="$(snr_container_path "$value")"; then
             WHY="$name must be a readable path inside the configured state or SPEARKA checkout"
-            BACKEND=(-e SPEARKA_CHAT_PROVIDER=snr)
+            BACKEND=()
             return 1
         fi
         BACKEND+=(-e "$name=$mapped")
     done
-}
-
-backend() {
-    # Native configuration wins over a legacy endpoint. A named legacy
-    # endpoint in an existing config remains an explicit compatibility choice.
-    if [ -z "$PROVIDER" ]; then
-        if [ -n "${SPEARKA_SNR_HOST:-}" ] || [ -z "$ENDPOINT$REDS_HOST" ]; then
-            PROVIDER=snr
-        else
-            PROVIDER=openai-compatible
-        fi
-    fi
-    if [ "$PROVIDER" = snr ]; then
-        snr_backend_args
-        return $?
-    fi
-    if [ "$PROVIDER" = anthropic ]; then
-
-        if [ -z "${ANTHROPIC_API_KEY:-}" ]; then
-            WHY="--provider anthropic needs ANTHROPIC_API_KEY; set it in the configuration file (see --help)"
-            return 1
-        fi
-
-        export ANTHROPIC_API_KEY
-
-        # The name alone: the value reaches the container from this
-        # environment and never appears in a process list.
-
-        BACKEND=(-e ANTHROPIC_API_KEY -e "SPEARKA_CHAT_PROVIDER=anthropic" -e "SPEARKA_CHAT_MODEL=$MODEL")
-        return 0
-    fi
-
-    [ "$PROVIDER" = openai-compatible ] || die "unknown --provider '$PROVIDER'"
-    if [ -z "$ENDPOINT" ]; then
-        if [ -z "$REDS_HOST" ]; then
-            WHY="the openai-compatible provider needs --reds USER@HOST or --endpoint URL"
-            return 1
-        fi
-
-        ENDPOINT="http://127.0.0.1:$LPORT/v1"
-
-        if ! curl -sf -m 3 "$ENDPOINT/models" >/dev/null 2>&1; then
-            SSH_OPTS=(-o ConnectTimeout=12 -o ExitOnForwardFailure=yes -o ServerAliveInterval=30)
-
-            # A host with a low MaxAuthTries disconnects ssh before it reaches
-            # the right key unless that key is the only one offered.
-
-            [ -n "$REDS_KEY" ] && SSH_OPTS+=(-o IdentitiesOnly=yes -i "$REDS_KEY")
-            echo "opening the tunnel :$LPORT -> $REDS_HOST:$REDS_PORT" >&2
-
-            # A tunnel that died with the VPN keeps its port, and a new one
-            # then fails to bind: say that, not "is the host reachable?".
-            # The holder is reported, never signalled: only the ControlMaster
-            # this launcher opens is ever ended, by the watcher's recovery.
-
-            if (exec 3<>"/dev/tcp/127.0.0.1/$LPORT") 2>/dev/null; then
-                held=$(ss -ltnpH "sport = :$LPORT" 2>/dev/null | grep -o 'pid=[0-9]*' | head -1)
-                WHY="port $LPORT is held by a tunnel that no longer answers${held:+ ($held)}: end it once by hand and run spearka again"
-                return 1
-            fi
-
-            # The forward is opened as a ControlMaster on a socket named for
-            # the exact endpoint: the watcher's recovery can then end THIS
-            # tunnel with ssh -O exit, and nothing else.
-
-            if ! tunnel_open_master; then
-                WHY="tunnel failed: is $REDS_HOST reachable (VPN?) and your key authorised?"
-                return 1
-            fi
-        fi
-
-        if ! curl -sf -m 5 "$ENDPOINT/models" >/dev/null 2>&1; then
-            WHY="the tunnel is up but nothing answers on $REDS_HOST:$REDS_PORT"
-            return 1
-        fi
-
-        # From here the tunnel works, and keeps working: the watcher is
-        # started whether this run opened the tunnel or found one up.
-
-        start_tunnel_watch
-    fi
-
-    # The provider is named: an endpoint alone does not select a server.
-
-    BACKEND=(-e "SPEARKA_CHAT_PROVIDER=openai-compatible"
-             -e "SPEARKA_API_BASE=$ENDPOINT" -e "SPEARKA_MODEL_NAME=$MODEL_NAME")
 }
 
 # ── a terminal across a deployment ─────────────────────────────────────
@@ -1757,25 +1488,13 @@ elif [ "$EDITOR_MODE" = background ]; then
     ENTRY=(--init --label "$EDITOR_LABEL=$SPEARKA_PROJECT_ROOT" --entrypoint sleep)
     ARGS=(infinity)
 
-    # It outlives a VPN drop: the endpoint is named even while it is away.
-
-    if ! backend; then
-        echo "spearka: no model for spearka-chat yet ($WHY)" >&2
-        if [ "$PROVIDER" = openai-compatible ] && [ -n "$ENDPOINT" ]; then
-            BACKEND=(-e "SPEARKA_CHAT_PROVIDER=openai-compatible"
-                     -e "SPEARKA_API_BASE=$ENDPOINT" -e "SPEARKA_MODEL_NAME=$MODEL_NAME")
-        fi
-    fi
+    # An editor or independent agent does not require an SNR configuration.
+    snr_args || echo "spearka: no model for spearka-chat yet ($WHY)" >&2
 elif [ ${#ARGS[@]} -eq 0 ]; then
     ENTRY=(--entrypoint spearka-shell)
-    backend || echo "spearka: no model for spearka-chat ($WHY)" >&2
+    snr_args || echo "spearka: no model for spearka-chat ($WHY)" >&2
 else
-    backend || die "$WHY"
-    if [ "$PROVIDER" = snr ]; then
-        ARGS=(--provider snr "${ARGS[@]}")
-    elif [ -n "$PROVIDER" ]; then
-        ARGS=(--provider "$PROVIDER" ${MODEL:+--model "$MODEL"} "${ARGS[@]}")
-    fi
+    snr_args || die "$WHY"
 fi
 
 # Retain the former mount point only for images that predate the project rename.
