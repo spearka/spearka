@@ -137,7 +137,39 @@ checks all live container mounts. An already running container with an
 unsafe mount must be closed and relaunched; its mounts cannot be changed
 by restarting the bridge.
 
-Without a container, on the host itself, in two terminals:
+For a channel independent of the container, explicitly select the dedicated
+user service instead:
+
+.. code-block:: console
+
+   $ spearka-connect restart --persistent-host-session
+
+On an authorized operator's container with a maintenance-safe launch root,
+this first verifies the host endpoint through the existing scoped host,
+starts the dedicated host on the machine, and verifies its private Unix
+socket before moving the bridge. On the machine itself, use the checkout's
+``docker/spearka-connect`` with the same option. The host and bridge then
+outlive the original container; the private maintenance directory is never
+mounted for this purpose. New model sessions still run in their own
+containers and do not receive the socket. An old container exposing the
+home still needs to be closed once; this option does not alter live mounts.
+
+The independent host is an explicit operator grant for the current user
+manager lifetime (no boot enablement, no lingering, no elevation).
+``spearka-connect host-session-start`` starts only that service,
+``spearka-connect host-session-status`` checks the service and endpoint,
+and ``spearka-connect host-session-stop`` revokes it without stopping the
+bridge. Use these from the operator's terminal, not a bridge-driven session
+or a command served by the very endpoint being managed. Repeating start
+while ready is harmless; a failure or a foreign service is reported without
+replacing it. A bridge restart without either host-session option does not
+expose the tool, but also does not revoke a separately activated service.
+``spearka-connect status --persistent-host-session`` verifies that the
+running bridge uses the dedicated socket and that it answers.
+After a reboot, explicitly activate again; the option is still not stored
+as a standing grant.
+
+Without a container, the original foreground alternative is, in two terminals:
 
 .. code-block:: console
 

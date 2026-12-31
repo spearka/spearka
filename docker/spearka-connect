@@ -7,12 +7,13 @@
 #
 # spearka-connect start [--safe | --ask | --auto] [--spearka-arg ARG]...
 #                   [--thinking PROFILE [--thinking-budget N]]
-#                   [--net-watch | --no-net-watch] [--host-session[=SOCKET]]
+#                   [--net-watch | --no-net-watch] [--host-session[=SOCKET] | --persistent-host-session]
 #     spearka-connect status
 #     spearka-connect stop
 #     spearka-connect restart [--safe | --ask | --auto] [--spearka-arg ARG]...
 #                   [--thinking PROFILE [--thinking-budget N]]
-#                   [--host-session[=SOCKET]]
+#                   [--host-session[=SOCKET] | --persistent-host-session]
+#     spearka-connect host-session-start | host-session-status | host-session-stop
 #     spearka-connect logs [bridge | tunnel] [-f]
 #     spearka-connect watch [SESSION_ID] [--once] [--tail CHARS]
 #     spearka-connect setup
@@ -55,6 +56,11 @@
 # --host-session is run on the host: restart moves the bridge there, status and
 # stop are about that one. The session host is the container's, and the tool
 # stops working when the container ends.
+#
+# Explicit --persistent-host-session starts the account's dedicated session
+# host as a transient user service, independently of the calling container.
+# host-session-start/status/stop manage only that service; no boot enablement.
+# The ordinary --host-session remains container-scoped when called there.
 #
 # On the host, the session host is `spearka-session --auto`, whose Ctrl-C ends
 # the access. SOCKET is the one it prints, by default the account's.
@@ -478,6 +484,7 @@ keep_token() {
 run_on_host() {
     local client command='exec "$SPEARKA_SOURCE/docker/spearka-connect"' arg
 
+    [ -z "${SPEARKA_BRIDGE_SESSION:-}" ] || die "host session lifecycle is for the operator, not a bridge session"
     [ "$HOST_SESSION" = default ] || die "--host-session takes no socket in a container"
     [ -n "${SPEARKA_SESSION_SOCKET:-}" ] ||
         die "--host-session needs a container started with it: spearka --host-session"
@@ -501,12 +508,130 @@ run_on_host() {
             case "$root" in /) exit 1;; esac &&
             case "$protected/" in "$root/"*) exit 1;; *) exit 0;; esac' 2>/dev/null ||
             die "the session host launch root is not maintenance-safe or cannot be verified: nothing was stopped; relaunch in the SPEARKA checkout"
+        # Establish the independent endpoint before moving a working bridge.
+        if [ "$PERSISTENT_HOST_SESSION" = 1 ]; then
+            "$client" --timeout 30 -- 'exec "$SPEARKA_SOURCE/docker/spearka-connect" host-session-start' ||
+                die "the dedicated session host could not be verified: nothing was stopped"
+        fi
         check_state
         migrate_legacy_mode
         stop_all
     fi
 
     exec "$client" --timeout 300 -- "$command"
+}
+
+# The explicit, account-owned service is independent of the calling container.
+# Never enable lingering or install a persistent permission at boot. The real
+# session host retains its own private socket/activation and exclusive lock.
+PERSISTENT_UNIT=spearka-connect-host-session.service
+PERSISTENT_DESCRIPTION="SPEARKA connect dedicated operator session host"
+
+persistent_socket() {
+    printf '%s/spearka-maintenance/session/host.sock\n' "$(readlink -m "$HOME/.local/state")"
+}
+
+persistent_property() {
+    systemctl --user show "$PERSISTENT_UNIT" --property="$1" --value
+}
+
+persistent_program() {
+    local program="$HOME/.local/bin/spearka-session"
+    [ -x "$program" ] || return 1
+    readlink -e "$program"
+}
+
+persistent_owned() {
+    local program command
+    program="$(persistent_program)" || return 1
+    [ "$(persistent_property Transient)" = yes ] &&
+        [ "$(persistent_property Description)" = "$PERSISTENT_DESCRIPTION" ] || return 1
+    command="$(persistent_property ExecStart)" || return 1
+    case "$command" in
+        "{ path=$program ; argv[]=$program --auto ;"*) return 0 ;;
+        *) return 1 ;;
+    esac
+}
+
+persistent_ready() {
+    local program socket
+    program="$(persistent_program)" || return 1
+    socket="$(persistent_socket)" || return 1
+    [ "$(persistent_property ActiveState)" = active ] &&
+        persistent_owned && [ -S "$socket" ] &&
+        "$program" --socket "$socket" --timeout 2 -- true >/dev/null 2>&1
+}
+
+persistent_start() {
+    local program socket state root tries
+    [ -z "${SPEARKA_BRIDGE_SESSION:-}" ] || die "host session activation is for the operator"
+    [ "$ON_HOST" = 1 ] || die "the host session must be started on the host"
+    program="$(persistent_program)" || die "install spearka-session with scripts/install-maintenance.sh first"
+    socket="$(persistent_socket)" || die "cannot resolve dedicated socket"
+    state="$(persistent_property LoadState 2>/dev/null || true)"
+    case "$state" in
+        loaded)
+            persistent_owned || die "$PERSISTENT_UNIT exists but is not our dedicated service"
+            persistent_ready || die "$PERSISTENT_UNIT exists but is not ready; inspect it before retrying"
+            say "dedicated host session already ready"
+            return 0
+            ;;
+        not-found) ;;
+        *) die "cannot establish the state of $PERSISTENT_UNIT" ;;
+    esac
+    # A foreground dedicated host may already hold the account socket. Never
+    # replace it, delete its files or adopt a host this command did not start.
+    [ ! -e "$socket" ] && [ ! -L "$socket" ] || die "a dedicated socket already exists; leave its owner in control"
+    root="$(realpath -e "$SRC")" || die "SPEARKA checkout unavailable"
+    [ -d "$root" ] || die "invalid checkout"
+    systemd-run --user --unit="$PERSISTENT_UNIT" --description="$PERSISTENT_DESCRIPTION" \
+        --service-type=exec --collect --expand-environment=no --working-directory="$root" \
+        --property=Restart=no --property=KillMode=control-group \
+        --setenv="HOME=$HOME" --setenv="SPEARKA_SOURCE=$root" \
+        --setenv="SPEARKA_STATE_DIR=$STATE" --setenv="SPEARKA_LAUNCH_ROOT=$root" \
+        --setenv="SPEARKA_SESSION_SOCKET=$socket" -- "$program" --auto ||
+        die "dedicated user service refused or failed: inspect status; do not retry blindly"
+    for ((tries = 0; tries < 10; tries++)); do
+        if persistent_ready; then
+            say "dedicated user session ready (independent of container; host-session-stop revokes it)"
+            return 0
+        fi
+        sleep 0.2
+    done
+    die "dedicated user service did not become ready; inspect status before retrying"
+}
+
+persistent_status() {
+    local state
+    state="$(persistent_property LoadState 2>/dev/null || true)"
+    case "$state" in
+        not-found) say "dedicated user session not active"; return 1 ;;
+        loaded) persistent_owned || die "$PERSISTENT_UNIT is not our dedicated service" ;;
+        *) die "cannot establish the state of $PERSISTENT_UNIT" ;;
+    esac
+    if persistent_ready; then
+        say "dedicated user session ready (independent of container)"
+    else
+        say "dedicated user session not ready"
+        return 1
+    fi
+}
+
+persistent_stop() {
+    local state
+    [ -z "${SPEARKA_BRIDGE_SESSION:-}" ] || die "host session revocation is for the operator"
+    state="$(persistent_property LoadState 2>/dev/null || true)"
+    case "$state" in
+        not-found) say "dedicated user session already stopped"; return 0 ;;
+        loaded) persistent_owned || die "$PERSISTENT_UNIT is not our dedicated service" ;;
+        *) die "cannot establish the state of $PERSISTENT_UNIT" ;;
+    esac
+    systemctl --user stop "$PERSISTENT_UNIT" ||
+        die "dedicated user session stop failed: inspect status"
+    state="$(persistent_property ActiveState 2>/dev/null || true)"
+    [ "$state" = inactive ] && [ ! -e "$(persistent_socket)" ] ||
+        die "dedicated user session stop not verified: inspect status"
+    say "dedicated user session stopped"
 }
 
 # The socket of the session host, by its canonical path. A wrong one is refused
@@ -516,6 +641,16 @@ check_host_session() {
     [ -n "$HOST_SESSION" ] || return 0
     [ "$ON_HOST" = 1 ] || run_on_host
 
+    if [ "$PERSISTENT_HOST_SESSION" = 1 ]; then
+        case "$ACTION" in
+            start|restart)
+                persistent_start
+                SPEARKA_LAUNCH_ROOT="$(realpath -e "$SRC")" || die "SPEARKA checkout unavailable"
+                export SPEARKA_LAUNCH_ROOT
+                ;;
+        esac
+        HOST_SESSION="$(persistent_socket)"
+    fi
     [ "$HOST_SESSION" != default ] || HOST_SESSION="${SPEARKA_SESSION_SOCKET:-default}"
     [ "$HOST_SESSION" != default ] ||
         HOST_SESSION="$(readlink -m "$HOME/.local/state")/spearka-maintenance/session/host.sock"
@@ -670,7 +805,11 @@ start_bridge() {
         [ -z "$THINK_GIVEN" ] || [ "$running" = "$thinking" ] \
             || say "the bridge already runs with thinking '${running:-unknown}': spearka-connect restart --thinking $THINK_PROFILE${THINK_BUDGET:+ --thinking-budget $THINK_BUDGET} to change it"
         [ "$HOST_SESSION" = "$(cat "$RUN/host-session" 2>/dev/null || true)" ] \
-            || say "the bridge already runs, its host_command unchanged: spearka-connect restart${HOST_SESSION:+ --host-session} to change it"
+            || if [ "$PERSISTENT_HOST_SESSION" = 1 ]; then
+                say "the bridge already runs, its host_command unchanged: spearka-connect restart --persistent-host-session to change it"
+            else
+                say "the bridge already runs, its host_command unchanged: spearka-connect restart${HOST_SESSION:+ --host-session} to change it"
+            fi
         return 0
     fi
 
@@ -1097,12 +1236,13 @@ THINK_PROFILE=""
 THINK_BUDGET=""
 NET_WATCH=1
 HOST_SESSION=""
+PERSISTENT_HOST_SESSION=0
 QUIET=0
 FOLLOW=0
 WHICH=""
 
 case "${1:-}" in
-    start|status|stop|restart|logs|setup) ACTION="$1"; shift ;;
+    start|status|stop|restart|logs|setup|host-session-start|host-session-status|host-session-stop) ACTION="$1"; shift ;;
     watch)
         shift
         watch_bin=/opt/spearka/bin
@@ -1139,6 +1279,7 @@ while [ $# -gt 0 ]; do
         --thinking-budget=*) THINK_BUDGET="${1#*=}"; THINK_GIVEN=1; shift ;;
         --net-watch)  NET_WATCH=1; shift ;;
         --no-net-watch) NET_WATCH=0; shift ;;
+        --persistent-host-session) PERSISTENT_HOST_SESSION=1; shift ;;
         --host-session) HOST_SESSION=default; shift ;;
         --host-session=*) HOST_SESSION="${1#*=}"
                      [ -n "$HOST_SESSION" ] || die "--host-session= needs a socket"
@@ -1150,7 +1291,28 @@ while [ $# -gt 0 ]; do
     esac
 done
 
+if [ "$PERSISTENT_HOST_SESSION" = 1 ]; then
+    case "$ACTION" in
+        start|restart|status) ;;
+        *) die "--persistent-host-session is for start, restart and status; host-session-stop revokes it" ;;
+    esac
+    [ -z "$HOST_SESSION" ] || [ "$HOST_SESSION" = default ] ||
+        die "--persistent-host-session cannot name another socket"
+    HOST_SESSION=default
+fi
+
 case "$ACTION" in
+    host-session-start|host-session-status|host-session-stop)
+        [ "${#GIVEN[@]}" = 0 ] || die "$ACTION takes no arguments"
+        HOST_SESSION=default
+        [ "$ON_HOST" = 1 ] || run_on_host
+        case "$ACTION" in
+            host-session-start) persistent_start ;;
+            host-session-status) persistent_status ;;
+            host-session-stop) persistent_stop ;;
+        esac
+        exit
+        ;;
     start|restart|status|stop) check_host_session ;;
     *) [ -z "$HOST_SESSION" ] || die "--host-session is for start, restart, status and stop" ;;
 esac
@@ -1191,6 +1353,11 @@ case "$ACTION" in
     status)
         mkdir -p "$RUN"
         status
+        if [ "$PERSISTENT_HOST_SESSION" = 1 ]; then
+            [ "$HOST_SESSION" = "$(cat "$RUN/host-session" 2>/dev/null || true)" ] ||
+                die "the bridge does not use the dedicated session socket"
+            persistent_status
+        fi
         ;;
     logs)
         files=("$LOGS/bridge.log" "$LOGS/tunnel.log")

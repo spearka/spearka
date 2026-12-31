@@ -128,6 +128,103 @@ group_runs "$watcher" || fail "the watcher is not recorded by its process group"
 connect host stop || fail "stop: $(cat "$tmp/out")"
 ! group_runs "$watcher" || fail "the watcher outlives stop"
 
+# Explicit operator-owned persistent channel. The user manager and host
+# endpoint are fixtures: no service, remote grant, or network is created.
+export TEST_UNIT="$tmp/dedicated-unit" TEST_UNIT_LOG="$tmp/dedicated.log"
+export TEST_SOCKET="$home/.local/state/spearka-maintenance/session/host.sock"
+mkdir -p "$home/.local/bin"
+cat > "$home/.local/bin/spearka-session" <<'EOF'
+#!/bin/bash
+[ "$#" = 6 ] && [ "$1" = --socket ] && [ "$2" = "$TEST_SOCKET" ] &&
+    [ "$3" = --timeout ] && [ "$4" = 2 ] && [ "$5" = -- ] &&
+    [ "$6" = true ] && [ -S "$TEST_SOCKET" ] && [ ! -e "$TEST_UNIT.unready" ]
+EOF
+cat > "$tmp/bin/systemctl" <<'EOF'
+#!/bin/bash
+[ "$1" = --user ] && [ "$3" = spearka-connect-host-session.service ] || exit 1
+case "$2" in
+    show)
+        [ "$5" = --value ] || exit 1
+        case "$4" in
+            --property=LoadState)
+                if [ -f "$TEST_UNIT" ]; then echo loaded; else echo not-found; fi ;;
+            --property=ActiveState)
+                if [ -f "$TEST_UNIT" ]; then echo active; else echo inactive; fi ;;
+            --property=Transient) echo yes ;;
+            --property=Description)
+                if [ -f "$TEST_UNIT.foreign" ]; then echo foreign; else
+                    echo 'SPEARKA connect dedicated operator session host'; fi ;;
+            --property=ExecStart)
+                printf '{ path=%s ; argv[]=%s --auto ; ... }\n' \
+                    "$HOME/.local/bin/spearka-session" "$HOME/.local/bin/spearka-session" ;;
+            *) exit 1 ;;
+        esac ;;
+    stop)
+        echo stop >> "$TEST_UNIT_LOG"
+        rm -f "$TEST_UNIT" "$TEST_SOCKET" ;;
+    *) exit 1 ;;
+esac
+EOF
+cat > "$tmp/bin/systemd-run" <<'EOF'
+#!/bin/bash
+printf '%s\n' "$@" >> "$TEST_UNIT_LOG"
+[ ! -e "$TEST_UNIT.refused" ] || exit 1
+[ ! -e "$TEST_UNIT" ] || exit 1
+: > "$TEST_UNIT"
+mkdir -p "$(dirname "$TEST_SOCKET")"
+python3 -c 'import os, socket; p=os.environ["TEST_SOCKET"]; os.chdir(os.path.dirname(p)); s=socket.socket(socket.AF_UNIX); s.bind(os.path.basename(p)); s.close()'
+EOF
+chmod +x "$home/.local/bin/spearka-session" "$tmp/bin/systemctl" "$tmp/bin/systemd-run"
+
+connect host host-session-status && fail "missing service reported ready"
+[ ! -e "$TEST_UNIT_LOG" ] || fail "status created a service"
+SPEARKA_BRIDGE_SESSION=abc connect host host-session-start && fail "bridge session activated host"
+[ ! -e "$TEST_UNIT_LOG" ] || fail "bridge session reached systemd"
+connect host start --no-net-watch || fail "ordinary bridge start: $(cat "$tmp/out")"
+[ ! -e "$TEST_UNIT_LOG" ] || fail "ordinary start activated a host"
+: > "$TEST_UNIT.refused"
+connect host restart --persistent-host-session --no-net-watch && fail "refused service accepted"
+connect host status || fail "service refusal stopped a working bridge"
+rm "$TEST_UNIT.refused"
+: > "$TEST_UNIT"
+: > "$TEST_UNIT.foreign"
+connect host host-session-start && fail "foreign service adopted"
+connect host host-session-stop && fail "foreign service stopped"
+! grep -qx stop "$TEST_UNIT_LOG" || fail "foreign service reached stop"
+rm "$TEST_UNIT" "$TEST_UNIT.foreign"
+mkdir -p "$(dirname "$TEST_SOCKET")"
+: > "$TEST_SOCKET"
+connect host host-session-start && fail "an existing endpoint was displaced"
+rm "$TEST_SOCKET"
+connect host restart --persistent-host-session --no-net-watch ||
+    fail "persistent restart: $(cat "$tmp/out")"
+given "--host-session=$TEST_SOCKET" || fail "wrong persistent endpoint"
+grep -qxF -- "--working-directory=$src" "$TEST_UNIT_LOG" || fail "unsafe dedicated workdir"
+grep -qxF -- "--setenv=SPEARKA_SOURCE=$src" "$TEST_UNIT_LOG" || fail "missing dedicated checkout"
+grep -qxF -- "--setenv=SPEARKA_STATE_DIR=$tmp/state" "$TEST_UNIT_LOG" || fail "missing dedicated state"
+grep -qxF -- "--property=Restart=no" "$TEST_UNIT_LOG" || fail "unexpected automatic grant renewal"
+before="$(wc -l < "$TEST_UNIT_LOG")"
+connect host host-session-start || fail "idempotent activation: $(cat "$tmp/out")"
+connect host host-session-status || fail "dedicated status: $(cat "$tmp/out")"
+connect host status --persistent-host-session || fail "persistent bridge status: $(cat "$tmp/out")"
+[ "$(wc -l < "$TEST_UNIT_LOG")" = "$before" ] || fail "duplicate service action"
+: > "$TEST_UNIT.unready"
+connect host host-session-status && fail "unresponsive endpoint reported ready"
+connect host restart --persistent-host-session && fail "unresponsive endpoint accepted"
+connect host status || fail "unresponsive host stopped bridge"
+rm "$TEST_UNIT.unready"
+connect host stop || fail "bridge stop: $(cat "$tmp/out")"
+connect host start --no-net-watch || fail "bridge without host: $(cat "$tmp/out")"
+connect host status --persistent-host-session && fail "a bridge without the dedicated socket passed persistent status"
+connect host stop || fail "bridge stop: $(cat "$tmp/out")"
+connect host host-session-status || fail "dedicated host ended with bridge"
+SPEARKA_BRIDGE_SESSION=abc connect host host-session-stop && fail "bridge session revoked host"
+connect host host-session-stop || fail "explicit revocation: $(cat "$tmp/out")"
+connect host host-session-status && fail "revoked host reported active"
+connect host host-session-stop || fail "idempotent revocation"
+[ "$(grep -cx stop "$TEST_UNIT_LOG")" = 1 ] || fail "duplicate service stop"
+connect host start --persistent-host-session --host-session=/other.sock && fail "conflicting socket accepted"
+
 # From a container that has a session host, the command is run there, and what
 # the container runs is stopped only once that host answers.
 
@@ -138,6 +235,7 @@ command="${@: -1}"
 printf '%s\n' "$command" >> "$TEST_LOG"
 case "$command" in
     root=*) exec sh -c "$command" ;;
+    *host-session-start) [ ! -e "$TEST_UNIT.refused" ] || exit 125 ;;
 esac
 EOF
 chmod +x "$tmp/bin/spearka-session"
@@ -153,12 +251,25 @@ grep -q 'not maintenance-safe.*nothing was stopped' "$tmp/out" ||
     fail "no isolation explanation: $(cat "$tmp/out")"
 connect container status || fail "unsafe restart stopped the bridge"
 export SPEARKA_LAUNCH_ROOT="$src"
+: > "$TEST_UNIT.refused"
+connect container restart --persistent-host-session && fail "dedicated preflight refused but restart accepted"
+connect container status || fail "failed dedicated preflight stopped bridge"
+rm "$TEST_UNIT.refused"
 connect container restart --auto --spearka-arg "a 'b" --host-session || fail "from a container: $(cat "$tmp/out")"
 connect container status && fail "the bridge of the container still runs"
 printf '%s\n' '#!/bin/sh' 'printf "%s\n" "$@"' > "$src/docker/spearka-connect"
 chmod +x "$src/docker/spearka-connect"
 [ "$(SPEARKA_SOURCE="$src" sh -c "$(tail -n 1 "$tmp/session.log")" | paste -sd '|')" = \
     "restart|--auto|--spearka-arg|a 'b|--host-session" ] || fail "command: $(cat "$tmp/session.log")"
+# The new option first performs the independent activation and forwards the
+# explicit restart only after the host answers that preflight.
+connect container start --no-net-watch || fail "container restart fixture"
+connect container restart --persistent-host-session --no-net-watch ||
+    fail "persistent forwarding: $(cat "$tmp/out")"
+connect container status && fail "persistent move left the old bridge running"
+grep -q 'host-session-start' "$tmp/session.log" || fail "no dedicated preflight"
+[ "$(SPEARKA_SOURCE="$src" sh -c "$(tail -n 1 "$tmp/session.log")" | paste -sd '|')" = \
+    "restart|--persistent-host-session|--no-net-watch" ] || fail "persistent forwarding arguments"
 unset SPEARKA_SESSION_SOCKET
 
 # A session's container: the state at its place there, the launcher's own

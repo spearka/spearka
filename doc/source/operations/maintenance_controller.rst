@@ -229,6 +229,16 @@ per-operation filter and no question for each command. Ctrl-C ends it, kills
 the command it is running and removes both files. A lock lets one host run at
 a time; what a killed host left behind is replaced by the next one.
 
+Alternatively, an operator can use ``spearka-connect restart
+--persistent-host-session`` to run that same foreground program as the
+transient user unit ``spearka-connect-host-session.service``. Its lifetime
+is independent of containers and of bridge deployments, but not of the
+user manager (no boot enablement). Its canonical socket and activation,
+exclusive lock, peer checks and permissions are unchanged. The operator
+can inspect or revoke that independent grant with ``spearka-connect
+host-session-status`` or ``spearka-connect host-session-stop``. The
+Maintenance Controller does not manage or stop that service.
+
 Its client is the same program, used from another terminal of the same account
 on the same machine::
 
