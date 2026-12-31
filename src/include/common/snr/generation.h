@@ -65,7 +65,7 @@ struct Options {
 	 * @exception OSError if an output exists.
 	 */
 
-	int check(void) const;
+	int check(bool session = false) const;
 };
 
 /** @brief The options above, for a usage message. */
@@ -173,6 +173,61 @@ int harness_sample(const std::vector<float> &logits, const std::vector<int32_t> 
  */
 
 int generate(const Options &opts, Engine *engine, Report *report);
+
+/**
+ * @brief Gives the first position where the tokens differ, or tokens.size() when they share a
+ * prefix.
+ */
+
+size_t common_prefix(const std::vector<int32_t> &kept, const std::vector<int32_t> &fresh);
+
+/** @brief Result of one resumed generation, without any text. */
+
+struct ResumeResult {
+	size_t shared = 0;	/* Positions where the kept and the new tokens agree. */
+	size_t evaluated = 0;	/* Absolute end of the evaluated prefix. */
+	double prefill_ms = 0;
+	double decode_ms = 0;
+	std::vector<float> last_logits; /* The last selection row, for local comparison. */
+	bool resumed = false;	/* False when nothing ran: the caller must start a new session. */
+	std::vector<int32_t> chosen;	/* Tokens selected from the first new position on. */
+	Stop stop = Stop::NONE;
+};
+
+/**
+ * @brief Generates the continuation of a prompt on a session that keeps its state.
+ *
+ * The session evaluated the positions 0 to kept.size() - 1 with the tokens of kept, and its
+ * history stops at the last selected non-EOG token: kept therefore holds only the tokens that
+ * were actually evaluated. The new prompt is fresh; the two share a prefix of shared positions.
+ * The state can be reused only when shared equals kept.size() and fresh is longer: the engine
+ * then runs exactly the positions that generation_run() would run, starting at position
+ * kept.size(), and only the new suffix in batches. In every other case nothing runs, resumed
+ * stays false, and the caller must start a new session.
+ *
+ * Each sampled position is the last prefill row and every decode row, as in generation_run().
+ * A token that ends the generation is selected but never evaluated, so it is among chosen when
+ * it stopped the generation and not evaluated again: the caller appends chosen to its history.
+ *
+ * @param opts    Options whose sampling and context apply; no output file is written.
+ * @param engine  The engine, already connected, with the state of the session.
+ * @param kept    Tokens evaluated so far, from position 0; empty for the first request.
+ * @param fresh   Tokens of the new prompt, from position 0.
+ * @param result  Receives the shared prefix, the chosen tokens and the stop reason.
+ * @return 0, or -1 with pending error.
+ */
+
+int resume(const Options &opts, Engine *engine, const std::vector<int32_t> &kept,
+	   const std::vector<int32_t> &fresh, ResumeResult *result, int progress = -1);
+
+/**
+ * @brief Reads a prompt file: 1 to max_prompt_bytes bytes of UTF-8 without a NUL.
+ * @return 0, or -1 with pending error. The errors never quote its text.
+ * @exception ValueError if it is not a regular file of a valid size.
+ * @exception OSError if it cannot be read.
+ */
+
+int read_prompt(const char *path, std::string *text);
 
 }
 

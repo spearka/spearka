@@ -16,7 +16,6 @@
 
 #include <client/cli/model_io.h>
 #include <client/models/model_backend.h>
-#include <client/models/snr_backend.h>
 #include <client/state/session_replay.h>
 
 /**
@@ -89,7 +88,7 @@ static int run_turn(const char *prompt_path, const char *output_path)
 
 	/* This command measures the model on its raw prompt, without a template. */
 
-	static_cast<SnrBackend *>(backend)->chat = false;
+	static_cast<ModelBackend *>(backend)->chat = false;
 
 	conversation = Vec::create();
 	conversation->push(ConversationMessage::of("user", NULL, TextBlock::create(prompt), NULL));

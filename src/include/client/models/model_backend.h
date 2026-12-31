@@ -341,8 +341,39 @@ public:
  * this module, a recorder or a replay wrapped around one, a scripted double.
  */
 
+#define SNR_BACKEND_PROVIDER "snr"
+
+/** @brief Largest context of a worker, in tokens, and largest prompt, in bytes. */
+
+#define SNR_BACKEND_MAX_CONTEXT 4096
+#define SNR_BACKEND_MAX_BATCH_CONTEXT 8192
+#define SNR_BACKEND_MAX_PROMPT 65536
+
+/** @brief Share of the worker's context the coding core reserves for one reply. */
+
+#define SNR_BACKEND_CONTEXT_SHARE 8
+
+/**
+ * @brief Reads the context of the worker from SPEARKA_SNR_CONTEXT.
+ *
+ * @param context  Receives the context within the explicitly selected protocol limit.
+ * @return 0, or -1 with a pending error.
+ * @exception ModelBackendConfigurationError when it is not set or is invalid.
+ */
+
+int snr_backend_context_from_env(int64_t *context);
+
 class ModelBackend : public Object {
 public:
+	Strv *command = nullptr; /**< Native inference transport configuration. */
+	int64_t context = 0;
+	int64_t max_new_tokens = 0;
+	double timeout = 0;
+	bool chat = false;
+
+	/** @brief Creates the native SNR inference component from its configuration. */
+	static ModelBackend *create();
+
 
 	/**
 	 * Completes one call on OpenAI-format messages; NULL when the backend
@@ -367,7 +398,7 @@ public:
 
 	virtual ModelTurn *complete(const char *system, const Vec *conversation,
 					const Vec *tools, bool use_tools,
-					model_backend_token_fn on_token, void *on_token_ctx) = 0;
+					model_backend_token_fn on_token, void *on_token_ctx);
 
 	/**
 	 * @brief Completes one call on the caller's own OpenAI-format history.

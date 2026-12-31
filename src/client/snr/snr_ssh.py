@@ -11,6 +11,7 @@ import re
 import select
 import shlex
 import socket
+import struct
 import subprocess
 import sys
 import tempfile
@@ -80,12 +81,13 @@ def has_generation_options(options):
 	"""Tell whether an option of the generation was given."""
 	return bool(generation_outputs(options)) or options.parse_special or options.chat or \
 	       any(value is not None for value in (options.prompt_file, options.client_package,
-						   options.head_package, options.sampling,
-						   options.max_new_tokens, options.head_backend,
-						   options.head_device, options.head_memory_limit,
-						   options.progress_file, options.prefill_progress_file,
-						   options.temperature, options.seed,
-						   options.prefill_batch))
+						       options.head_package, options.sampling,
+						       options.max_new_tokens, options.head_backend,
+						       options.head_device, options.head_memory_limit,
+						       options.progress_file, options.prefill_progress_file,
+						       options.temperature, options.seed,
+						       options.prefill_batch, options.session,
+						       options.session_requests))
 
 
 def check_devices(parser, options):
@@ -108,12 +110,18 @@ def check_generation(parser, options):
 	The client checks the content of the files and that the packages are of one model.
 	"""
 	outputs = generation_outputs(options)
-	if None in (options.prompt_file, options.client_package, options.head_package,
-		    options.ple_package, options.sampling, options.max_new_tokens, options.context) or \
-	   not options.hc_package or not outputs:
-		parser.error("generate mode needs --prompt-file, --client-package, --head-package, "
+	if None in (options.client_package, options.head_package, options.ple_package,
+		    options.sampling, options.max_new_tokens, options.context) or \
+	   not options.hc_package or (not outputs and options.session is None):
+		parser.error("generate mode needs --client-package, --head-package, "
 			     "--ple-package, --hc-package for each block, --sampling, --max-new-tokens, "
-			     "--context and an output")
+			     "--context and an output, or --session")
+	if options.session is not None and (options.prompt_file is not None or outputs or
+					   options.prefill_progress_file is not None):
+		parser.error("--session serves its own prompts and writes its own outputs; give no "
+			     "--prompt-file, no --output-* and no --prefill-progress-file")
+	if options.prompt_file is None and options.session is None:
+		parser.error("generate mode needs --prompt-file, or --session")
 	if options.input_f32 is not None or options.rounds is not None or options.verify:
 		parser.error("--input-f32, --output-f32, --rounds and --verify do not exist in generate mode")
 	if options.chat and options.parse_special:
@@ -136,11 +144,18 @@ def check_generation(parser, options):
 
 	if not 1 <= options.max_new_tokens <= MAX_CONTEXT:
 		parser.error(f"--max-new-tokens is 1 to {MAX_CONTEXT}")
-	for path in (options.prompt_file, options.client_package, options.head_package):
+	for path in (options.client_package, options.head_package):
 		if not os.path.isfile(path):
-			parser.error("the prompt, client or head file is not a regular file")
-	if not 1 <= os.path.getsize(options.prompt_file) <= MAX_PROMPT_BYTES:
-		parser.error(f"the prompt must hold 1 to {MAX_PROMPT_BYTES} bytes")
+			parser.error("the client or head file is not a regular file")
+	if options.prompt_file is not None:
+		if not os.path.isfile(options.prompt_file):
+			parser.error("the prompt file is not a regular file")
+		if not 1 <= os.path.getsize(options.prompt_file) <= MAX_PROMPT_BYTES:
+			parser.error(f"the prompt must hold 1 to {MAX_PROMPT_BYTES} bytes")
+	if options.session_requests not in (None, "-") and not os.path.isfile(options.session_requests):
+		parser.error("the session request file is not a regular file")
+	if options.session is not None and os.path.lexists(options.session):
+		parser.error("the session directory already exists")
 	paths = [os.path.abspath(path) for _, path in outputs]
 	for path in (options.progress_file, options.prefill_progress_file):
 		if path is not None:
@@ -242,6 +257,12 @@ def parse_options():
 			    help="generate: local opaque byte per selected token")
 	parser.add_argument("--prefill-progress-file", metavar="FILE",
 			    help="generate: local opaque byte per completed input position")
+	parser.add_argument("--session", metavar="DIR",
+			    help="generate: keep the worker state between the requests of one "
+				"session; DIR holds the outputs of each request")
+	parser.add_argument("--session-requests", metavar="FILE",
+			    help="generate, with --session: one prompt per line, read in order; "
+				"its end ends the session")
 	options = parser.parse_args()
 	if options.parent_pid is not None and options.parent_pid <= 0:
 		parser.error("invalid local parent PID")
@@ -251,6 +272,8 @@ def parse_options():
 	if options.mode != "generate" and has_generation_options(options):
 		parser.error("the prompt, its outputs and the client and head packages need --mode generate")
 	if options.mode == "generate":
+		if options.session is not None and options.session_requests is None:
+			parser.error("--session needs --session-requests")
 		check_generation(parser, options)
 	elif options.mode == "block":
 		if options.rounds is not None or options.verify:
@@ -330,8 +353,11 @@ def client_ready(options, peer, child):
 			return False
 
 
-def relay(options, worker, client):
-	"""Connect the two process streams; return 0 only if both processes succeed."""
+def relay(options, worker, client, prompts=None, live=False):
+	"""Connect the two process streams; return 0 only if both processes succeed.
+
+	Session requests travel on a separate pipe.
+	"""
 
 	# Only the operator invokes this program. No text, token ids or activations
 	# are arguments; the actual binary protocol travels via the socketpair.
@@ -344,17 +370,51 @@ def relay(options, worker, client):
 		ssh.extend(["-o", "GlobalKnownHostsFile=/run/spearka/known_hosts"])
 	ssh.extend([options.host, shlex.join(worker)])
 	left, right = socket.socketpair()
+	control_left = control_right = None
 	remote = local = None
 	try:
 		check_owner(options)
 		if options.mode == "generate":
-			local = subprocess.Popen(client, stdin=left, stdout=left)
+			if live:
+				# The harness owns the write end; the client reads the dedicated pipe.
+				control_right = os.dup(sys.stdin.fileno())
+				client = [*client, "--session-control", str(control_right), "--session-live"]
+			elif prompts is not None:
+				# The control pipe is separate: the client reads the
+				# requests there, and the SNBK stream stays for frames.
+				# Each request has a private marker committed last.
+				control_right, control_left = os.pipe2(os.O_CLOEXEC)
+				client = [*client, "--session-control", str(control_right)]
+			local = subprocess.Popen(client, stdin=left, stdout=left,
+						 pass_fds=(control_right,)
+						 if control_right is not None else ())
 			left.close()
+			if control_right is not None:
+				os.close(control_right)
+				control_right = None
 			if not client_ready(options, right, local):
 				return wait_owned(options, local, timeout=15) or 1
 			check_owner(options)
 			remote = subprocess.Popen(ssh, stdin=right, stdout=right)
 			right.close()
+			if control_left is not None:
+				os.set_blocking(control_left, False)
+				for prompt in prompts:
+					data = memoryview(struct.pack(">I", len(prompt)) + prompt)
+					while data:
+						check_owner(options)
+						if local.poll() is not None:
+							return local.returncode or 1
+						if not select.select([], [control_left], [], 0.25)[1]:
+							continue
+						try:
+							data = data[os.write(control_left, data):]
+						except BlockingIOError:
+							continue
+						except BrokenPipeError:
+							return wait_owned(options, local) or 1
+				os.close(control_left)
+				control_left = None
 		else:
 			remote = subprocess.Popen(ssh, stdin=right, stdout=right)
 			right.close()
@@ -367,6 +427,9 @@ def relay(options, worker, client):
 	finally:
 		left.close()
 		right.close()
+		for descriptor in (control_left, control_right):
+			if descriptor is not None:
+				os.close(descriptor)
 		for child in (local, remote):
 			if child is not None and child.poll() is None:
 				child.terminate()
@@ -444,6 +507,65 @@ def relay_and_publish(options, worker, client, outputs):
 		return status
 
 
+def run_session(options, worker, client):
+	"""Run one persistent generation session over the SNBK pair.
+
+	The client keeps the worker state between the requests: the SNBK stream stays
+	open, and the requests travel on a separate pipe as length-prefixed texts, one per line of
+	the request file. The session ends at the end of that file, or at the first
+	request that diverges from the kept state; the client then closes the stream.
+	"""
+	worker.extend(("--blocks", str(options.blocks), "--context", str(options.context)))
+	client.extend(("--sampling", options.sampling,
+		       "--max-new-tokens", str(options.max_new_tokens),
+		       "--context", str(options.context),
+		       "--client-package", options.client_package,
+		       "--head-package", options.head_package, *head_backend(options),
+		       "--session", options.session))
+	if options.progress_file is not None:
+		client.extend(("--session-progress", options.progress_file))
+	if options.prefill_batch is not None:
+		worker.extend(("--protocol", "4"))
+		client.extend(("--prefill-batch", str(options.prefill_batch)))
+	if options.parse_special:
+		client.append("--parse-special")
+	if options.chat:
+		client.append("--chat")
+	if options.temperature is not None:
+		client.extend(("--temperature", str(options.temperature)))
+	if options.seed is not None:
+		client.extend(("--seed", str(options.seed)))
+	if options.memory_limit is not None:
+		worker.extend(("--memory-limit", str(options.memory_limit)))
+	for path in options.packages:
+		client.extend(("--hc-package", path))
+	if options.ple_package is not None:
+		client.extend(("--ple-package", options.ple_package))
+	for path in options.shard:
+		worker.extend(("--shard", path))
+
+	if options.session_requests == "-":
+		return relay(options, worker, client, live=True)
+
+	with open(options.session_requests, "rb") as requests:
+		prompts = [line for line in requests.read().split(b"\n") if line]
+	if not prompts:
+		print("SNR: the session request file holds no prompt", file=sys.stderr)
+		return 2
+
+	for prompt in prompts:
+		if len(prompt) > 65536 or b"\0" in prompt:
+			print("SNR: invalid session request length or NUL", file=sys.stderr)
+			return 2
+		try:
+			prompt.decode("utf-8")
+		except UnicodeDecodeError:
+			print("SNR: session request is not UTF-8", file=sys.stderr)
+			return 2
+
+	return relay(options, worker, client, prompts=prompts)
+
+
 def run_snbk(options):
 	"""Run the block client or the generation client with the block worker."""
 	worker = [options.worker, *worker_backend(options)]
@@ -451,6 +573,8 @@ def run_snbk(options):
 		worker.extend(("--threads", str(options.worker_threads)))
 	client = [options.client, "--stdio", "--worker-backend", options.backend]
 	if options.mode == "generate":
+		if options.session is not None:
+			return run_session(options, worker, client)
 		outputs = generation_outputs(options)
 		worker.extend(("--blocks", str(options.blocks), "--context", str(options.context)))
 		client.extend(("--prompt-file", options.prompt_file, "--sampling", options.sampling,

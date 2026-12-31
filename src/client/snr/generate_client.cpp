@@ -13,9 +13,16 @@
 #include <common/snr/generation.h>
 #include <common/snr/ffn.h>
 #include <common/sp_app.h>
+#include <common/sp_fs.h>
 
+#include <sys/stat.h>
+#include <cerrno>
+#include <fcntl.h>
+#include <poll.h>
 #include <unistd.h>
 #include <cinttypes>
+#include <cstdio>
+#include <cstring>
 #include <optional>
 #include <string>
 #include <vector>
@@ -39,10 +46,28 @@ struct ClientOptions {
 	const char *head_backend = NULL;
 	const char *head_device = NULL;
 	const char *head_memory_limit = NULL;
+	const char *session = NULL;	/* Private session directory, with --session. */
+	bool session_live = false; /* Frames carry a per-request reply cap. */
+	int session_control = -1;	/* The descriptor of the requests, with --session. */
+	const char *session_progress = NULL; /* One liveness byte per selected token. */
 	head::Placement placement;
 	unsigned batch = 1;
 	bool stdio = false;
 	bool chat = false;		/* The prompt file is a conversation, not a raw text. */
+};
+
+/** @brief One request of a session: the result and what the session file holds. */
+
+struct SessionResult {
+	std::vector<int32_t> tokens;	/* Prompt then selected tokens, including EOG. */
+	std::vector<float> last_logits;
+	size_t reused = 0;
+	size_t evaluated = 0;
+	double prefill_ms = 0;
+	double decode_ms = 0;
+	size_t prompt = 0;		/* Tokens of the prompt only. */
+	std::string text;
+	generation::Stop stop = generation::Stop::NONE;
 };
 
 /** @brief The split model. Its state is here and on the worker, for one sequence. */
@@ -242,6 +267,304 @@ int SplitEngine::piece(int32_t token, std::string *text) const
 	return vocabulary.piece(token, text);
 }
 
+/**
+ * @brief Reads one request from the control pipe: a 32-bit length, then that many bytes.
+ *
+ * The pipe carries the text of the prompt only, never a token ID. The end of the stream ends
+ * the session; so does a zero length.
+ *
+ * @return 1 with the text, 0 at the end of the session, -1 with pending error.
+ * @exception ValueError if the length is invalid or the request is truncated.
+ */
+
+static int session_request_text(int control, std::string *text, uint32_t *cap = nullptr)
+{
+	uint8_t length[4];
+	size_t have = 0;
+
+	text->clear();
+	while (have < sizeof(length)) {
+		const ssize_t got = read(control, length + have, sizeof(length) - have);
+
+		if (got == 0)
+			return have ? SP_RAISE_INT(&ValueError, "truncated session request") : 0;
+		if (got < 0) {
+			if (errno == EINTR)
+				continue;
+			return SP_RAISE_INT(&OSError, "could not read session request");
+		}
+		have += static_cast<size_t>(got);
+	}
+
+	const uint32_t size = (static_cast<uint32_t>(length[0]) << 24) |
+			      (static_cast<uint32_t>(length[1]) << 16) |
+			      (static_cast<uint32_t>(length[2]) << 8) | length[3];
+
+	if (!size)
+		return 0;
+	if (size > generation::max_prompt_bytes)
+		return SP_RAISE_INT(&ValueError, "the session request is 1 to %zu bytes",
+				    generation::max_prompt_bytes);
+
+	if (cap) {
+		have = 0;
+		while (have < sizeof(length)) {
+			const ssize_t got = read(control, length + have, sizeof(length) - have);
+
+			if (got < 0 && errno == EINTR)
+				continue;
+			if (got <= 0)
+				return SP_RAISE_INT(&ValueError, "truncated request cap");
+			have += static_cast<size_t>(got);
+		}
+		*cap = (static_cast<uint32_t>(length[0]) << 24) |
+		       (static_cast<uint32_t>(length[1]) << 16) |
+		       (static_cast<uint32_t>(length[2]) << 8) | length[3];
+	}
+
+	text->resize(size);
+	have = 0;
+	while (have < text->size()) {
+		const ssize_t got = read(control, &(*text)[have], text->size() - have);
+
+		if (got == 0)
+			return SP_RAISE_INT(&ValueError, "truncated session request");
+		if (got < 0) {
+			if (errno == EINTR)
+				continue;
+			return -1;
+		}
+		have += static_cast<size_t>(got);
+	}
+
+	return 1;
+}
+
+/**
+ * @brief Reads the prompt of a session: the prompt file, or the first request of the pipe.
+ * @return 0, or -1 with pending error. The errors never quote the text.
+ */
+
+static int session_prompt(const ClientOptions &opts, int control, std::string *prompt,
+			  uint32_t *cap)
+{
+	if (opts.run.prompt)
+		return generation::read_prompt(opts.run.prompt, prompt);
+
+	const int got = session_request_text(control, prompt, opts.session_live ? cap : nullptr);
+
+	if (got < 0)
+		return -1;
+	if (!got)
+		return SP_RAISE_INT(&ValueError, "the session has no prompt");
+
+	return 0;
+}
+
+/**
+ * @brief Writes the text and the token file of one request, as new private files.
+ *
+ * The files are request-N/text and request-N/tokens in the session directory; the directory
+ * must exist and hold nothing of the same name. A file is complete only after the request
+ * succeeded, so a failed request leaves no output. The private marker is committed last,
+ * only after all other files are complete.
+ *
+ * @param result     The request: its tokens, its text and its stop reason.
+ * @param directory  The session directory.
+ * @param number     The request number, from 1.
+ * @return 0, or -1 with pending error.
+ */
+
+static int session_publish(const SessionResult &result, const char *directory, unsigned number)
+{
+	const char *name = sp_path_join(directory, sp_fmt("request-%u", number), NULL);
+	const char *text_path = NULL, *tokens_path = NULL, *logits_path = NULL, *marker_path = NULL;
+	std::string lines;
+	int rc = -1;
+
+	if (!name || mkdir(name, 0700) < 0)
+		goto out;
+	text_path = sp_path_join(name, "text", NULL);
+	tokens_path = sp_path_join(name, "tokens", NULL);
+	logits_path = sp_path_join(name, "last-logits.f32", NULL);
+	marker_path = sp_path_join(name, ".complete", NULL);
+	for (size_t i = 0; i < result.tokens.size(); i++)
+		lines += (i < result.prompt ? "prompt " : "generated ") +
+			 std::to_string(result.tokens[i]) + "\n";
+	lines += "stop ";
+	lines += result.stop == generation::Stop::EOG ? "eog" :
+		 result.stop == generation::Stop::MAX_TOKENS ? "max_tokens" :
+		 result.stop == generation::Stop::CONTEXT ? "context" : "none";
+	lines += "\n";
+
+	/* Write all data files first, then the marker last to signal completion. */
+
+	if (!text_path || !tokens_path || !logits_path || !marker_path ||
+	    sp_fs_write_file(text_path, result.text.data(), result.text.size(),
+			     O_WRONLY | O_CREAT | O_EXCL, 0600) < 0 ||
+	    sp_fs_write_file(tokens_path, lines.data(), lines.size(),
+			     O_WRONLY | O_CREAT | O_EXCL, 0600) < 0 ||
+	    sp_fs_write_file(logits_path, reinterpret_cast<const char *>(result.last_logits.data()),
+			     result.last_logits.size() * sizeof(float), O_WRONLY | O_CREAT | O_EXCL, 0600) < 0)
+		goto out;
+
+	/* Commit the private marker last - its presence signals complete request. */
+
+	if (sp_fs_write_file(marker_path, "", 0, O_WRONLY | O_CREAT | O_EXCL, 0600) < 0)
+		goto out;
+
+	rc = 0;
+out:
+	/* The names come from the collected heap: no free() here. */
+
+	return rc;
+}
+
+/**
+ * @brief Runs one request of a session on the kept state, and appends it to the history.
+ *
+ * The worker keeps its state between the requests: only the positions that the kept history
+ * does not cover are evaluated, at their exact positions. A prompt that does not extend the
+ * kept history with a suffix cannot run, and ends the session: the worker state is
+ * append-only, and a new session must start.
+ *
+ * @param engine   The engine, already connected, with the state of the session.
+ * @param opts     The options whose sampling and context apply.
+ * @param prompt   The text of the request; it is tokenized here, and never sent.
+ * @param kept     Receives the tokens evaluated so far, prompt and selections, from 0.
+ * @param result   Receives the tokens, the text and the stop reason of the request.
+ * @return 0, or -1 with pending error.
+ */
+
+static int session_request(SplitEngine *engine, const ClientOptions &opts,
+			   const std::string &prompt, std::vector<int32_t> *kept,
+			   SessionResult *result, int progress, uint32_t cap)
+{
+	std::vector<int32_t> fresh;
+	generation::ResumeResult resumed;
+
+	if (engine->tokenize(prompt, opts.run.parse_special, &fresh) < 0 || fresh.empty())
+		return -1;
+	generation::Options run = opts.run;
+	run.max_new_tokens = cap;
+	if (generation::resume(run, engine, *kept, fresh, &resumed, progress) < 0)
+		return -1;
+	if (!resumed.resumed) {
+		SP_RAISE_INT(&ValueError, "the session prompt must extend the kept state with a new "
+			     "token: start a new session");
+		return -2; /* Exact prefix divergence, before changing the worker state. */
+	}
+
+	result->prompt = fresh.size();
+	result->tokens = fresh;
+	for (int32_t token : resumed.chosen) {
+		std::string piece;
+
+		if (!engine->is_eog(token) && engine->piece(token, &piece) < 0)
+			return -1;
+		result->text += piece;
+		result->tokens.push_back(token);
+	}
+	result->stop = resumed.stop;
+	result->reused = resumed.shared;
+	result->evaluated = resumed.evaluated;
+	result->prefill_ms = resumed.prefill_ms;
+	result->decode_ms = resumed.decode_ms;
+	result->last_logits.swap(resumed.last_logits);
+	kept->assign(result->tokens.begin(), result->tokens.begin() + resumed.evaluated);
+
+	return 0;
+}
+
+/**
+ * @brief Serves one session: the first prompt, then the control pipe, until its end.
+ *
+ * The SNBK stream stays open between the requests, so the worker keeps the weights, the
+ * attention caches and the recurrent state. The session ends at the first request that cannot
+ * run on the kept state, or at the end of the control pipe; the stream is then closed and the
+ * worker releases its state. No token ID and no text goes to the worker.
+ *
+ * Each request writes its text and its tokens as new private files in the session directory,
+ * as request-N/text and request-N/tokens, next to a liveness byte per selected token.
+ * A per-request cap is enforced: if one request exceeds the maximum new tokens, the session
+ * ends and the request does not complete.
+ *
+ * @param opts      The options; the session directory holds the outputs.
+ * @param engine    The engine, already created and connected.
+ * @param control   The pipe of the requests, or -1 when only the prompt file applies.
+ * @param progress  The liveness file descriptor, or -1.
+ * @return 0, or -1 with pending error.
+ */
+
+static int client_session(const ClientOptions &opts, SplitEngine *engine, int control,
+			  int progress)
+{
+	std::vector<int32_t> kept;
+	std::string prompt;
+	unsigned number = 0;
+	int rc = -1;
+	uint32_t max_tokens = opts.run.max_new_tokens;
+
+	/* The session keeps its state: the hello opens it, and only the end closes it. */
+
+	if (engine->begin() < 0)
+		return -1;
+	if (sp_fs_makedirs(opts.session, 0700, false) < 0)
+		goto out;
+	if (session_prompt(opts, control, &prompt, &max_tokens) < 0)
+		goto out;
+
+	for (;;) {
+		SessionResult result = {};
+		int status;
+
+		if (number) {
+			const int got = session_request_text(control, &prompt, opts.session_live ? &max_tokens : nullptr);
+
+			if (got <= 0) {
+				rc = got;
+				goto out;
+			}
+		}
+		if (!max_tokens || max_tokens > opts.run.max_new_tokens) {
+			SP_RAISE_INT(&ValueError, "invalid request reply cap");
+			goto out;
+		}
+		status = session_request(engine, opts, prompt, &kept, &result, progress, max_tokens);
+		if (status < 0) {
+			if (status == -2 && opts.session_live) {
+				const char *reset = sp_path_join(opts.session,
+								 sp_fmt("request-%u.reset", number + 1), NULL);
+				if (reset)
+					sp_fs_write_file(reset, "", 0, O_WRONLY | O_CREAT | O_EXCL, 0600);
+			}
+			goto out;
+		}
+
+		number++;
+		if (session_publish(result, opts.session, number) < 0)
+			goto out;
+		fprintf(stderr, "SNR session request=%u prompt_tokens=%zu generated_tokens=%zu "
+			"reused=%zu new_prefill=%zu evaluated=%zu prefill_ms=%.6g decode_ms=%.6g "
+			"stop=%s\n", number, result.prompt, result.tokens.size() - result.prompt,
+			result.reused, result.prompt - result.reused, result.evaluated,
+			result.prefill_ms, result.decode_ms,
+			result.stop == generation::Stop::EOG ? "eog" :
+			result.stop == generation::Stop::MAX_TOKENS ? "max_tokens" :
+			result.stop == generation::Stop::CONTEXT ? "context" : "none");
+	}
+
+out:
+	/* The session ends: the stream closes, and the worker releases its state. */
+
+	if (engine->end() < 0 && rc >= 0)
+		return -1;
+	if (!rc)
+		engine->report();
+
+	return rc;
+}
+
 /** @brief Parses the arguments. @exception ValueError on invalid options. */
 
 static int client_options(int argc, char **argv, ClientOptions *opts)
@@ -278,6 +601,41 @@ static int client_options(int argc, char **argv, ClientOptions *opts)
 			continue;
 		}
 
+		if (!strcmp(argv[i], "--session")) {
+			if (opts->session || i + 1 >= argc)
+				return SP_RAISE_INT(&ValueError, "--session takes one directory");
+			opts->session = argv[i + 1];
+			i += 2;
+			continue;
+		}
+
+		if (!strcmp(argv[i], "--session-live")) {
+			opts->session_live = true;
+			i++;
+			continue;
+		}
+
+		if (!strcmp(argv[i], "--session-control")) {
+			unsigned fd = 0;
+
+			if (opts->session_control >= 0 || i + 1 >= argc ||
+			    ffn::FfnProtocol::number(argv[i + 1], 3, 1023, &fd) < 0)
+				return SP_RAISE_INT(&ValueError,
+						    "--session-control takes a descriptor of 3 to 1023");
+			opts->session_control = static_cast<int>(fd);
+			i += 2;
+			continue;
+		}
+
+		if (!strcmp(argv[i], "--session-progress")) {
+			if (opts->session_progress || i + 1 >= argc)
+				return SP_RAISE_INT(&ValueError,
+						    "--session-progress takes one file");
+			opts->session_progress = argv[i + 1];
+			i += 2;
+			continue;
+		}
+
 		if (!strcmp(argv[i], "--hc-package"))
 			value = &opts->packages.hc.emplace_back(nullptr);
 		else if (!strcmp(argv[i], "--ple-package"))
@@ -311,10 +669,22 @@ static int client_options(int argc, char **argv, ClientOptions *opts)
 				    "one --hc-package for each block are required");
 	if (opts->chat && opts->run.parse_special)
 		return SP_RAISE_INT(&ValueError, "--chat and --parse-special are incompatible");
+	if (opts->session && (opts->run.text || opts->run.tokens || opts->run.logits ||
+	    opts->run.progress || opts->run.prefill_progress))
+		return SP_RAISE_INT(&ValueError, "--session writes its own outputs; give no --output-*");
+	if (opts->session_live && (!opts->session || opts->run.prompt))
+		return SP_RAISE_INT(&ValueError, "--session-live requires session control, no prompt file");
+	if (opts->session_control >= 0 && !opts->session)
+		return SP_RAISE_INT(&ValueError, "--session-control needs --session");
+	if (opts->session_progress && !opts->session)
+		return SP_RAISE_INT(&ValueError, "--session-progress needs --session");
 	if (opts->placement.parse(opts->head_backend, opts->head_device, opts->head_memory_limit) < 0)
 		return -1;
 
-	return opts->run.check();
+	if (opts->session && opts->session_control < 0)
+		return SP_RAISE_INT(&ValueError, "--session needs a control descriptor");
+
+	return opts->run.check(opts->session != NULL);
 }
 
 /** @brief Loads the packages, then generates. @return 0, or -1 with pending error and no output. */
@@ -322,7 +692,7 @@ static int client_options(int argc, char **argv, ClientOptions *opts)
 static int client_run(const ClientOptions &opts, SplitEngine *engine)
 {
 	generation::Report report;
-	int out;
+	int out, control = -1, progress = -1;
 
 	/* Before any library can print there. */
 
@@ -331,6 +701,23 @@ static int client_run(const ClientOptions &opts, SplitEngine *engine)
 		return -1;
 
 	engine->connect(STDIN_FILENO, out);
+
+	if (opts.session) {
+		int rc;
+
+		control = opts.session_control;
+		if (opts.session_progress &&
+		    (progress = open(opts.session_progress, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC,
+				     0600)) < 0)
+			return -1;
+
+		rc = client_session(opts, engine, control, progress);
+		if (progress >= 0)
+			close(progress);
+
+		return rc;
+	}
+
 	if (generation::generate(opts.run, engine, &report) < 0)
 		return -1;
 
@@ -358,7 +745,12 @@ SP_PROGRAM int main(int argc, char **argv)
 		       "    [--head-backend cpu|cuda [--head-device N] [--head-memory-limit MIB]] %s\n"
 		       "--chat: the prompt file is a JSON conversation, for the chat template of the model\n"
 		       "--worker-backend: the client stops if the worker runs on another one (default: cpu)\n"
-		       "--head-backend cuda: the output projection runs on a local device (default: cpu)\n",
+		       "--head-backend cuda: the output projection runs on a local device (default: cpu)\n"
+		       "--session DIR: keep the worker state between requests; DIR holds the outputs\n"
+		       "    of each request, as request-N/text and request-N/tokens\n"
+		       "--session-control 3: the requests of the session come from fd 3, one length\n"
+		       "    prefixed text per request; its end ends the session\n"
+		       "--session-progress FILE: one liveness byte per selected token of the session\n",
 		       snr::generation::usage);
 		return 0;
 	}

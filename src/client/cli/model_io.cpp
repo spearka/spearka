@@ -20,7 +20,6 @@
 #include <client/completion/verdict.h>
 #include <client/models/model_backend.h>
 #include <client/models/openai_client.h>
-#include <client/models/snr_backend.h>
 #include <client/state/session_replay.h>
 
 #define C_ACCENT TERMINAL_UI_C_ACCENT
@@ -53,64 +52,37 @@ static const char *tool_guide;
 int model_io_model_provider_from_argv(const Strv *argv, const char **provider,
 				      const char **model)
 {
-	const char *chosen = NULL;
-	const char *named = NULL;
-	bool server = false;
-	bool stated;
+	const char *chosen = sp_strip(sp_env_get("SPEARKA_CHAT_PROVIDER", ""));
 	size_t index = 0;
 
 	while (argv && index < argv->len) {
 		const char *arg = argv->items[index];
 
 		if (sp_streq(arg, "--provider") && index + 1 < argv->len) {
-			chosen = argv->items[index + 1];
-			index++;
+			chosen = argv->items[++index];
 		} else if (sp_startswith(arg, "--provider=")) {
 			chosen = arg + strlen("--provider=");
-		} else if (sp_streq(arg, "--model") && index + 1 < argv->len) {
-			named = argv->items[index + 1];
-			index++;
-		} else if (sp_startswith(arg, "--model=")) {
-			named = arg + strlen("--model=");
-		} else if (sp_streq(arg, "--local") || sp_streq(arg, "--remote") ||
+		} else if (sp_streq(arg, "--model") || sp_startswith(arg, "--model=") ||
+			   sp_streq(arg, "--local") || sp_streq(arg, "--remote") ||
 			   sp_streq(arg, "--pod") || sp_streq(arg, "--reds")) {
-			server = true;
+			return SP_RAISE_INT(&ModelBackendConfigurationError,
+					    "SPEARKA uses native SNR inference; server and model selection are obsolete");
 		}
 
 		index++;
 	}
 
-	/* Without the launcher, which consumes these flags, they still mean a server. */
+	/* The legacy SNR spelling is accepted during launcher migration only.
+	 * It cannot select anything: SNR is the only inference mechanism. */
 
-	if (!chosen && server)
-		chosen = "openai-compatible";
-
-	if (!chosen) {
-		chosen = sp_strip(sp_env_get("SPEARKA_CHAT_PROVIDER", ""));
-
-		if (!sp_empty(chosen) && !named)
-			named = sp_env_get("SPEARKA_CHAT_MODEL", NULL);
-
-		if (sp_empty(named))
-			named = NULL;
-
-		stated = !sp_empty(chosen);
-	} else {
-		stated = true;
-	}
-
-	if (!stated)
-		chosen = SNR_BACKEND_PROVIDER;
-
-	if (!sp_streq(chosen, "openai-compatible") && !sp_streq(chosen, "anthropic") &&
-	    !sp_streq(chosen, SNR_BACKEND_PROVIDER))
+	if (!sp_empty(chosen) && !sp_streq(chosen, SNR_BACKEND_PROVIDER))
 		return SP_RAISE_INT(&ModelBackendConfigurationError,
-				    "--provider must be openai-compatible, anthropic or snr");
+				    "SPEARKA uses native SNR inference; other providers are not supported");
 
-	*provider = chosen;
-	*model = named;
+	*provider = SNR_BACKEND_PROVIDER;
+	*model = NULL;
 
-	return stated ? 1 : 0;
+	return 0;
 }
 
 /**
@@ -216,18 +188,10 @@ int model_io_offer_anthropic_login(void)
 ModelBackend *model_io_create_model_backend(const Strv *argv,
 						    const char **provider)
 {
-	struct openai_compatible_backend_opts openai_opts = { 0 };
-	struct anthropic_backend_opts anthropic_opts = { 0 };
-	OpenaiCompatibleBackend *compatible;
-	struct openai_client_opts client_opts = { 0 };
-	AnthropicBackend *anthropic;
-	OpenaiClient *client;
+	ModelBackend *native;
 	const char *model;
-	int stated;
 
-	stated = model_io_model_provider_from_argv(argv, provider, &model);
-
-	if (stated < 0)
+	if (model_io_model_provider_from_argv(argv, provider, &model) < 0)
 		return NULL;
 
 	/*
@@ -267,67 +231,16 @@ ModelBackend *model_io_create_model_backend(const Strv *argv,
 		return backend;
 	}
 
-	if (sp_streq(*provider, "anthropic")) {
-		if (model_io_offer_anthropic_login() < 0)
-			return NULL;
+	/* Native inference only; an error is not grounds for another provider. */
 
-		anthropic_opts.model = !sp_empty(model) ? model : "claude-sonnet-5";
-		anthropic = AnthropicBackend::create(NULL, &anthropic_opts);
+	native = ModelBackend::create();
 
-		if (!anthropic)
-			return NULL;
-
-		return session_replay_wrap(anthropic, false);
-	}
-
-	/* No server is contacted here, nor used instead when SNR cannot run. */
-
-	if (sp_streq(*provider, SNR_BACKEND_PROVIDER)) {
-		SnrBackend *snr;
-
-		/*
-		 * An endpoint alone used to select the server. Neither ignoring it
-		 * nor obeying it would tell the operator which model answers.
-		 */
-
-		if (!stated && !sp_empty(sp_strip(sp_env_get("SPEARKA_API_BASE", ""))))
-			return static_cast<ModelBackend *>(sp_raise(
-				&ModelBackendConfigurationError,
-				"SPEARKA_API_BASE (--api-base) names an inference server, but the "
-				"default provider is snr: add --provider openai-compatible to use "
-				"the server, or --provider snr to ignore it"));
-
-		if (model)
-			return static_cast<ModelBackend *>(sp_raise(
-				&ModelBackendConfigurationError,
-				"--model does not apply to --provider snr: its packages are the model"));
-
-		snr = SnrBackend::create();
-
-		if (!snr)
-			return NULL;
-
-		/* Set here: a recording hides the backend behind its own. */
-
-		snr->chat = true;
-
-		return session_replay_wrap(snr, false);
-	}
-
-	client_opts.base_url = chat_settings_llama_server_url();
-	client_opts.api_key = "not-needed";
-	client = OpenaiClient::create(&client_opts);
-
-	if (!client)
+	if (!native)
 		return NULL;
 
-	openai_opts.model = model;
-	compatible = OpenaiCompatibleBackend::create(client, &openai_opts);
+	native->chat = true;
 
-	if (!compatible)
-		return NULL;
-
-	return session_replay_wrap(compatible, false);
+	return session_replay_wrap(native, false);
 }
 
 /**

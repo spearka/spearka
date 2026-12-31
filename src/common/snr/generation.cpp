@@ -81,13 +81,13 @@ int Options::parse(int argc, char **argv, int index)
 	return 0;
 }
 
-int Options::check(void) const
+int Options::check(bool session) const
 {
 	struct stat st;
 	double temp;
 	int64_t number;
 
-	if (!prompt || !sampling || !max_new_tokens || !context)
+	if ((!session && !prompt) || !sampling || !max_new_tokens || !context)
 		return SP_RAISE_INT(&ValueError, "--prompt-file, --sampling, --max-new-tokens and --context "
 				    "are required");
 	if (strcmp(sampling, "greedy") && strcmp(sampling, "harness"))
@@ -100,7 +100,7 @@ int Options::check(void) const
 		return SP_RAISE_INT(&ValueError, "harness sampling needs a temperature from 0 to 2");
 	if (seed && (!sp_parse_int(seed, &number) || number < 0 || number > UINT32_MAX))
 		return SP_RAISE_INT(&ValueError, "seed must be an unsigned 32-bit integer");
-	if (!text && !tokens && !logits)
+	if (!session && !text && !tokens && !logits)
 		return SP_RAISE_INT(&ValueError, "give at least one output file");
 
 	/* Early refusal only: link() is what prevents overwriting. */
@@ -296,7 +296,7 @@ static int generation_publish(Outputs *out)
  * @exception OSError if the file cannot be read.
  */
 
-static int generation_prompt(const char *path, std::string *text)
+int read_prompt(const char *path, std::string *text)
 {
 	const int64_t size = sp_fs_getsize(path);
 	const char *content;
@@ -477,7 +477,7 @@ static int generation_run(const Options &opts, Engine *engine, Report *report, O
 		}
 	}
 
-	if (generation_prompt(opts.prompt, &prompt) < 0 ||
+	if (read_prompt(opts.prompt, &prompt) < 0 ||
 	    engine->tokenize(prompt, opts.parse_special, &tokens) < 0)
 		return -1;
 	if (tokens.empty() || tokens.size() > opts.context)
@@ -575,6 +575,123 @@ static int generation_run(const Options &opts, Engine *engine, Report *report, O
 		return -1;
 
 	return generation_publish(out);
+}
+
+size_t common_prefix(const std::vector<int32_t> &kept, const std::vector<int32_t> &fresh)
+{
+	size_t i = 0;
+
+	while (i < kept.size() && i < fresh.size() && kept[i] == fresh[i])
+		i++;
+
+	return i;
+}
+
+int resume(const Options &opts, Engine *engine, const std::vector<int32_t> &kept,
+           const std::vector<int32_t> &fresh, ResumeResult *result, int progress)
+{
+	std::vector<int32_t> history = fresh;
+	std::vector<std::vector<float>> rows;
+	double temperature = 0.0;
+	int64_t seed = 0;
+	std::mt19937 random;
+	const bool sampled = !strcmp(opts.sampling, "harness");
+	const double start = generation_now();
+	double decoding = start;
+	size_t position = kept.size();
+
+	*result = {};
+	result->shared = common_prefix(kept, fresh);
+
+	/* Only the positions actually evaluated may be reused. The final selection
+	 * of the previous request has not been decoded. No rewind is performed. */
+
+	if (result->shared != kept.size() || fresh.size() <= kept.size())
+		return 0;
+	if (!opts.context || !opts.max_new_tokens || fresh.size() > opts.context)
+		return SP_RAISE_INT(&ValueError, "the prompt has %zu tokens, the context allows 1 to %u",
+				    fresh.size(), opts.context);
+
+	if (sampled) {
+		sp_parse_float(opts.temperature, &temperature);
+		if (opts.seed) {
+			sp_parse_int(opts.seed, &seed);
+			random.seed(static_cast<uint32_t>(seed));
+		} else if (temperature > 0.0) {
+			try {
+				random.seed(std::random_device{}());
+			} catch (const std::exception &) {
+				return SP_RAISE_INT(&OSError, "could not seed local sampling");
+			}
+		}
+	}
+
+	while (result->stop == Stop::NONE) {
+		const bool prefill = position < fresh.size();
+		const size_t count = prefill ? std::min(static_cast<size_t>(engine->prefill_batch()),
+						       fresh.size() - position) : 1;
+		const bool last = !prefill || position + count == fresh.size();
+		int32_t next;
+
+		if (!count || position >= opts.context || count > opts.context - position ||
+		    position + count > history.size())
+			return SP_RAISE_INT(&ValueError, "invalid resumed position");
+
+		if (prefill) {
+			const std::vector<int32_t> batch(history.begin() + position,
+							history.begin() + position + count);
+
+			if (engine->prefill(batch, static_cast<uint32_t>(position), false, last, &rows) < 0)
+				return -1;
+		} else {
+			rows.assign(1, {});
+
+			if (engine->step(history[position], static_cast<uint32_t>(position), &rows[0]) < 0)
+				return -1;
+		}
+
+		if (rows.size() != count)
+			return SP_RAISE_INT(&ValueError, "wrong number of prefill results");
+
+		position += count;
+		result->evaluated = position;
+
+		if (progress >= 0 && sp_fd_write_all(progress, std::string(count, '.').data(), count) < 0)
+			return -1;
+		if (!last)
+			continue;
+
+		if (rows.back().empty())
+			return SP_RAISE_INT(&ValueError, "no logits for the next token");
+		if (position == fresh.size())
+			decoding = generation_now();
+
+		if (sampled) {
+			const double uniform = (static_cast<double>(random()) + 0.5) / 4294967296.0;
+
+			if (harness_sample(rows.back(), history, temperature, uniform, &next) < 0)
+				return -1;
+		} else if (greedy(rows.back(), &next) < 0) {
+			return -1;
+		}
+
+		result->last_logits.swap(rows.back());
+		history.push_back(next);
+		result->chosen.push_back(next);
+
+		if (engine->is_eog(next))
+			result->stop = Stop::EOG;
+		else if (result->chosen.size() == opts.max_new_tokens)
+			result->stop = Stop::MAX_TOKENS;
+		else if (position == opts.context)
+			result->stop = Stop::CONTEXT;
+	}
+
+	result->resumed = true;
+	result->prefill_ms = decoding - start;
+	result->decode_ms = generation_now() - decoding;
+
+	return 0;
 }
 
 int generate(const Options &opts, Engine *engine, Report *report)

@@ -21,6 +21,7 @@ import struct
 import subprocess
 import sys
 import tempfile
+import time
 
 import block_integration as block
 from block_integration import (ATTENTION, F32, HELLO, HIDDEN, HOST, INT32, MAGIC, MOE,
@@ -172,9 +173,14 @@ class Worker:
 				  for h, value in enumerate(self.streams)]
 		return WIRE_ROW.pack(*result)
 
-	def serve(self, peer):
-		"""Answer on the only connection until the client ends it, or until the fault."""
+	def serve(self, peer, extra=(), control=None):
+		"""Answer on the only connection until the client ends it, or until the fault.
+
+		With extra prompts and a control pipe, the session mode: the remaining prompts
+		go there, one length prefix at a time, and the pipe then ends.
+		"""
 		header = block.HEADERS[PREFIX_VERSION]
+		pending = list(extra)
 		while True:
 			data = block.receive(peer, header.size, allow_eof=True)
 			if data is None:
@@ -193,6 +199,10 @@ class Worker:
 				result = struct.pack(">f", math.nan) + result[4:]
 			peer.sendall(header.pack(MAGIC, PREFIX_VERSION, operation | RESPONSE, len(result),
 						 self.requests, layer, position) + result)
+			if control is not None and pending:
+				# The client reads the next prompt only after this token.
+				prompt = pending.pop(0)
+				os.write(control, struct.pack(">I", len(prompt)) + prompt)
 
 
 class BatchWorker(Worker):
@@ -694,6 +704,138 @@ class Checker:
 			"existing output: the directory changed")
 		os.unlink(self.outputs["text"])
 
+	def run_session(self, worker, prompts, directory, extra=()):
+		"""Run the client in session mode with a mock worker; return its status and stderr.
+
+		The prompts travel on the control pipe as the transport sends them: the first
+		before the client starts, the others once it is ready, then the end of the pipe.
+		"""
+		ours, theirs = socket.socketpair()
+		control_read, control_write = os.pipe2(os.O_CLOEXEC)
+		options = [self.client, "--stdio", *self.model_options(), "--sampling", "greedy",
+			   "--context", "16", "--max-new-tokens", "3", "--session", directory,
+			   "--session-control", str(control_read), *extra]
+		status = None
+		process = None
+		with ours, theirs, tempfile.TemporaryFile() as errors:
+			try:
+				# As the transport: the first prompt goes before the client starts, the
+				# others right after, all buffered in the pipe, then the write end
+				# closes. The read end stays open in the client for the whole session.
+				os.write(control_write, struct.pack(">I", len(prompts[0])) + prompts[0])
+				process = subprocess.Popen(options, stdin=theirs, stdout=theirs,
+							  stderr=errors, pass_fds=(control_read,))
+				for prompt in prompts[1:]:
+					os.write(control_write, struct.pack(">I", len(prompt)) + prompt)
+				os.close(control_write)
+				control_write = -1
+				os.close(control_read)
+				control_read = -1
+				theirs.close()
+				ours.settimeout(TIMEOUT)
+				worker.serve(ours)
+				ours.close()
+				status = process.wait(timeout=TIMEOUT)
+			finally:
+				for descriptor in (control_write, control_read):
+					if descriptor is not None and descriptor >= 0:
+						os.close(descriptor)
+				if process is not None and process.poll() is None:
+					process.kill()
+					process.wait()
+			errors.seek(0)
+			return status if status is not None else -1, errors.read().decode("utf-8", "replace")
+
+	def check_live_session(self):
+		"""Requests arrive after the previous result; caps apply before decode, divergence is typed."""
+		directory = os.path.join(self.directory, "live")
+		plan = [*PREFILL, [3], IGNORED, [5], [6]]
+		command = [sys.executable, os.path.abspath(__file__), "--fake-ssh", self.log,
+			   "0", json.dumps(plan)]
+		path = os.path.join(self.bin, "ssh")
+		with open(path, "w", encoding="utf-8") as file:
+			file.write(f'#!/bin/sh\nexec {shlex.join(command)} "$@"\n')
+		os.chmod(path, 0o700)
+		args = [sys.executable, self.wrapper, "--host", HOST, "--worker", WORKER,
+			"--shard", SHARD, "--client", self.client, "--mode", "generate",
+			*self.model_options(), "--context", "16", "--sampling", "greedy",
+			"--max-new-tokens", "3", "--session", directory, "--session-requests", "-"]
+		env = {**os.environ, "PATH": self.bin + os.pathsep + os.environ.get("PATH", os.defpath)}
+		with tempfile.TemporaryFile() as errors:
+			process = subprocess.Popen(args, stdin=subprocess.PIPE, stdout=subprocess.DEVNULL,
+						   stderr=errors, env=env)
+
+			def request(prompt, cap, marker):
+				process.stdin.write(struct.pack(">II", len(prompt), cap) + prompt)
+				process.stdin.flush()
+				deadline = time.monotonic() + TIMEOUT
+				while not os.path.exists(os.path.join(directory, marker)):
+					if process.poll() is not None or time.monotonic() >= deadline:
+						errors.seek(0)
+						raise ValueError("live session did not publish " + marker + ": " +
+								 errors.read().decode("utf-8", "replace"))
+					time.sleep(0.02)
+
+			try:
+				request(PROMPT, 1, "request-1/.complete")
+				require(process.poll() is None, "live worker exited after first request")
+				require(open(os.path.join(directory, "request-1", "text"), "rb").read() == b"d",
+					"first reply cap was not applied")
+				request(b"abcade", 2, "request-2/.complete")
+				require(process.poll() is None, "live worker exited after second request")
+				require(open(os.path.join(directory, "request-2", "text"), "rb").read() == b"fg",
+					"suffix or second reply cap was incorrect")
+				request(b"abba", 1, "request-3.reset")
+				process.stdin.close()
+				require(process.wait(timeout=TIMEOUT) != 0, "divergence must refuse the request")
+				require(not os.path.exists(os.path.join(directory, "request-3")),
+					"divergence published output")
+			finally:
+				if process.poll() is None:
+					process.kill()
+					process.wait()
+			errors.seek(0)
+			report = errors.read().decode("utf-8", "replace")
+			require("reused=4 new_prefill=2 evaluated=7" in report, f"wrong reuse report: {report}")
+
+	def check_session(self):
+		"""Two inferences, exact evaluated prefix, suffix only, and divergence."""
+		directory = os.path.join(self.directory, "session")
+		plan = [*PREFILL, [3], [4], [5], IGNORED, [7], [8], [EOS]]
+		worker = Worker(plan, 16)
+		second = b"abcadefg"
+		second_tokens = [0, 1, 2, 0, 3, 4, 5, 6]
+		status, errors = self.run_session(worker, [PROMPT, second], directory)
+		require(status == 0, f"session: {status}: {errors}")
+		require(worker.tokens == [*second_tokens, 7, 8],
+			f"session: wrong decoded tokens: {worker.tokens}")
+		require(worker.requests == 1 + 2 * BLOCKS * 10,
+			f"session: {worker.requests} requests")
+		for number, text, prompt, chosen, stop in (
+				(1, "def", PROMPT_TOKENS, [3, 4, 5], "max_tokens"),
+				(2, "hi", second_tokens, [7, 8, EOS], "eog")):
+			place = os.path.join(directory, f"request-{number}")
+			require(open(os.path.join(place, "text"), "rb").read().decode() == text,
+				f"session request {number}: wrong text")
+			require(open(os.path.join(place, "tokens"), "rb").read().decode() ==
+				"".join(f"prompt {token}\n" for token in prompt) +
+				"".join(f"generated {token}\n" for token in chosen) +
+				f"stop {stop}\n", f"session request {number}: wrong tokens")
+			require(os.path.getsize(os.path.join(place, "last-logits.f32")) ==
+				4 * len(VOCABULARY), "wrong final logits")
+		require("reused=0 new_prefill=4 evaluated=6" in errors and
+			"reused=6 new_prefill=2 evaluated=10" in errors, f"wrong report: {errors}")
+
+		directory = os.path.join(self.directory, "session-diverged")
+		worker = Worker([*PREFILL, [3], [4], [5]], 16)
+		status, errors = self.run_session(worker, [PROMPT, b"abba"], directory)
+		require(status == 1 and "must extend the kept state" in errors,
+			f"diverged session: {status}: {errors}")
+		require(worker.tokens == [*PROMPT_TOKENS, 3, 4],
+			f"diverged session: wrong decoded tokens: {worker.tokens}")
+		require(sorted(os.listdir(directory)) == ["request-1"],
+			f"diverged session: wrong files: {os.listdir(directory)}")
+
 	def compare(self, name, wanted, *arguments):
 		"""Run the comparator and check its exit status."""
 		result = subprocess.run([sys.executable, self.comparator, *arguments],
@@ -756,7 +898,7 @@ def main():
 			checker = Checker(*sys.argv[1:], directory)
 			for check in (checker.check_generation, checker.check_batch, checker.check_faults,
 				      checker.check_refusals, checker.check_backends, checker.check_wrapper,
-				      checker.check_comparator):
+				      checker.check_session, checker.check_live_session, checker.check_comparator):
 				check()
 				print(f"{check.__name__}: ok", flush=True)
 	except (OSError, ValueError, subprocess.SubprocessError) as error:

@@ -295,15 +295,6 @@ ConversationMessage *ConversationMessage::of(const char *role, const char *autho
  * @exception AttributeError when the backend has no complete_messages entry.
  */
 
-RawTurn *ModelBackend::complete_messages(const sp_val *messages, const sp_val *tools,
-						     int64_t max_tokens,
-						     model_backend_token_fn on_token,
-						     void *on_token_ctx, model_backend_stop_fn stop,
-						     void *stop_ctx)
-{
-	return static_cast<RawTurn*>(sp_raise(&AttributeError, "'%s' object has no attribute 'complete_messages'",
-			sp_or(this->kind(), "model_backend")));
-}
 
 /**
  * @brief The name of the model the backend serves.
@@ -311,10 +302,6 @@ RawTurn *ModelBackend::complete_messages(const sp_val *messages, const sp_val *t
  * @return The name, or NULL when the provider could not be asked.
  */
 
-const char *ModelBackend::discover_model_name()
-{
-	return NULL;
-}
 
 /**
  * @brief Reads an attribute of the backend, such as "model" or "max_tokens".
@@ -323,10 +310,6 @@ const char *ModelBackend::discover_model_name()
  * @return NULL: the backend exposes no attribute unless it says otherwise.
  */
 
-sp_val *ModelBackend::attr(const char *name)
-{
-	return NULL;
-}
 
 /**
  * @brief Reads an attribute of the backend by name, absent ones as None.
@@ -2617,8 +2600,3 @@ const char *AnthropicBackend::kind() const
  *
  * @return NULL: a backend states none unless it says otherwise.
  */
-
-const char *ModelBackend::kind() const
-{
-	return NULL;
-}

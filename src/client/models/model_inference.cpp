@@ -1,11 +1,11 @@
 /* SPDX-License-Identifier: Apache-2.0 */
 /* Copyright (c) 2026 REDS Institute (HEIG-VD), Author: daniel.rossier@heig-vd.ch */
 /*
- * SNR model backend: runs one split generation per call, through the SSH
+ * Native model inference: runs split generation through the SSH
  * transport, and reads its text from a private file.
  */
 
-#include <client/models/snr_backend.h>
+#include <client/models/model_backend.h>
 
 #include <cerrno>
 #include <cmath>
@@ -85,7 +85,7 @@ static int required(const char *name, const char **value)
 
 	if (sp_empty(*value))
 		return SP_RAISE_INT(&ModelBackendConfigurationError,
-				    "--provider snr needs %s", name);
+				    "SNR needs %s", name);
 
 	return 0;
 }
@@ -416,16 +416,16 @@ static int add_sampling(Strv *command)
 	return 0;
 }
 
-SnrBackend *SnrBackend::create()
+ModelBackend *ModelBackend::create()
 {
-	SnrBackend *backend = new SnrBackend();
+	ModelBackend *backend = new ModelBackend();
 	const char *python = sp_fs_which("python3", NULL);
 	const char *transport;
 	int64_t seconds;
 
 	if (sp_empty(python))
-		return static_cast<SnrBackend *>(sp_raise(&ModelBackendConfigurationError,
-							  "--provider snr needs python3"));
+		return static_cast<ModelBackend *>(sp_raise(&ModelBackendConfigurationError,
+							  "SNR needs python3"));
 
 	transport = sp_strip(sp_env_get("SPEARKA_SNR_TRANSPORT", ""));
 
@@ -724,7 +724,7 @@ static const Strv *run_transport(const Strv *argv, double timeout,
  * @exception KeyboardInterrupt, OSError.
  */
 
-static int generate_in(const SnrBackend *backend, const char *directory,
+static int generate_in(const ModelBackend *backend, const char *directory,
 		       const struct snr_request *request, struct snr_result *result)
 {
 	const char *prompt_path = sp_path_join(directory, "prompt", NULL);
@@ -782,7 +782,7 @@ static int generate_in(const SnrBackend *backend, const char *directory,
  * @exception KeyboardInterrupt, OSError, and what on_token raises.
  */
 
-static int generate(const SnrBackend *backend, const struct snr_request *request,
+static int generate(const ModelBackend *backend, const struct snr_request *request,
 		    struct snr_result *result)
 {
 	size_t size = strlen(request->prompt);
@@ -815,8 +815,10 @@ static int generate(const SnrBackend *backend, const struct snr_request *request
 	return status;
 }
 
-const char *SnrBackend::discover_model_name()
+const char *ModelBackend::discover_model_name()
 {
+	if (!command)
+		return NULL;
 	return SNR_BACKEND_PROVIDER;
 }
 
@@ -1029,7 +1031,7 @@ static const char *conversation_prompt(const char *system, const Vec *conversati
 	return NULL;
 }
 
-ModelTurn *SnrBackend::complete(const char *system, const Vec *conversation, const Vec *tools,
+ModelTurn *ModelBackend::complete(const char *system, const Vec *conversation, const Vec *tools,
 				bool use_tools, model_backend_token_fn on_token, void *on_token_ctx)
 {
 	struct snr_request request = { 0 };
@@ -1103,11 +1105,13 @@ static const char *messages_prompt(const sp_val *messages, const sp_val *tools, 
 	return NULL;
 }
 
-RawTurn *SnrBackend::complete_messages(const sp_val *messages, const sp_val *tools,
+RawTurn *ModelBackend::complete_messages(const sp_val *messages, const sp_val *tools,
 				       int64_t max_tokens, model_backend_token_fn on_token,
 				       void *on_token_ctx, model_backend_stop_fn stop,
 				       void *stop_ctx)
 {
+	if (!command)
+		return static_cast<RawTurn *>(sp_raise(&AttributeError, "model inference is not configured"));
 	struct snr_request request = { 0 };
 	struct snr_result result = { 0 };
 	sp_val *calls;
@@ -1147,8 +1151,10 @@ RawTurn *SnrBackend::complete_messages(const sp_val *messages, const sp_val *too
 			       NULL, NULL);
 }
 
-sp_val *SnrBackend::attr(const char *name)
+sp_val *ModelBackend::attr(const char *name)
 {
+	if (!command)
+		return NULL;
 	if (sp_streq(name, "model"))
 		return spv_str(SNR_BACKEND_PROVIDER);
 
@@ -1175,7 +1181,9 @@ sp_val *SnrBackend::attr(const char *name)
 	return NULL;
 }
 
-const char *SnrBackend::kind() const
+const char *ModelBackend::kind() const
 {
-	return "snr_backend";
+	if (!command)
+		return NULL;
+	return "snr";
 }

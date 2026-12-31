@@ -18,7 +18,6 @@
 
 #include <client/cli/model_io.h>
 #include <client/models/model_backend.h>
-#include <client/models/snr_backend.h>
 #include <client/state/session_replay.h>
 
 #define REPLACEMENT 0xfffd
@@ -26,7 +25,7 @@
 /** One conversation. */
 
 struct snr_chat {
-	SnrBackend *backend;
+	ModelBackend *backend;
 	const char *system; /**< "" for none; kept by /reset. */
 	Vec *history;       /**< Of ConversationMessage *: answered turns only. */
 };
@@ -187,17 +186,17 @@ static int parse_arguments(int argc, char **argv, const char **path)
  * @exception ModelBackendConfigurationError when the configuration is incomplete.
  */
 
-static SnrBackend *create_backend(void)
+static ModelBackend *create_backend(void)
 {
 	const char *provider;
 	ModelBackend *backend;
-	SnrBackend *snr;
+	ModelBackend *snr;
 
 	/* A replay would answer without SNR, and a recording would copy the text. */
 
 	if (!sp_empty(sp_strip(sp_env_get(SESSION_REPLAY_REPLAY_ENV, ""))) ||
 	    !sp_empty(sp_strip(sp_env_get(SESSION_REPLAY_RECORD_ENV, ""))))
-		return static_cast<SnrBackend *>(sp_raise(&RuntimeError, "unset %s and %s: this chat "
+		return static_cast<ModelBackend *>(sp_raise(&RuntimeError, "unset %s and %s: this chat "
 							  "neither replays nor records a turn",
 							  SESSION_REPLAY_REPLAY_ENV,
 							  SESSION_REPLAY_RECORD_ENV));
@@ -208,10 +207,10 @@ static SnrBackend *create_backend(void)
 	if (!backend)
 		return NULL;
 
-	if (!sp_streq(backend->kind(), "snr_backend"))
-		return static_cast<SnrBackend *>(sp_raise(&RuntimeError, "the selected backend is not SNR"));
+	if (!sp_streq(backend->kind(), "snr"))
+		return static_cast<ModelBackend *>(sp_raise(&RuntimeError, "the selected backend is not SNR"));
 
-	snr = static_cast<SnrBackend *>(backend);
+	snr = static_cast<ModelBackend *>(backend);
 	snr->chat = true;
 
 	return snr;

@@ -23,7 +23,6 @@
 #include <client/cli/snr_chat.h>
 #include <client/cli/snr_turn.h>
 #include <client/models/model_backend.h>
-#include <client/models/snr_backend.h>
 #include <client/spearka-chat/chat.h>
 #include <client/state/state_paths.h>
 
@@ -213,7 +212,7 @@ static ModelBackend *selected_raw(void)
 	ModelBackend *backend = selected();
 
 	if (backend)
-		static_cast<SnrBackend *>(backend)->chat = false;
+		static_cast<ModelBackend *>(backend)->chat = false;
 
 	return backend;
 }
@@ -316,7 +315,7 @@ static void test_selection(void)
 	ModelBackend *backend;
 
 	configure();
-	expect_kind(Strv::of("--provider", "snr", NULL), "snr_backend");
+	expect_kind(Strv::of("--provider", "snr", NULL), "snr");
 	expect_kind(Strv::of("--provider", "openai-compatible", NULL), "openai_compatible_backend");
 	expect_kind(Strv::of("--local", NULL), "openai_compatible_backend");
 
@@ -333,7 +332,7 @@ static void test_selection(void)
 	sp_env_unset("SPEARKA_CHAT_PROVIDER");
 
 	sp_env_unset("SPEARKA_API_BASE");
-	expect_kind(Strv::create(), "snr_backend");
+	expect_kind(Strv::create(), "snr");
 
 	/* An incomplete configuration is an error: no server is used instead. */
 
@@ -1449,12 +1448,12 @@ static void test_chat_backend(void)
 	sp_val *user = spv_dict_of("role", spv_str("user"), "content", spv_str("question"), NULL);
 	sp_val *parts = spv_dict_of("role", spv_str("user"), "content", spv_list(), NULL);
 	Vec *conversation = Vec::create();
-	SnrBackend *backend;
+	ModelBackend *backend;
 	RawTurn *turn;
 
 	configure();
 	unlink(in_root("client.args"));
-	backend = static_cast<SnrBackend *>(selected());
+	backend = static_cast<ModelBackend *>(selected());
 	SP_EXPECT(backend != NULL);
 
 	if (!backend)
