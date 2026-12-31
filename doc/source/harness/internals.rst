@@ -71,13 +71,13 @@ host the card that trains is the card that serves.
 Model capability boundary
 =========================
 
-``ModelBackend.complete`` is the intentionally small required protocol.
+``ModelInference.complete`` is the intentionally small required protocol.
 Canonical ``ModelTurn`` carries stop reason and optional usage, while context
 and output limits are explicit ``AgentContext`` configuration.  Cancellation
-is checked immediately before and after calls for every backend.  There is no
-mandatory capability object: the adapters cannot truthfully promise
+is checked immediately before and after calls for each native inference call.  There is no
+mandatory capability object: the runtime cannot universally promise
 transport-level cancellation or exact token counting, and making those flags
-mandatory would couple the runtime to provider behavior.  An adapter may
+mandatory would couple the runtime to transport behavior.  The runtime may
 expose optional native capabilities without changing the canonical turn
 contract.
 

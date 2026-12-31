@@ -174,9 +174,9 @@ What SPEARKA does
     own Chrome — tabs, bookmarks, downloads, site settings — every action but
     a read confirmed in ``--ask``.
 
-**Multiple model backends**
-    Any OpenAI-compatible endpoint, local or remote, and the Anthropic API
-    for the general and normative paths.
+**Native SNR inference**
+    One distributed inference mechanism shared by the coding, general and
+    normative paths, with persistent Transformer state per live session.
 
 **Controlled execution**
     Everything the model proposes is classified, authorized and audited

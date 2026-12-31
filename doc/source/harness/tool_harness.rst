@@ -25,7 +25,7 @@ The registry serves two vocabularies, and a turn sees exactly one of them:
 
 **The coding core's filesystem, terminal and native Web tools** (:doc:`/reasoning/implementation`) — on every
 request with no standard engaged, and in the implementation pass of a
-:term:`MIXED` request (it needs an OpenAI-compatible endpoint). The core reaches
+:term:`MIXED` request, using the same native SNR inference. The core reaches
 the :term:`harness` through :term:`SpearkaHost` (``control_plane.cpp``), which
 calls the same router authorization, workspace resolution, :term:`target
 policy`, command policy and command runner described below. External capabilities and

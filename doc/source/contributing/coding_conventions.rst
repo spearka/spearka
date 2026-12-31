@@ -186,7 +186,7 @@ static factories and error and memory conventions.
   its own is a class; a record of plain fields stays a ``struct``.
 - A family of implementations is an abstract base with pure virtual methods
   and classes deriving from it, each method marked ``override``
-  (``ModelBackend``, ``SessionStore``, ``TraceRecorder``, ``Host``,
+  (``ModelInference``, ``SessionStore``, ``TraceRecorder``, ``Host``,
   ``CapabilityProvider``, ``RuntimeObserver``).  An operation an
   implementation may leave out is a virtual with the default behaviour, not
   a pointer tested for ``NULL``.  ``dynamic_cast`` replaces a kind field.

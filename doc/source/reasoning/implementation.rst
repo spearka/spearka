@@ -101,8 +101,8 @@ reply cannot consume the turn.
 
 .. note::
 
-   The coding core runs on either backend. Its history is in the
-   OpenAI-compatible format; the Anthropic backend sends it natively.
+   The coding core uses ModelInference. Its typed history is rendered by
+   the local SNR chat template, with tool calls preserved in canonical form.
 
 The coding core's request is built from the workspace's own context
 (:ref:`projects`) — its rules, project metadata, skills and active

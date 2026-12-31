@@ -189,10 +189,10 @@ A standalone tool-calling loop with six filesystem/terminal tools and the native
 evidence` computed from the record of what the calls did, never from the
 model's account of it (:doc:`/reasoning/evidence`); the checks that may verify
 it are the project's declared and probed commands (:doc:`/using/projects`). The
-:term:`coding core` needs an OpenAI-compatible endpoint; the provider-neutral normative runtime also supports the Anthropic backend. See :doc:`/reasoning/implementation`.
+:term:`coding core` and normative runtime both use native SNR through ModelInference. See :doc:`/reasoning/implementation`.
 
 **The normative runtime** — requests in a session where a standard is engaged.
-The provider-neutral ``AgentRuntime`` loop with the standard's tools, provision
+The ``AgentRuntime`` loop with the standard's tools, provision
 records and the answer guards. It answers normative questions, and holds a
 change asked for in such a session that is not :term:`MIXED` to a five-stage workflow.
 See :doc:`/reasoning/standards` and :doc:`/reasoning/workflow`.
