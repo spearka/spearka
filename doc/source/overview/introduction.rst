@@ -100,11 +100,11 @@ can be kept (:doc:`/overview/architecture`):
 The parts
 =========
 
-**A served model.**
-   Any OpenAI-compatible endpoint — ``llama-server`` from ``llama.cpp-next``
-   on ``127.0.0.1:8080`` by default — or the Anthropic API.  The coding core
-   needs the OpenAI-compatible interface; the Anthropic backend serves the
-   general and normative paths only.  See :doc:`/model/backends`.
+**A native model runtime.**
+   SNR is the only inference mechanism of SPEARKA. Tokenization, embeddings
+   and sampling stay local; the persistent SSH worker computes the Transformer
+   attention and experts. Claude and other applications can run independently
+   from the container shell. See :doc:`/model/backends`.
 
 **A retrieval corpus.**
    A vector store indexed from the source trees SPEARKA is expected to reason

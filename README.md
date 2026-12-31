@@ -75,7 +75,7 @@ your own standards — build it from the checkout. It is written in C++20; `make
 is a thin front end to CMake:
 
 ```sh
-client/deploy/install.sh         # system packages, the build, llama-server, the embedding model
+client/deploy/install.sh         # system packages, native SNR and RAG, the embedding model
 make                             # or just the build: bin/spearka-chat, spearka-network-watch, spearka-tools, spearka-embed-server
 make test                        # every test program, through ctest
 ```

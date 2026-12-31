@@ -4,7 +4,7 @@
 Inside the model
 ================
 
-What ``llama-server`` computes between a question and its answer, from a token
+What the distributed native SNR runtime computes between a question and its answer, from a token
 down to one stored weight.  SPEARKA does not take part in it: it only exchanges
 text with the server.  The figures are those of the served model,
 Qwen4-35B-A3B, read from its GGUF file; the order of the operations is the one

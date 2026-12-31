@@ -108,27 +108,28 @@ container that stands for one — runs ``spearka-chat`` and everything that
 touches a tree or keeps state: the control plane, the coding core and the
 normative runtime, the shell commands, builds and tests; native Web tools use the controller network, the
 project trees, the retrieval index and the state directory.  The inference
-host holds the GPU and runs only the ``server/`` component: ``llama-server``
-behind the ``spearka-inference`` unit, serving the model on ``:8010``, the
-embedding worker that indexing calls over SSH, and fine-tuning.
+host runs the native SNR block worker and optional embedding worker.
+The client holds the tokenizer, token embeddings, PLE, hyper-connections
+and output head. The worker retains the linear recurrent states and full
+attention KV caches for the lifetime of a session.
 
-Two things cross between them.  Every model call goes through an SSH tunnel
-that ``spearka-chat --reds`` opens from ``127.0.0.1:8082`` to the host's
-``:8010``; the prompt carries what the tools read, so that is what the host
-sees.  Indexing sends document chunks to the embedding worker and gets vectors
-back; a query is embedded on the operator machine and never leaves it.
+SNR transports activations over a persistent authenticated SSH channel,
+rather than sending prompt text or token IDs. Activations are not
+cryptographic protection and may reveal information; trust the worker host.
+Remote corpus indexing, when explicitly configured, sends document chunks
+to the separate embedding worker and returns vectors. Local query embedding
+does not require remote retrieval inference.
 
 .. figure:: /img/SPEARKA-Deployment.svg
    :width: 100%
-   :alt: The operator machine runs spearka-chat, its commands, the project trees,
-         retrieval and state; the inference host runs llama-server, the
-         embedding worker and fine-tuning; a tunnel carries chat completions
-         and an SSH call carries document chunks to embed
+   :alt: The operator runs spearka-chat, commands, retrieval and state;
+         the remote SNR worker retains per-session Transformer state;
+         only activations cross the inference channel.
 
    Where each part runs, and what crosses between the two machines.
 
-Setting up the host is :doc:`/model/inference_host`; the ports and the other
-endpoints the client can use instead are in :ref:`backend_ports`.
+Setting up the host is :doc:`/model/inference_host`.
+The independent Claude CLI may be started directly from the container shell.
 
 What a turn is told about its workspace — rules, skills, :term:`workspace knowledge`,
 project metadata — and the external capabilities it may reach are selected by
