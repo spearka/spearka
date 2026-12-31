@@ -18,9 +18,9 @@ ARG BASE_IMAGE=scratch
 FROM ${BASE_IMAGE}
 
 ARG APP=/opt/spearka/client
-# The parent must be the harness runtime: its llama-server serves the index's
+# The parent must be the harness runtime: its native embedding encoder serves the index's
 # embedder.
-RUN test -x /opt/spearka/llama/llama-server
+RUN test -x /opt/spearka/snr/bin/spearka-embed-native
 
 # The project's knowledge layer, staged alone: a file of the same name
 # replaces the base's, the others add up.

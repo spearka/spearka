@@ -3,7 +3,7 @@
 # Copyright (c) 2026 REDS Institute (HEIG-VD), Author: daniel.rossier@heig-vd.ch
 #
 # Package the native CPU client with the exact llama revision of the image.
-# The embedding server's static build stays independent. No model is copied.
+# The native RAG encoder uses the same shared libraries. No model is copied.
 
 set -euo pipefail
 llama="${1:?pinned llama.cpp checkout}"
@@ -32,10 +32,12 @@ cmake -S "$source/src/client/snr" -B "$build" \
     -DCMAKE_BUILD_TYPE=Release -DSNR_TOKENIZER_ROOT="$root" \
     -DSNR_STANDALONE_BIN_DIR="$build/bin" \
     -DSNR_COMMON_LIBRARY="$common"
-cmake --build "$build" --target snr-generate-client -j"$jobs"
+cmake --build "$build" --target snr-generate-client spearka-embed-native -j"$jobs"
 
 install -D -m 0755 "$build/bin/snr-generate-client" \
     "$out/opt/spearka/snr/bin/snr-generate-client"
+install -D -m 0755 "$build/bin/spearka-embed-native" \
+    "$out/opt/spearka/snr/bin/spearka-embed-native"
 install -D -m 0644 "$source/src/client/snr/snr_ssh.py" \
     "$out/opt/spearka/snr/snr_ssh.py"
 mkdir -p "$out$root/build/bin"
@@ -51,3 +53,6 @@ cat "$build/ldd.log"
 for lib in llama llama-common ggml-base ggml-cpu; do
     grep -Eq "lib$lib\\.so[^ ]* => $root/build/bin/" "$build/ldd.log"
 done
+
+ldd "$out/opt/spearka/snr/bin/spearka-embed-native" > "$build/embed-ldd.log"
+! grep -q "not found" "$build/embed-ldd.log"

@@ -56,7 +56,7 @@ printf '%s\n' '  Checking corpora and indexes...' >&2
 "$BIN/spearka-chat" standard check
 
 # 2. The embedding endpoint every search goes through: the operator's
-#    SPEARKA_EMBED_URL, or the image's llama-server started on loopback.
+#    SPEARKA_EMBED_URL, or the image's native embedding encoder started on loopback.
 . /opt/spearka/embed-endpoint.sh
 
 printf '%s\n' '  Loading the chat session...' >&2

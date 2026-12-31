@@ -4,7 +4,7 @@
 #
 # The vectors of a search come from an OpenAI-compatible /v1/embeddings
 # endpoint. One named by SPEARKA_EMBED_URL is the operator's and used as it
-# is; otherwise the image's llama-server is started on loopback with the
+# is; otherwise the image's native embedding encoder is started on loopback with the
 # models baked at build time, once per container, and every later program
 # reuses it. A failure is said, not fatal: a session still opens, without
 # retrieval.

@@ -1,7 +1,7 @@
 # SPEARKA harness, self-contained enough to hand to a colleague.
 #
 # The embedder (bge-m3, 1.2 GB as GGUF) is always baked in, with the
-# llama-server that serves it. The vector index is baked in WHEN THE BUILDING
+# native embedding encoder that serves it. The vector index is baked in WHEN THE BUILDING
 # HOST HAS ONE: retrieval then works the moment the
 # container starts, with no re-indexing -- which takes hours and needs every
 # corpus tree present. The index is built on the host and is not in the
@@ -38,11 +38,11 @@ RUN cmake -S /src -B /build -DCMAKE_BUILD_TYPE=Release \
     && mkdir -p /out/opt/spearka \
     && cp -a /src/bin /out/opt/spearka/bin
 
-# llama-server, from the llama.cpp revision the runtime manifest pins. CPU
+# native embedding encoder, from the llama.cpp revision the runtime manifest pins. CPU
 # only, for any CPU of the architecture: the index ships prebuilt, so the
 # only embedding this container ever does is one query at a time.
 
-FROM ubuntu:24.04 AS llama-build
+FROM ubuntu:24.04 AS llama-source
 
 ENV DEBIAN_FRONTEND=noninteractive
 RUN apt-get update && apt-get install -y --no-install-recommends \
@@ -50,15 +50,16 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     && rm -rf /var/lib/apt/lists/*
 
 COPY --from=repo server/runtime/manifest.json /src/server/runtime/manifest.json
-COPY --from=repo server/scripts/build-llama.sh /src/server/scripts/build-llama.sh
-RUN SPEARKA_LLAMA_NATIVE=0 /src/server/scripts/build-llama.sh /llama.cpp --cpu \
-    && install -D -m 0755 /llama.cpp/build/bin/llama-server /out/opt/spearka/llama/llama-server
+RUN git init -q /llama.cpp \
+    && git -C /llama.cpp remote add origin "$(jq -er .llama_cpp.repository /src/server/runtime/manifest.json)" \
+    && git -C /llama.cpp fetch -q --depth=1 origin "$(jq -er .llama_cpp.revision /src/server/runtime/manifest.json)" \
+    && git -C /llama.cpp checkout -q --detach FETCH_HEAD
 
 # The native SNR client uses the same immutable source, but a separate
-# shared CPU build: the embedding server and its libraries are unchanged.
+# shared CPU build: the same pinned libraries also serve native embeddings.
 FROM build AS snr-build
-COPY --from=llama-build /llama.cpp /llama.cpp
-COPY --from=llama-build /src/server/runtime/manifest.json /src/server/runtime/manifest.json
+COPY --from=llama-source /llama.cpp /llama.cpp
+COPY --from=llama-source /src/server/runtime/manifest.json /src/server/runtime/manifest.json
 COPY --from=repo src/ /snr-source/src/
 COPY --from=repo docker/package-snr.sh /tmp/package-snr.sh
 RUN bash /tmp/package-snr.sh /llama.cpp /snr-source /snr-out /src/server/runtime/manifest.json
@@ -114,11 +115,10 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
 ARG APP=/opt/spearka/client
 WORKDIR $APP
 
-# llama-server and the models first: they change far less often than the
+# native embedding encoder and the models first: they change far less often than the
 # harness code, so an edit to the harness must not refetch 1.2 GB.
-COPY --from=llama-build /out/ /
 COPY --from=embed-fetch /out/ /
-ENV SPEARKA_EMBED_LLAMA_BIN=/opt/spearka/llama/llama-server
+ENV SPEARKA_EMBED_NATIVE_BIN=/opt/spearka/snr/bin/spearka-embed-native
 ENV SPEARKA_EMBED_MODELS_DIR=/opt/spearka/models
 
 # The prebuilt index, then the code: the programs, and the data files they
@@ -182,6 +182,7 @@ COPY --from=common . /opt/spearka/common/
 COPY --from=repo scripts/docker/spearka /opt/spearka/spearka
 # The embedding endpoint's launcher and the manifest naming its models.
 COPY --chmod=0755 --from=repo server/scripts/serve-embed.sh /opt/spearka/server/scripts/serve-embed.sh
+COPY --chmod=0755 --from=repo server/scripts/serve-embed-native.py /opt/spearka/server/scripts/serve-embed-native.py
 COPY --from=repo server/runtime/manifest.json /opt/spearka/server/runtime/manifest.json
 ENV SPEARKA_COMMON_STATE_DIR=/opt/spearka/common
 # The standards store stays writable, so that a standard ingested in the

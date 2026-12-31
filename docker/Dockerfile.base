@@ -16,9 +16,9 @@ ARG RUNTIME_IMAGE=scratch
 FROM ${RUNTIME_IMAGE}
 
 ARG APP=/opt/spearka/client
-# The parent must be the harness runtime: its llama-server serves the index's
+# The parent must be the harness runtime: its native embedding encoder serves the index's
 # embedder.
-RUN test -x /opt/spearka/llama/llama-server
+RUN test -x /opt/spearka/snr/bin/spearka-embed-native
 
 # The prebuilt index, cut to the commons corpora. The store opens its sqlite
 # files read-write even to query, so it must be writable by whichever uid runs.
