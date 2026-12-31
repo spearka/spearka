@@ -8,7 +8,7 @@
 <text x="40" y="72" font-family="DejaVu Sans, Arial, sans-serif" font-size="15" font-weight="400" fill="#536579" text-anchor="start">ARCHITECTURE-01: SPEARKA Client in the operator container, SPEARKA Server on the inference host</text>
 <rect x="26" y="100" width="1228" height="1234" rx="14" fill="none" stroke="#B7C3CF" stroke-width="2" stroke-dasharray="10 6"/>
 <text x="42" y="130" font-family="DejaVu Sans, Arial, sans-serif" font-size="18" font-weight="700" fill="#16395C" text-anchor="start">SPEARKA Client - operator container</text>
-<text x="42" y="1320" font-family="DejaVu Sans, Arial, sans-serif" font-size="13" font-weight="400" fill="#536579" text-anchor="start">spearka -&gt; container shell -&gt; spearka-chat inside the container</text>
+<text x="42" y="1320" font-family="DejaVu Sans, Arial, sans-serif" font-size="13" font-weight="400" fill="#536579" text-anchor="start">spearka -&gt; container shell -&gt; spearka-chat or independent Claude CLI</text>
 <text x="42" y="1302" font-family="DejaVu Sans, Arial, sans-serif" font-size="13" font-weight="400" fill="#536579" text-anchor="start">General Implementation Path: classification -&gt; coding core -&gt; SpearkaHost</text>
 <rect x="40" y="150" width="250" height="96" rx="9" fill="#F2F4F6" stroke="#8A97A5" stroke-width="1.5" stroke-dasharray="6 4"/>
 <rect x="41" y="158" width="4" height="80" rx="2" fill="#8A97A5"/>
@@ -77,8 +77,8 @@
 <text x="634" y="627" font-family="DejaVu Sans, Arial, sans-serif" font-size="13" font-weight="400" fill="#24364A" text-anchor="start">budgets; cancellation</text>
 <rect x="910" y="582" width="250" height="96" rx="9" fill="#F0EAF8" stroke="#8063AA" stroke-width="1.5"/>
 <rect x="911" y="590" width="4" height="80" rx="2" fill="#8063AA"/>
-<text x="924" y="606" font-family="DejaVu Sans, Arial, sans-serif" font-size="16" font-weight="700" fill="#4D346D" text-anchor="start">Model Backend</text>
-<text x="924" y="627" font-family="DejaVu Sans, Arial, sans-serif" font-size="13" font-weight="400" fill="#24364A" text-anchor="start">model_backend.cpp</text>
+<text x="924" y="606" font-family="DejaVu Sans, Arial, sans-serif" font-size="16" font-weight="700" fill="#4D346D" text-anchor="start">ModelInference</text>
+<text x="924" y="627" font-family="DejaVu Sans, Arial, sans-serif" font-size="13" font-weight="400" fill="#24364A" text-anchor="start">model_inference.cpp</text>
 <rect x="40" y="726" width="250" height="96" rx="9" fill="#E8F4F2" stroke="#45897E" stroke-width="1.5"/>
 <rect x="41" y="734" width="4" height="80" rx="2" fill="#45897E"/>
 <text x="54" y="750" font-family="DejaVu Sans, Arial, sans-serif" font-size="16" font-weight="700" fill="#1C5B52" text-anchor="start">Retrieval / RAG</text>
@@ -148,12 +148,11 @@
 <text x="634" y="1220" font-family="DejaVu Sans, Arial, sans-serif" font-size="13" font-weight="400" fill="#24364A" text-anchor="start">beside the launcher</text>
 <rect x="1306" y="100" width="358" height="514" rx="14" fill="none" stroke="#B7C3CF" stroke-width="2" stroke-dasharray="10 6"/>
 <text x="1322" y="130" font-family="DejaVu Sans, Arial, sans-serif" font-size="18" font-weight="700" fill="#16395C" text-anchor="start">SPEARKA Server - inference host</text>
-<text x="1322" y="600" font-family="DejaVu Sans, Arial, sans-serif" font-size="13" font-weight="400" fill="#536579" text-anchor="start">llama-server on :8010; embedding over SSH</text>
+<text x="1322" y="600" font-family="DejaVu Sans, Arial, sans-serif" font-size="13" font-weight="400" fill="#536579" text-anchor="start">SNR worker; embedding over SSH</text>
 <rect x="1320" y="150" width="250" height="96" rx="9" fill="#F0EAF8" stroke="#8063AA" stroke-width="1.5"/>
 <rect x="1321" y="158" width="4" height="80" rx="2" fill="#8063AA"/>
-<text x="1334" y="174" font-family="DejaVu Sans, Arial, sans-serif" font-size="16" font-weight="700" fill="#4D346D" text-anchor="start">Inference Service</text>
-<text x="1334" y="195" font-family="DejaVu Sans, Arial, sans-serif" font-size="13" font-weight="400" fill="#24364A" text-anchor="start">llama-server;</text>
-<text x="1334" y="212" font-family="DejaVu Sans, Arial, sans-serif" font-size="13" font-weight="400" fill="#24364A" text-anchor="start">spearka-inference</text>
+<text x="1334" y="174" font-family="DejaVu Sans, Arial, sans-serif" font-size="16" font-weight="700" fill="#4D346D" text-anchor="start">SNR Worker</text>
+<text x="1334" y="195" font-family="DejaVu Sans, Arial, sans-serif" font-size="13" font-weight="400" fill="#24364A" text-anchor="start">40 blocks; persistent state</text>
 <rect x="1320" y="294" width="250" height="96" rx="9" fill="#F0EAF8" stroke="#8063AA" stroke-width="1.5"/>
 <rect x="1321" y="302" width="4" height="80" rx="2" fill="#8063AA"/>
 <text x="1334" y="318" font-family="DejaVu Sans, Arial, sans-serif" font-size="16" font-weight="700" fill="#4D346D" text-anchor="start">Embedding Server</text>
@@ -168,8 +167,8 @@
 <text x="1334" y="667" font-family="DejaVu Sans, Arial, sans-serif" font-size="13" font-weight="400" fill="#24364A" text-anchor="start">MCP bridge client</text>
 <rect x="1320" y="766" width="250" height="96" rx="9" fill="#F2F4F6" stroke="#8A97A5" stroke-width="1.5" stroke-dasharray="6 4"/>
 <rect x="1321" y="774" width="4" height="80" rx="2" fill="#8A97A5"/>
-<text x="1334" y="790" font-family="DejaVu Sans, Arial, sans-serif" font-size="16" font-weight="700" fill="#3D4A57" text-anchor="start">Model endpoints</text>
-<text x="1334" y="811" font-family="DejaVu Sans, Arial, sans-serif" font-size="13" font-weight="400" fill="#24364A" text-anchor="start">OpenAI-compatible</text>
+<text x="1334" y="790" font-family="DejaVu Sans, Arial, sans-serif" font-size="16" font-weight="700" fill="#3D4A57" text-anchor="start">SSH identity</text>
+<text x="1334" y="811" font-family="DejaVu Sans, Arial, sans-serif" font-size="13" font-weight="400" fill="#24364A" text-anchor="start">Operator SSH agent</text>
 <rect x="1320" y="910" width="250" height="96" rx="9" fill="#F2F4F6" stroke="#8A97A5" stroke-width="1.5" stroke-dasharray="6 4"/>
 <rect x="1321" y="918" width="4" height="80" rx="2" fill="#8A97A5"/>
 <text x="1334" y="934" font-family="DejaVu Sans, Arial, sans-serif" font-size="16" font-weight="700" fill="#3D4A57" text-anchor="start">User&#x27;s Chrome</text>
@@ -199,7 +198,7 @@
 <path d="M474.3 390.0 L725.7 1014.0" fill="none" stroke="#64788D" stroke-width="2" marker-end="url(#arrow)"/>
 <path d="M841.7 822.0 L938.3 870.0" fill="none" stroke="#64788D" stroke-width="2" marker-end="url(#arrow)"/>
 <path d="M1080.6 582.0 L1399.4 246.0" fill="none" stroke="#64788D" stroke-width="2" marker-end="url(#arrow)"/>
-<text x="1246.0" y="408.0" font-family="DejaVu Sans, Arial, sans-serif" font-size="12" font-weight="400" fill="#536579" text-anchor="start">SSH tunnel: chat completions</text>
+<text x="1246.0" y="408.0" font-family="DejaVu Sans, Arial, sans-serif" font-size="12" font-weight="400" fill="#536579" text-anchor="start">SSH: activations only</text>
 <path d="M290.0 731.8 L1320.0 384.2" fill="none" stroke="#64788D" stroke-width="2" marker-end="url(#arrow)"/>
 <text x="811.0" y="552.0" font-family="DejaVu Sans, Arial, sans-serif" font-size="12" font-weight="400" fill="#536579" text-anchor="start">SSH: document chunks to embed</text>
 <path d="M1160.0 930.2 L1320.0 945.8" fill="none" stroke="#64788D" stroke-width="2" marker-end="url(#arrow)"/>

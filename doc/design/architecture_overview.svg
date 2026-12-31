@@ -113,18 +113,18 @@
 <text x="1120" y="847" font-family="DejaVu Sans, sans-serif" font-size="17" font-weight="400" fill="#34495e" text-anchor="start">Planning and model-turn support</text>
 <rect x="1490" y="720" width="385" height="174" rx="12" fill="#f4efff" stroke="#8264bd" stroke-width="2"/>
 <rect x="1491" y="721" width="7" height="172" rx="3.5" fill="#8264bd"/>
-<text x="1510" y="751" font-family="DejaVu Sans, sans-serif" font-size="21" font-weight="700" fill="#182d42" text-anchor="start">Model Backend</text>
+<text x="1510" y="751" font-family="DejaVu Sans, sans-serif" font-size="21" font-weight="700" fill="#182d42" text-anchor="start">ModelInference</text>
 <text x="1510" y="777" font-family="DejaVu Sans Mono, monospace" font-size="18" font-weight="600" fill="#8264bd" text-anchor="start">models/</text>
-<text x="1510" y="803" font-family="DejaVu Sans, sans-serif" font-size="17" font-weight="400" fill="#34495e" text-anchor="start">Model API and thinking config</text>
-<text x="1510" y="825" font-family="DejaVu Sans, sans-serif" font-size="17" font-weight="400" fill="#34495e" text-anchor="start">OpenAI-compatible coding</text>
-<text x="1510" y="847" font-family="DejaVu Sans, sans-serif" font-size="17" font-weight="400" fill="#34495e" text-anchor="start">Provider-neutral normative</text>
+<text x="1510" y="803" font-family="DejaVu Sans, sans-serif" font-size="17" font-weight="400" fill="#34495e" text-anchor="start">Local tokenizer / output head</text>
+<text x="1510" y="825" font-family="DejaVu Sans, sans-serif" font-size="17" font-weight="400" fill="#34495e" text-anchor="start">Native SNR inference</text>
+<text x="1510" y="847" font-family="DejaVu Sans, sans-serif" font-size="17" font-weight="400" fill="#34495e" text-anchor="start">Persistent session / prefix reuse</text>
 <rect x="1960" y="240" width="285" height="145" rx="12" fill="#f4efff" stroke="#8264bd" stroke-width="2"/>
 <rect x="1961" y="241" width="7" height="143" rx="3.5" fill="#8264bd"/>
-<text x="1980" y="271" font-family="DejaVu Sans, sans-serif" font-size="20" font-weight="700" fill="#182d42" text-anchor="start">Inference Service</text>
-<text x="1980" y="297" font-family="DejaVu Sans Mono, monospace" font-size="18" font-weight="600" fill="#8264bd" text-anchor="start">server/inference/</text>
-<text x="1980" y="323" font-family="DejaVu Sans, sans-serif" font-size="17" font-weight="400" fill="#34495e" text-anchor="start">llama-server</text>
+<text x="1980" y="271" font-family="DejaVu Sans, sans-serif" font-size="20" font-weight="700" fill="#182d42" text-anchor="start">SNR Worker</text>
+<text x="1980" y="297" font-family="DejaVu Sans Mono, monospace" font-size="18" font-weight="600" fill="#8264bd" text-anchor="start">server/snr/</text>
+<text x="1980" y="323" font-family="DejaVu Sans, sans-serif" font-size="17" font-weight="400" fill="#34495e" text-anchor="start">snr-block-server</text>
 <text x="1980" y="345" font-family="DejaVu Sans, sans-serif" font-size="17" font-weight="400" fill="#34495e" text-anchor="start">Qwen4-35B-A3B</text>
-<text x="1980" y="367" font-family="DejaVu Sans, sans-serif" font-size="17" font-weight="400" fill="#34495e" text-anchor="start">Model inference only</text>
+<text x="1980" y="367" font-family="DejaVu Sans, sans-serif" font-size="17" font-weight="400" fill="#34495e" text-anchor="start">40 blocks; KV / recurrent state</text>
 <rect x="1960" y="675" width="285" height="145" rx="12" fill="#f4efff" stroke="#8264bd" stroke-width="2"/>
 <rect x="1961" y="676" width="7" height="143" rx="3.5" fill="#8264bd"/>
 <text x="1980" y="706" font-family="DejaVu Sans, sans-serif" font-size="20" font-weight="700" fill="#182d42" text-anchor="start">Embedding Worker</text>
@@ -220,7 +220,7 @@
 <text x="1350" y="673" font-family="DejaVu Sans, sans-serif" font-size="15" font-weight="600" fill="#425a70" text-anchor="middle">model calls / responses</text>
 <polyline points="1875,780 1895,780 1895,310 1960,310" fill="none" stroke="#536b81" stroke-width="2.6" stroke-linejoin="round" stroke-linecap="round" marker-end="url(#arrow)" marker-start="url(#back)"/>
 <rect x="1995.1" y="422" width="205.79999999999998" height="23" rx="4" fill="#f8fafc" stroke="none" stroke-width="0"/>
-<text x="2098" y="439" font-family="DejaVu Sans, sans-serif" font-size="17" font-weight="600" fill="#425a70" text-anchor="middle">SSH inference tunnel</text>
+<text x="2098" y="439" font-family="DejaVu Sans, sans-serif" font-size="17" font-weight="600" fill="#425a70" text-anchor="middle">SSH: activations only</text>
 <text x="2098" y="463" font-family="DejaVu Sans, sans-serif" font-size="17" font-weight="500" fill="#584383" text-anchor="middle">8082 → 8010</text>
 <polyline points="285,1015 350,1015" fill="none" stroke="#536b81" stroke-width="2.6" stroke-linejoin="round" stroke-linecap="round" marker-end="url(#arrow)"/>
 <polyline points="285,1143 350,1143" fill="none" stroke="#536b81" stroke-width="2.6" stroke-linejoin="round" stroke-linecap="round" marker-end="url(#arrow)"/>

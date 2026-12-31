@@ -55,12 +55,12 @@
 <text x="643.0" y="503" font-family="Arial, DejaVu Sans, sans-serif" font-size="14" font-weight="400" fill="#24364A" text-anchor="start">runtime/</text>
 <rect x="928.0" y="458" width="254" height="116" rx="9" fill="#F0EAF8" stroke="#8063AA" stroke-width="1.5"/>
 <rect x="929.0" y="467" width="4" height="98" rx="2" fill="#8063AA"/>
-<text x="941.0" y="480" font-family="Arial, DejaVu Sans, sans-serif" font-size="16" font-weight="700" fill="#4D346D" text-anchor="start">Model Backend</text>
+<text x="941.0" y="480" font-family="Arial, DejaVu Sans, sans-serif" font-size="16" font-weight="700" fill="#4D346D" text-anchor="start">ModelInference</text>
 <text x="941.0" y="503" font-family="Arial, DejaVu Sans, sans-serif" font-size="14" font-weight="400" fill="#24364A" text-anchor="start">models/</text>
 <rect x="1226.0" y="458" width="254" height="116" rx="9" fill="#F0EAF8" stroke="#8063AA" stroke-width="1.5"/>
 <rect x="1227.0" y="467" width="4" height="98" rx="2" fill="#8063AA"/>
-<text x="1239.0" y="480" font-family="Arial, DejaVu Sans, sans-serif" font-size="16" font-weight="700" fill="#4D346D" text-anchor="start">Inference Service</text>
-<text x="1239.0" y="503" font-family="Arial, DejaVu Sans, sans-serif" font-size="14" font-weight="400" fill="#24364A" text-anchor="start">server/inference/</text>
+<text x="1239.0" y="480" font-family="Arial, DejaVu Sans, sans-serif" font-size="16" font-weight="700" fill="#4D346D" text-anchor="start">SNR Worker</text>
+<text x="1239.0" y="503" font-family="Arial, DejaVu Sans, sans-serif" font-size="14" font-weight="400" fill="#24364A" text-anchor="start">server/snr/</text>
 <rect x="34.0" y="630" width="254" height="116" rx="9" fill="#EDF3E4" stroke="#708B45" stroke-width="1.5"/>
 <rect x="35.0" y="639" width="4" height="98" rx="2" fill="#708B45"/>
 <text x="47.0" y="652" font-family="Arial, DejaVu Sans, sans-serif" font-size="16" font-weight="700" fill="#425D25" text-anchor="start">Learning</text>

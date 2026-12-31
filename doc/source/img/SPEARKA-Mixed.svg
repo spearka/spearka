@@ -36,7 +36,7 @@
 <rect x="630.0" y="286" width="254" height="116" rx="9" fill="#EDF3E4" stroke="#708B45" stroke-width="1.5"/>
 <rect x="631.0" y="295" width="4" height="98" rx="2" fill="#708B45"/>
 <text x="643.0" y="308" font-family="Arial, DejaVu Sans, sans-serif" font-size="16" font-weight="700" fill="#425D25" text-anchor="start">Post-check</text>
-<text x="643.0" y="331" font-family="Arial, DejaVu Sans, sans-serif" font-size="14" font-weight="400" fill="#24364A" text-anchor="start">Deterministic providers; final</text>
+<text x="643.0" y="331" font-family="Arial, DejaVu Sans, sans-serif" font-size="14" font-weight="400" fill="#24364A" text-anchor="start">Deterministic evidence; final</text>
 <text x="643.0" y="349" font-family="Arial, DejaVu Sans, sans-serif" font-size="14" font-weight="400" fill="#24364A" text-anchor="start">source</text>
 <rect x="928.0" y="286" width="254" height="116" rx="9" fill="#EDF3E4" stroke="#708B45" stroke-width="1.5"/>
 <rect x="929.0" y="295" width="4" height="98" rx="2" fill="#708B45"/>

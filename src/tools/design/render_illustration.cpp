@@ -388,7 +388,7 @@ char *RenderIllustration::render(const sp_val *spec)
 
 	parts->extend(RenderIllustration::group(
 		spv_get_str(cont, "label"), M - 14, 100, cont_w + 28, cont_h,
-		Strv::of("spearka -> container shell -> spearka-chat inside the container",
+		Strv::of("spearka -> container shell -> spearka-chat or independent Claude CLI",
 			   "General Implementation Path: classification -> coding core -> SpearkaHost",
 			   NULL)));
 	if (draw_boxes(parts, boxes, spv_get(cont, "boxes"), M, 150, COLS, -1))
@@ -398,7 +398,7 @@ char *RenderIllustration::render(const sp_val *spec)
 
 	parts->extend(RenderIllustration::group(
 		spv_get_str(srv, "label"), srv_x - 14, 100, srv_w + 28, srv_h,
-		Strv::of("llama-server on :8010; embedding over SSH", NULL)));
+		Strv::of("SNR worker; embedding over SSH", NULL)));
 	if (draw_boxes(parts, boxes, spv_get(srv, "boxes"), srv_x, 150, 1, 0))
 		return NULL;
 

@@ -376,7 +376,7 @@
         <mxCell id="c" value="&lt;b&gt;src/client/normative + evidence&lt;/b&gt;&lt;br&gt;Standards; evidence; verification" vertex="1" parent="1" style="rounded=1;html=1;whiteSpace=wrap;align=left;verticalAlign=middle;spacing=10;fontSize=15;fillColor=#FFF1DF;strokeColor=#B57B35;fontColor=#70420F;">
           <mxGeometry x="630.0" y="114" width="254" height="116" as="geometry" />
         </mxCell>
-        <mxCell id="d" value="&lt;b&gt;src/client/models + retrieval&lt;/b&gt;&lt;br&gt;Inference adapters; indexing" vertex="1" parent="1" style="rounded=1;html=1;whiteSpace=wrap;align=left;verticalAlign=middle;spacing=10;fontSize=15;fillColor=#F0EAF8;strokeColor=#8063AA;fontColor=#4D346D;">
+        <mxCell id="d" value="&lt;b&gt;src/client/models + retrieval&lt;/b&gt;&lt;br&gt;SNR runtime; indexing" vertex="1" parent="1" style="rounded=1;html=1;whiteSpace=wrap;align=left;verticalAlign=middle;spacing=10;fontSize=15;fillColor=#F0EAF8;strokeColor=#8063AA;fontColor=#4D346D;">
           <mxGeometry x="928.0" y="114" width="254" height="116" as="geometry" />
         </mxCell>
         <mxCell id="e" value="&lt;b&gt;spearka-chat/ + cli/ + bridge/ + supervisor/&lt;/b&gt;&lt;br&gt;One program: chat and command groups" vertex="1" parent="1" style="rounded=1;html=1;whiteSpace=wrap;align=left;verticalAlign=middle;spacing=10;fontSize=15;fillColor=#E8F0F9;strokeColor=#4875A5;fontColor=#16395C;">
@@ -483,7 +483,7 @@
         <mxCell id="note" value="A test count or successful tool status is not proof of semantic correctness. Live A/B trials require repeated runs." vertex="1" parent="1" style="text;html=1;whiteSpace=wrap;align=left;verticalAlign=middle;fontSize=14;fontColor=#16395C;">
           <mxGeometry x="34" y="442" width="1148" height="58" as="geometry" />
         </mxCell>
-        <mxCell id="a" value="&lt;b&gt;Deterministic tests&lt;/b&gt;&lt;br&gt;Scripted backends; policy and evidence" vertex="1" parent="1" style="rounded=1;html=1;whiteSpace=wrap;align=left;verticalAlign=middle;spacing=10;fontSize=15;fillColor=#EDF3E4;strokeColor=#708B45;fontColor=#425D25;">
+        <mxCell id="a" value="&lt;b&gt;Deterministic tests&lt;/b&gt;&lt;br&gt;Scripted inference; policy and evidence" vertex="1" parent="1" style="rounded=1;html=1;whiteSpace=wrap;align=left;verticalAlign=middle;spacing=10;fontSize=15;fillColor=#EDF3E4;strokeColor=#708B45;fontColor=#425D25;">
           <mxGeometry x="34.0" y="114" width="254" height="116" as="geometry" />
         </mxCell>
         <mxCell id="b" value="&lt;b&gt;Integration checks&lt;/b&gt;&lt;br&gt;Container launch; opt-in prerequisites" vertex="1" parent="1" style="rounded=1;html=1;whiteSpace=wrap;align=left;verticalAlign=middle;spacing=10;fontSize=15;fillColor=#EDF3E4;strokeColor=#708B45;fontColor=#425D25;">
@@ -893,7 +893,7 @@
         <mxCell id="c" value="&lt;b&gt;Context selection&lt;/b&gt;&lt;br&gt;context/; cli/turn_context.cpp; RAG" vertex="1" parent="1" style="rounded=1;html=1;whiteSpace=wrap;align=left;verticalAlign=middle;spacing=10;fontSize=15;fillColor=#E8F4F2;strokeColor=#45897E;fontColor=#1C5B52;">
           <mxGeometry x="630.0" y="114" width="254" height="116" as="geometry" />
         </mxCell>
-        <mxCell id="d" value="&lt;b&gt;Model backend&lt;/b&gt;&lt;br&gt;models/; inference transport" vertex="1" parent="1" style="rounded=1;html=1;whiteSpace=wrap;align=left;verticalAlign=middle;spacing=10;fontSize=15;fillColor=#F0EAF8;strokeColor=#8063AA;fontColor=#4D346D;">
+        <mxCell id="d" value="&lt;b&gt;ModelInference&lt;/b&gt;&lt;br&gt;models/; persistent SNR session" vertex="1" parent="1" style="rounded=1;html=1;whiteSpace=wrap;align=left;verticalAlign=middle;spacing=10;fontSize=15;fillColor=#F0EAF8;strokeColor=#8063AA;fontColor=#4D346D;">
           <mxGeometry x="928.0" y="114" width="254" height="116" as="geometry" />
         </mxCell>
         <mxCell id="e" value="&lt;b&gt;Normative runtime&lt;/b&gt;&lt;br&gt;AgentRuntime; ContextEngine" vertex="1" parent="1" style="rounded=1;html=1;whiteSpace=wrap;align=left;verticalAlign=middle;spacing=10;fontSize=15;fillColor=#FFF1DF;strokeColor=#B57B35;fontColor=#70420F;">
@@ -1012,7 +1012,7 @@
         <mxCell id="b" value="&lt;b&gt;Request routing&lt;/b&gt;&lt;br&gt;TaskController + answer_scope" vertex="1" parent="1" style="rounded=1;html=1;whiteSpace=wrap;align=left;verticalAlign=middle;spacing=10;fontSize=15;fillColor=#E8F0F9;strokeColor=#4875A5;fontColor=#16395C;">
           <mxGeometry x="332.0" y="114" width="254" height="116" as="geometry" />
         </mxCell>
-        <mxCell id="c" value="&lt;b&gt;Model endpoint&lt;/b&gt;&lt;br&gt;OpenAI-compatible coding; provider-neutral normative" vertex="1" parent="1" style="rounded=1;html=1;whiteSpace=wrap;align=left;verticalAlign=middle;spacing=10;fontSize=15;fillColor=#F0EAF8;strokeColor=#8063AA;fontColor=#4D346D;">
+        <mxCell id="c" value="&lt;b&gt;Native SNR&lt;/b&gt;&lt;br&gt;Local text; persistent remote blocks" vertex="1" parent="1" style="rounded=1;html=1;whiteSpace=wrap;align=left;verticalAlign=middle;spacing=10;fontSize=15;fillColor=#F0EAF8;strokeColor=#8063AA;fontColor=#4D346D;">
           <mxGeometry x="630.0" y="114" width="254" height="116" as="geometry" />
         </mxCell>
         <mxCell id="d" value="&lt;b&gt;Outcome&lt;/b&gt;&lt;br&gt;Answer, change, verification or blocker" vertex="1" parent="1" style="rounded=1;html=1;whiteSpace=wrap;align=left;verticalAlign=middle;spacing=10;fontSize=15;fillColor=#EDF3E4;strokeColor=#708B45;fontColor=#425D25;">
@@ -1241,7 +1241,7 @@
         <mxCell id="e" value="&lt;b&gt;Incomplete coverage&lt;/b&gt;&lt;br&gt;Explicit unresolved constraints" vertex="1" parent="1" style="rounded=1;html=1;whiteSpace=wrap;align=left;verticalAlign=middle;spacing=10;fontSize=15;fillColor=#FFF1DF;strokeColor=#B57B35;fontColor=#70420F;">
           <mxGeometry x="332.0" y="286" width="254" height="116" as="geometry" />
         </mxCell>
-        <mxCell id="f" value="&lt;b&gt;Post-check&lt;/b&gt;&lt;br&gt;Deterministic providers; final source" vertex="1" parent="1" style="rounded=1;html=1;whiteSpace=wrap;align=left;verticalAlign=middle;spacing=10;fontSize=15;fillColor=#EDF3E4;strokeColor=#708B45;fontColor=#425D25;">
+        <mxCell id="f" value="&lt;b&gt;Post-check&lt;/b&gt;&lt;br&gt;Deterministic evidence; final source" vertex="1" parent="1" style="rounded=1;html=1;whiteSpace=wrap;align=left;verticalAlign=middle;spacing=10;fontSize=15;fillColor=#EDF3E4;strokeColor=#708B45;fontColor=#425D25;">
           <mxGeometry x="630.0" y="286" width="254" height="116" as="geometry" />
         </mxCell>
         <mxCell id="g" value="&lt;b&gt;Composite verdict&lt;/b&gt;&lt;br&gt;Implementation + normative status" vertex="1" parent="1" style="rounded=1;html=1;whiteSpace=wrap;align=left;verticalAlign=middle;spacing=10;fontSize=15;fillColor=#EDF3E4;strokeColor=#708B45;fontColor=#425D25;">
@@ -1309,7 +1309,7 @@
         <mxCell id="subtitle" value="The inference host is separate from the operator-side execution environment." vertex="1" parent="1" style="text;html=1;whiteSpace=wrap;align=left;verticalAlign=middle;fontSize=15;fontColor=#16395C;">
           <mxGeometry x="34" y="50" width="1148" height="35" as="geometry" />
         </mxCell>
-        <mxCell id="note" value="Remote inference commonly uses the local :8082 tunnel to :8010. Source-backed sessions do not hot-reload code. The container shares the host network: SPEARKA Chrome reaches its loopback relay after a one-use pairing." vertex="1" parent="1" style="text;html=1;whiteSpace=wrap;align=left;verticalAlign=middle;fontSize=14;fontColor=#16395C;">
+        <mxCell id="note" value="SNR sends activations over a persistent SSH channel; text stays local. Source-backed sessions do not hot-reload code. The container shares the host network: SPEARKA Chrome reaches its loopback relay after a one-use pairing." vertex="1" parent="1" style="text;html=1;whiteSpace=wrap;align=left;verticalAlign=middle;fontSize=14;fontColor=#16395C;">
           <mxGeometry x="34" y="614" width="1148" height="58" as="geometry" />
         </mxCell>
         <mxCell id="a" value="&lt;b&gt;ChatGPT / MCP client&lt;/b&gt;&lt;br&gt;Optional remote supervision" vertex="1" parent="1" style="rounded=1;html=1;whiteSpace=wrap;align=left;verticalAlign=middle;spacing=10;fontSize=15;fillColor=#E8F0F9;strokeColor=#4875A5;fontColor=#16395C;">
@@ -1321,7 +1321,7 @@
         <mxCell id="c" value="&lt;b&gt;SPEARKA Client&lt;/b&gt;&lt;br&gt;spearka-chat / source snapshot" vertex="1" parent="1" style="rounded=1;html=1;whiteSpace=wrap;align=left;verticalAlign=middle;spacing=10;fontSize=15;fillColor=#E8F0F9;strokeColor=#4875A5;fontColor=#16395C;">
           <mxGeometry x="630.0" y="114" width="254" height="116" as="geometry" />
         </mxCell>
-        <mxCell id="d" value="&lt;b&gt;SPEARKA Server&lt;/b&gt;&lt;br&gt;llama-server :8010; GPU" vertex="1" parent="1" style="rounded=1;html=1;whiteSpace=wrap;align=left;verticalAlign=middle;spacing=10;fontSize=15;fillColor=#F0EAF8;strokeColor=#8063AA;fontColor=#4D346D;">
+        <mxCell id="d" value="&lt;b&gt;SPEARKA Server&lt;/b&gt;&lt;br&gt;SNR blocks; state per session" vertex="1" parent="1" style="rounded=1;html=1;whiteSpace=wrap;align=left;verticalAlign=middle;spacing=10;fontSize=15;fillColor=#F0EAF8;strokeColor=#8063AA;fontColor=#4D346D;">
           <mxGeometry x="928.0" y="114" width="254" height="116" as="geometry" />
         </mxCell>
         <mxCell id="e" value="&lt;b&gt;Local supervisor&lt;/b&gt;&lt;br&gt;Finite plans; optional reviewer" vertex="1" parent="1" style="rounded=1;html=1;whiteSpace=wrap;align=left;verticalAlign=middle;spacing=10;fontSize=15;fillColor=#E8F0F9;strokeColor=#4875A5;fontColor=#16395C;">
@@ -1803,10 +1803,10 @@
         <mxCell id="runtime" value="&lt;b&gt;Runtime Services&lt;/b&gt;&lt;br&gt;runtime/" vertex="1" parent="1" style="rounded=1;html=1;whiteSpace=wrap;align=left;verticalAlign=middle;spacing=10;fontSize=15;fillColor=#E8F0F9;strokeColor=#4875A5;fontColor=#16395C;">
           <mxGeometry x="630.0" y="458" width="254" height="116" as="geometry" />
         </mxCell>
-        <mxCell id="models" value="&lt;b&gt;Model Backend&lt;/b&gt;&lt;br&gt;models/" vertex="1" parent="1" style="rounded=1;html=1;whiteSpace=wrap;align=left;verticalAlign=middle;spacing=10;fontSize=15;fillColor=#F0EAF8;strokeColor=#8063AA;fontColor=#4D346D;">
+        <mxCell id="models" value="&lt;b&gt;ModelInference&lt;/b&gt;&lt;br&gt;models/" vertex="1" parent="1" style="rounded=1;html=1;whiteSpace=wrap;align=left;verticalAlign=middle;spacing=10;fontSize=15;fillColor=#F0EAF8;strokeColor=#8063AA;fontColor=#4D346D;">
           <mxGeometry x="928.0" y="458" width="254" height="116" as="geometry" />
         </mxCell>
-        <mxCell id="inference" value="&lt;b&gt;Inference Service&lt;/b&gt;&lt;br&gt;server/inference/" vertex="1" parent="1" style="rounded=1;html=1;whiteSpace=wrap;align=left;verticalAlign=middle;spacing=10;fontSize=15;fillColor=#F0EAF8;strokeColor=#8063AA;fontColor=#4D346D;">
+        <mxCell id="inference" value="&lt;b&gt;SNR Worker&lt;/b&gt;&lt;br&gt;server/snr/" vertex="1" parent="1" style="rounded=1;html=1;whiteSpace=wrap;align=left;verticalAlign=middle;spacing=10;fontSize=15;fillColor=#F0EAF8;strokeColor=#8063AA;fontColor=#4D346D;">
           <mxGeometry x="1226.0" y="458" width="254" height="116" as="geometry" />
         </mxCell>
         <mxCell id="learning" value="&lt;b&gt;Learning&lt;/b&gt;&lt;br&gt;learning/" vertex="1" parent="1" style="rounded=1;html=1;whiteSpace=wrap;align=left;verticalAlign=middle;spacing=10;fontSize=15;fillColor=#EDF3E4;strokeColor=#708B45;fontColor=#425D25;">

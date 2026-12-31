@@ -166,8 +166,8 @@
         "c",
         2,
         0,
-        "Model endpoint",
-        "OpenAI-compatible coding; provider-neutral normative",
+        "Native SNR",
+        "Local text; persistent remote blocks",
         "model"
       ],
       [
@@ -325,7 +325,7 @@
         3,
         0,
         "SPEARKA Server",
-        "llama-server :8010; GPU",
+        "SNR blocks; state per session",
         "model"
       ],
       [
@@ -439,7 +439,7 @@
         "l"
       ]
     ],
-    "Remote inference commonly uses the local :8082 tunnel to :8010. Source-backed sessions do not hot-reload code. The container shares the host network: SPEARKA Chrome reaches its loopback relay after a one-use pairing."
+    "SNR sends activations over a persistent SSH channel; text stays local. Source-backed sessions do not hot-reload code. The container shares the host network: SPEARKA Chrome reaches its loopback relay after a one-use pairing."
   ],
   [
     "Requests",
@@ -600,8 +600,8 @@
         "d",
         3,
         0,
-        "Model backend",
-        "models/; inference transport",
+        "ModelInference",
+        "models/; persistent SNR session",
         "model"
       ],
       [
@@ -1359,7 +1359,7 @@
         3,
         0,
         "src/client/models + retrieval",
-        "Inference adapters; indexing",
+        "SNR runtime; indexing",
         "model"
       ],
       [
@@ -1493,7 +1493,7 @@
         0,
         0,
         "Deterministic tests",
-        "Scripted backends; policy and evidence",
+        "Scripted inference; policy and evidence",
         "evidence"
       ],
       [
@@ -1867,7 +1867,7 @@
         2,
         1,
         "Post-check",
-        "Deterministic providers; final source",
+        "Deterministic evidence; final source",
         "evidence"
       ],
       [
@@ -2296,7 +2296,7 @@
         "models",
         3,
         2,
-        "Model Backend",
+        "ModelInference",
         "models/",
         "model"
       ],
@@ -2304,8 +2304,8 @@
         "inference",
         4,
         2,
-        "Inference Service",
-        "server/inference/",
+        "SNR Worker",
+        "server/snr/",
         "model"
       ],
       [

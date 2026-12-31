@@ -21,7 +21,7 @@
       ["exploration", "exploration/", "Exploration", "advisory monitors", "data"],
       ["learning", "learning/", "Learning", "causal review; trajectories", "evidence"],
       ["runtime", "runtime/", "Runtime Services", "budgets; cancellation", "control"],
-      ["models", "models/", "Model Backend", "model_backend.cpp", "model"],
+      ["models", "models/", "ModelInference", "model_inference.cpp", "model"],
       ["retrieval", "retrieval/", "Retrieval / RAG", "index_corpus.cpp", "data"],
       ["standard", "standard/", "Standards", "standard_store.cpp", "norm"],
       ["harness", "harness/", "Tool Execution Host (SpearkaHost)", "control_plane.cpp; tool_router.cpp", "control"],
@@ -67,7 +67,7 @@
   "server": {
     "label": "SPEARKA Server - inference host",
     "boxes": [
-      ["inference", "server/inference/", "Inference Service", "llama-server; spearka-inference", "model"],
+      ["inference", "server/snr/", "SNR Worker", "40 blocks; persistent state", "model"],
       ["embedserver", "server/spearka-embed-server/", "Embedding Server", "program the SSH call runs", "model"],
       ["embedding", "server/embed/", "Embedding Worker", "worker.cpp", "model"]
     ],
@@ -76,13 +76,13 @@
     ]
   },
   "cross_edges": [
-    ["models", "inference", "SSH tunnel: chat completions"],
+    ["models", "inference", "SSH: activations only"],
     ["retrieval", "embedserver", "SSH: document chunks to embed"],
     ["browser", "chrome", "paired"]
   ],
   "external": [
     ["chatgpt", null, "ChatGPT", "MCP bridge client", "actor"],
-    ["endpoints", null, "Model endpoints", "OpenAI-compatible", "actor"],
+    ["endpoints", null, "SSH identity", "Operator SSH agent", "actor"],
     ["chrome", null, "User's Chrome", "SPEARKA Chrome extension; approved tabs", "actor"]
   ]
 }
