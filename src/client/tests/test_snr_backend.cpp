@@ -1398,10 +1398,35 @@ static void test_tool_calls(void)
 	put("answer", CALL("read_file", "a.c"), 0600);
 	backend = selected();
 	conversation->push(ConversationMessage::of("user", NULL, TextBlock::create("question"), NULL));
-	tools->push(ToolDefinition::create("read_file", "reads", read_file_schema()));
+	/* The schema has names that are also annotation keywords, and guidance
+	 * that is meaningful to a model. Compact JSON must preserve every value. */
+	sp_val *schema = read_file_schema();
+	sp_val *properties = spv_get(schema, "properties");
+	spv_set(properties, "description", spv_dict_of("type", spv_str("string"), "description",
+						       spv_str("Describe the file"), NULL));
+	spv_set(properties, "default", spv_dict_of("type", spv_str("integer"), "default",
+						   spv_int(17), NULL));
+	spv_set(properties, "title", spv_dict_of("type", spv_str("string"), "examples",
+						 spv_list_of(1, spv_str("example title")), NULL));
+	spv_set(schema, "additionalProperties", spv_bool(false));
+	const char *description = "Read only; do not edit the file";
+	sp_val *function = spv_dict_of("name", spv_str("read_file"), "description", spv_str(description),
+				       "parameters", schema, NULL);
+	sp_val *declaration = spv_dict_of("type", spv_str("function"), "function", function, NULL);
+	const char *compact = sp_json_dumps_ex(declaration, SP_JSON_UNICODE | SP_JSON_COMPACT, -1);
+	const char *spaced = sp_json_dumps_ex(declaration, SP_JSON_UNICODE, -1);
+	SP_EXPECT(strlen(compact) < strlen(spaced));
+	tools->push(ToolDefinition::create("read_file", description, schema));
 	canonical = backend ? backend->complete("", conversation, tools, true, NULL, NULL) : NULL;
 	SP_EXPECT_INT(canonical ? (int)canonical->stop_reason : -1, STOP_REASON_TOOL_USE);
 	SP_EXPECT_INT(canonical ? (int)canonical->tool_calls->len : -1, 1);
+
+	const sp_val *prompt = sp_json_loads(text_of("prompt.seen"));
+	const char *system = spv_get_str(spv_at(spv_get(prompt, "messages"), 0), "content");
+	SP_EXPECT(sp_contains(system, compact));
+	SP_EXPECT(!sp_contains(system, spaced));
+	SP_EXPECT(!sp_contains(text_of("ssh.args"), description));
+	SP_EXPECT(!sp_contains(text_of("client.args"), description));
 
 	if (canonical && canonical->tool_calls->len) {
 		const ModelToolCall *read = SP_VEC_AT(ModelToolCall, canonical->tool_calls, 0);

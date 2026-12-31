@@ -148,7 +148,7 @@ static const char *system_text(const Strv *parts, const sp_val *tools)
 
 	SPV_LIST_FOREACH(tools, tool) {
 		text->add("\n");
-		text->add(sp_json_dumps_ex(tool, SP_JSON_UNICODE, -1));
+		text->add(sp_json_dumps_ex(tool, SP_JSON_UNICODE | SP_JSON_COMPACT, -1));
 	}
 
 	text->add(tools_tail);

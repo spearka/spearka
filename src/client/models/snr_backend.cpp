@@ -873,50 +873,11 @@ static const char *serialize_chat(const sp_val *messages, const sp_val *tools, c
 }
 
 /**
- * @brief Removes non-semantic prose from a tool schema before SNR serialization.
+ * @brief Gives lossless OpenAI declarations of canonical tools.
  *
- * @param value  Schema value.
- * @return A recursively compacted copy.
- */
-
-static sp_val *snr_compact_tool_schema(const sp_val *value)
-{
-	sp_val *result;
-	Strv *keys;
-	size_t i;
-
-	if (spv_is_dict(value)) {
-		result = spv_dict();
-		keys = spv_keys(value);
-
-		for (i = 0; i < keys->len; i++) {
-			const char *key = keys->items[i];
-
-			if (sp_streq(key, "description") || sp_streq(key, "title") ||
-			    sp_streq(key, "$comment") || sp_streq(key, "examples") ||
-			    sp_streq(key, "default"))
-				continue;
-
-			spv_set(result, key, snr_compact_tool_schema(spv_get(value, key)));
-		}
-
-		return result;
-	}
-
-	if (spv_is_list(value)) {
-		result = spv_list();
-
-		for (i = 0; i < spv_len(value); i++)
-			spv_append(result, snr_compact_tool_schema(spv_at(value, (int64_t)i)));
-
-		return result;
-	}
-
-	return spv_copy(value);
-}
-
-/**
- * @brief Gives compact OpenAI declarations of canonical tools.
+ * Descriptions and schema annotations guide the model. In particular, a
+ * property can itself be named "description", "title" or "default".
+ * Compact the JSON representation when rendering, never the schema.
  *
  * @param tools  Vector of ToolDefinition *.
  * @return The list.
@@ -929,14 +890,13 @@ static sp_val *tool_declarations(const Vec *tools)
 
 	for (i = 0; i < tools->len; i++) {
 		const ToolDefinition *tool = SP_VEC_AT(ToolDefinition, tools, i);
-		sp_val *function = spv_dict_of("name", spv_str(tool->name), NULL);
+		sp_val *function = spv_dict_of("name", spv_str(tool->name), "description",
+					       spv_str(sp_or(tool->description, "")), NULL);
 
 		if (tool->input_schema)
-			spv_set(function, "parameters", snr_compact_tool_schema(tool->input_schema));
-
+			spv_set(function, "parameters", spv_copy(tool->input_schema));
 		spv_append(list, spv_dict_of("type", spv_str("function"), "function", function, NULL));
 	}
-
 	return list;
 }
 
