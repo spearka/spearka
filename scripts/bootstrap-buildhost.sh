@@ -20,7 +20,7 @@
 # index, they do not embed, so the default configures and builds the harness
 # with CMake and nothing more -- enough to build an image from an index that
 # already exists. --full runs client/deploy/install.sh instead, which also
-# builds llama-server and fetches the embedding models: what BUILDING an
+# builds the native SNR and RAG runtime and fetches the embedding models: what BUILDING an
 # index or running spearka-chat natively needs. --force reconfigures the build
 # from scratch. The system packages the build needs are named when missing.
 #
@@ -76,7 +76,7 @@ done
 # scripts find the programs in bin/, or through SPEARKA_BIN_DIR.
 
 if [ "$FULL" = 1 ]; then
-    echo "   build     client/deploy/install.sh (full: harness, llama-server, embedding models)"
+    echo "   build     client/deploy/install.sh (full: harness, native SNR, embedding models)"
     SPEARKA_BUILD_DIR="$BUILD" bash "$APP/deploy/install.sh"
 else
     missing=()
@@ -90,7 +90,7 @@ else
 
     FRESH=()
     [ "$FORCE" = 1 ] && FRESH=(--fresh)
-    echo "   build     $BUILD (cmake${FRESH:+ --fresh}; --full for llama-server and the models)"
+    echo "   build     $BUILD (cmake${FRESH:+ --fresh}; --full for native SNR/RAG and the models)"
     cmake "${FRESH[@]}" -S "$REPO" -B "$BUILD" -DCMAKE_BUILD_TYPE=Release >/dev/null
     cmake --build "$BUILD" -j"$(nproc)" >/dev/null
 fi

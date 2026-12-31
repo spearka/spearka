@@ -70,8 +70,8 @@ for T in git curl wget rsync jq tar pdftotext; do
         bad "pdftotext missing (poppler-utils) — PDF documents cannot be read"
     else bad "$T missing"; fi
 done
-command -v llama-server >/dev/null && ok "llama-server present (embeddings)" \
-    || warn "llama-server not on the PATH — install.sh builds one for the embeddings"
+command -v spearka-embed-native >/dev/null && ok "native embedding encoder present" \
+    || warn "native embedding encoder not on PATH — install.sh builds it in bin/"
 
 echo "== disk =="
 for D in "$HOME" /opt /tmp; do

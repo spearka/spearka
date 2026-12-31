@@ -54,18 +54,14 @@ cmake -S "$ROOT" -B "$BUILD" -DCMAKE_BUILD_TYPE=Release >/dev/null
 cmake --build "$BUILD" -j"$(nproc)" >/dev/null
 echo "  $(find "$ROOT/bin" -maxdepth 1 -type f -name 'spearka-*' | wc -l) programs in $ROOT/bin"
 
-# The embeddings come from llama-server: the one the configuration names, the
-# one on the PATH, or one built here from the manifest's pinned revision.
-
-step "llama-server"
-LLAMA="${SPEARKA_EMBED_LLAMA_BIN:-${SPEARKA_SERVER_LLAMA_BIN:-$(command -v llama-server || true)}}"
-if [ -n "$LLAMA" ] && [ -x "$LLAMA" ]; then
-    echo "  present -> $LLAMA"
-else
-    LLAMA="$("$ROOT/server/scripts/build-llama.sh" "$ROOT/llama.cpp-embed")"
-    echo "  built -> $LLAMA"
-fi
-"$LLAMA" --list-devices 2>/dev/null | sed 's/^/    /' || true
+# Native SNR and embeddings share the exact pinned CPU libraries.
+step "native SNR and RAG runtime"
+PINNED="$("$ROOT/server/scripts/build-snr-dependencies.sh" "${SPEARKA_SNR_PINNED_SOURCE:-$ROOT/llama.cpp-native}")"
+NATIVE_BUILD="$BUILD/native-snr"
+cmake -S "$ROOT/src/client/snr" -B "$NATIVE_BUILD" -DCMAKE_BUILD_TYPE=Release \
+    -DSNR_TOKENIZER_ROOT="$PINNED" -DSNR_STANDALONE_BIN_DIR="$ROOT/bin" \
+    -DSNR_COMMON_LIBRARY="$BUILD/src/common/libspearkacommon.a"
+cmake --build "$NATIVE_BUILD" --target snr-generate-client spearka-embed-native -j"${SPEARKA_SNR_BUILD_JOBS:-4}"
 
 # active-embedder.conf (configuration directory) names the embedder; empty,
 # absent or naming a model the manifest does not serve, it means BAAI/bge-m3,
@@ -82,7 +78,7 @@ if [ -n "${SPEARKA_EMBED_URL:-}" ] || [ -s "$CONFIG_DIR/active-embed-url.conf" ]
     echo "  endpoint: ${SPEARKA_EMBED_URL:-$(head -1 "$CONFIG_DIR/active-embed-url.conf")}"
 else
     echo "  endpoint: started by spearka-chat.sh on loopback when needed"
-    echo "    (SPEARKA_EMBED_LLAMA_BIN=$LLAMA SPEARKA_EMBED_MODELS_DIR=$MODELS in local.conf)"
+    echo "    (SPEARKA_EMBED_NATIVE_BIN=$ROOT/bin/spearka-embed-native SPEARKA_EMBED_MODELS_DIR=$MODELS in local.conf)"
 fi
 
 step "verification"
