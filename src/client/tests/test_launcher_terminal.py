@@ -252,7 +252,7 @@ class LauncherTest(Fixture):
         self.assertEqual(terminal.end(), 7, terminal.output)
         self.assertEqual(self.count(), 3)
 
-        command = ["spearka-chat", "--ask", "--session", "a b"]
+        command = ["spearka-chat", "--provider", "openai-compatible", "--ask", "--session", "a b"]
         self.assert_joined(self.call(2), 2, command)
         self.assert_joined(self.call(3), 3, command)
         self.assertIn("SPEARKA_API_BASE=http://127.0.0.1:9/v1", self.call(2))
@@ -386,6 +386,7 @@ class LauncherTest(Fixture):
         for args, env in ((("--", "--auto"), {"SPEARKA_BRIDGE_SESSION": "abc"}),
                           (("--", "--auto"), {"SPEARKA_DOCKER_ARGS": "--entrypoint /x"}),
                           (("--", "corpus", "list"), {}),
+                          (("--provider", "snr", "--", "corpus", "list"), {}),
                           (("--", "--replay", "turns"), {})):
             with self.subTest(args=args, env=env):
                 (self.top / "count").unlink(missing_ok=True)

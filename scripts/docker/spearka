@@ -1476,6 +1476,15 @@ terminal_kept() {
         *) return 1 ;;
     esac
 
+    # Backend selection injects these options before the original command.
+    # They must be kept when resuming a chat, but must not turn a one-shot
+    # command (for example corpus list) into a resumable terminal.
+    while [ $# -gt 0 ]; do
+        case "$1" in
+            --provider|--model) [ $# -ge 2 ] || return 1; shift 2 ;;
+            *) break ;;
+        esac
+    done
     case "${1:--}" in -*) ;; *) return 1 ;; esac
     for arg in "$@"; do
         case "$arg" in --record|--replay|--events|--help|-h) return 1 ;; esac
