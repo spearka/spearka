@@ -299,7 +299,7 @@ static const char *truncate_tokens(const struct worker_encoder *enc, const char 
 		return text;
 
 	resp = sp_http_post_json(endpoint_route(enc->url, "tokenize", true),
-				 spv_dict_of("content", spv_str(text), NULL), NULL, ENDPOINT_TIMEOUT);
+				 spv_dict_of("model", spv_str(enc->model_name), "content", spv_str(text), NULL), NULL, ENDPOINT_TIMEOUT);
 	if (!resp || resp->status != 200) {
 		sp_err_clear();
 
@@ -312,7 +312,7 @@ static const char *truncate_tokens(const struct worker_encoder *enc, const char 
 		return text;
 
 	resp = sp_http_post_json(endpoint_route(enc->url, "detokenize", true),
-				 spv_dict_of("tokens", spv_slice(tokens, 0, max_seq), NULL), NULL,
+				 spv_dict_of("model", spv_str(enc->model_name), "tokens", spv_slice(tokens, 0, max_seq), NULL), NULL,
 				 ENDPOINT_TIMEOUT);
 	if (!resp || resp->status != 200) {
 		sp_err_clear();

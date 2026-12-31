@@ -567,7 +567,7 @@ static int endpoint_check_model(const char *url, const char *model)
  * @return The text, cut when it was too long.
  */
 
-static const char *truncate_tokens(const char *url, const char *text, int64_t max_seq)
+static const char *truncate_tokens(const char *url, const char *model, const char *text, int64_t max_seq)
 {
 	HttpResp *resp;
 	sp_val *tokens, *body;
@@ -576,7 +576,7 @@ static const char *truncate_tokens(const char *url, const char *text, int64_t ma
 		return text;
 
 	resp = sp_http_post_json(endpoint_route(url, "tokenize", true),
-				 spv_dict_of("content", spv_str(text), NULL), NULL, ENDPOINT_TIMEOUT);
+				 spv_dict_of("model", spv_str(model), "content", spv_str(text), NULL), NULL, ENDPOINT_TIMEOUT);
 	if (!resp || resp->status != 200) {
 		sp_err_clear();
 
@@ -589,7 +589,7 @@ static const char *truncate_tokens(const char *url, const char *text, int64_t ma
 		return text;
 
 	resp = sp_http_post_json(endpoint_route(url, "detokenize", true),
-				 spv_dict_of("tokens", spv_slice(tokens, 0, max_seq), NULL), NULL,
+				 spv_dict_of("model", spv_str(model), "tokens", spv_slice(tokens, 0, max_seq), NULL), NULL,
 				 ENDPOINT_TIMEOUT);
 	if (!resp || resp->status != 200) {
 		sp_err_clear();
@@ -664,7 +664,7 @@ VectorStoreVectors *embedding_endpoint_embed(const Strv *texts,
 
 		for (j = i; j < end; j++)
 			spv_append(input, spv_str(truncate_tokens(
-					url, sp_cat(prefix, texts->items[j] ? texts->items[j] : "", NULL),
+					url, model, sp_cat(prefix, texts->items[j] ? texts->items[j] : "", NULL),
 					max_seq)));
 
 		resp = sp_http_post_json(endpoint_route(url, "embeddings", false),
