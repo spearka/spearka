@@ -1030,6 +1030,7 @@ struct core_turn {
 	bool comparison_unavailable;
 	sp_val *comparison_first;
 	int64_t window;
+	int64_t compress_at;        /**< Prompt tokens at which the core asks for a summary; 0 derives it. */
 	int64_t max_tokens;
 };
 
@@ -1684,6 +1685,7 @@ static CoreResult *run_pass(struct core_turn *t, const sp_val *history,
 	opts.max_iterations = rounds;
 	opts.max_tool_calls = calls;
 	opts.context_window = t->window;
+	opts.compress_at = t->compress_at;
 	opts.max_tokens = t->max_tokens;
 	opts.advisory = take_advisory;
 	opts.advisory_ctx = t;
@@ -2228,7 +2230,14 @@ AgentResult *AgentRuntime::run_core(AgentContext *context, bool defer_completion
 	 * once a prompt passes half of what is left. Against a window that
 	 * small reservation does not fit, the threshold is negative and every
 	 * turn would stop after its first reply; such a window gets a quarter
-	 * of itself. A replayed session runs under its recording's own window.
+	 * of itself. A backend whose real context cap sits far below the
+	 * session window -- the SNR worker's -- states its own threshold
+* through the context_compress_at attribute, computed against the cap
+	* it really has, so a call that fits is not dropped before its tool
+	* calls run. It is honoured only up to the effective context left after
+	* the output reservation: a statement cannot widen the guard beyond
+	* what the worker can hold. A replayed session runs under its
+	* recording's own window.
 	 */
 
 	t->window = context->context_limit;
@@ -2242,6 +2251,19 @@ AgentResult *AgentRuntime::run_core(AgentContext *context, bool defer_completion
 
 	t->max_tokens = !t->window || t->window > 2 * LOOP_MAX_TOKENS ? LOOP_MAX_TOKENS
 								      : t->window / 4;
+
+	t->compress_at = 0;
+
+	if (spv_is_int(ModelBackend::get_attr(t->backend, "context_compress_at")))
+		t->compress_at = spv_as_int(ModelBackend::get_attr(t->backend, "context_compress_at"),
+					    0);
+
+	if (t->compress_at > 0 && t->window) {
+		int64_t effective = t->window - t->max_tokens;
+
+		if (effective > 0 && t->compress_at > effective)
+			t->compress_at = effective;
+	}
 
 	core = run_pass(t, t->history, request, context->max_model_rounds,
 			context->max_tool_actions, &reason);

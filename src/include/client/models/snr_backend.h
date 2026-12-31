@@ -26,6 +26,10 @@
 #define SNR_BACKEND_MAX_BATCH_CONTEXT 8192
 #define SNR_BACKEND_MAX_PROMPT 65536
 
+/** @brief Share of the worker's context the coding core reserves for one reply. */
+
+#define SNR_BACKEND_CONTEXT_SHARE 8
+
 /**
  * @brief Reads the context of the worker from SPEARKA_SNR_CONTEXT.
  *

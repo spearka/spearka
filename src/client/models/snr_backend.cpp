@@ -1158,6 +1158,20 @@ sp_val *SnrBackend::attr(const char *name)
 	if (sp_streq(name, "streams_cancellably"))
 		return spv_bool(true);
 
+	/*
+	 * The coding core asks for a summary once a prompt passes half of
+	 * what the output reservation leaves; against this worker's small
+	 * real cap and the core's large reservation that half is a negative
+	 * number, and every turn would stop before its first reply. The
+	 * threshold stated here reserves one SNR_BACKEND_CONTEXT_SHARE-th of
+	 * the worker's context for the reply, so a prompt that fits is
+	 * answered, its tool calls included, and the guard still fires once
+	 * the context really fills up.
+	 */
+
+	if (sp_streq(name, "context_compress_at"))
+		return spv_int(this->context - this->context / SNR_BACKEND_CONTEXT_SHARE);
+
 	return NULL;
 }
 

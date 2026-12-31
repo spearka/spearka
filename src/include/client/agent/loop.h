@@ -171,6 +171,17 @@ struct loop_run_opts {
 	 */
 
 	int64_t context_window;
+
+	/**
+	 * Prompt tokens at which the loop asks for a summary instead of the
+	 * next reply. 0 settles it from context_window and max_tokens, as it
+	 * always did: half of what the output reservation leaves. A provider
+	 * whose context cap is far below its output reservation -- the SNR
+	 * worker's -- sets its own, computed against the cap it really has, so
+	 * that a call that fits is not dropped before its tool calls run.
+	 */
+
+	int64_t compress_at;
 	int64_t max_tokens;          /**< Output limit per request; 0 = LOOP_MAX_TOKENS. */
 	loop_on_model_fn on_model;   /**< Optional. */
 	void *on_model_ctx;          /**< Context of on_model. */

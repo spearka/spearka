@@ -470,9 +470,19 @@ CoreResult *loop_run(const struct loop_run_opts *opts)
 	guard->reset_for_turn();
 	state = tools_new_state();
 	run.result = CoreResult::create("", run.messages);
-	compress_at = opts->context_window
-			      ? (int64_t)((double)(opts->context_window - run.max_tokens) * 0.5)
-			      : 0;
+
+	/*
+	 * The derived threshold is the historical one: half of what the
+	 * output reservation leaves. An explicit threshold from the caller
+	 * stands as it is; without one, it is derived as before.
+	 */
+
+	if (opts->compress_at)
+		compress_at = opts->compress_at;
+	else if (opts->context_window)
+		compress_at = (int64_t)((double)(opts->context_window - run.max_tokens) * 0.5);
+	else
+		compress_at = 0;
 
 	for (;;) {
 		ToolGuardrailDecision *halt;

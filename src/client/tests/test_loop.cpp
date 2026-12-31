@@ -8,6 +8,8 @@
 #include <client/models/model_backend.h>
 #include <common/sp_test.h>
 
+#include <string.h>
+
 /** @brief What the fake host saw. */
 
 struct fake {
@@ -176,6 +178,7 @@ static Host *fake_host(struct fake *f)
 struct script {
 	RawTurn **turns; /**< Turns to answer. */
 	int next;                /**< Index of the next one. */
+	int64_t prompts[8];      /**< prompt_tokens of each turn answered, -1 when unset. */
 	sp_val *sent[8];         /**< Messages of each request. */
 };
 
@@ -199,6 +202,30 @@ static RawTurn *scripted(void *ctx, sp_val *messages, sp_val *tools, int64_t max
 }
 
 /**
+ * @brief A model that reports how large its prompt was.
+ *
+ * @param ctx         The script.
+ * @param messages    Wire messages.
+ * @param tools       Tool definitions.
+ * @param max_tokens  Output limit.
+ * @return The turn, with a usage dict carrying prompt_tokens.
+ */
+
+static RawTurn *scripted_with_usage(void *ctx, sp_val *messages, sp_val *tools, int64_t max_tokens)
+{
+	struct script *s = static_cast<struct script*>(ctx);
+	RawTurn *turn = scripted(ctx, messages, tools, max_tokens);
+	int64_t prompt = s->prompts[s->next - 1];
+
+	if (prompt < 0)
+		return turn;
+
+	return RawTurn::create(turn->text, turn->calls, turn->finish_reason, turn->reasoning,
+			       spv_dict_of("prompt_tokens", spv_int(prompt), NULL), turn->error,
+			       turn->metrics);
+}
+
+/**
  * @brief The options of a run against the fake host.
  *
  * @param s  The script.
@@ -210,6 +237,7 @@ static struct loop_run_opts *opts_for(struct script *s, struct fake *f)
 {
 	struct loop_run_opts *o = SP_NEW(struct loop_run_opts);
 
+	memset(o, 0, sizeof(*o));
 	o->model = scripted;
 	o->model_ctx = s;
 	o->host = fake_host(f);
@@ -238,7 +266,7 @@ static void test_completed(void)
 			     "tool_calls", NULL, NULL, NULL, NULL),
 		RawTurn::create("<think>x</think> Done. ", NULL, "stop", NULL, NULL, NULL, NULL),
 	};
-	struct script s = { turns, 0, { 0 } };
+	struct script s = { turns, 0, { -1, -1, -1, -1, -1, -1, -1, -1 }, { 0 } };
 	struct fake f = { 0 };
 	struct loop_run_opts *o = opts_for(&s, &f);
 	CoreResult *r;
@@ -269,8 +297,8 @@ static void test_invalid_json(void)
 				      "\"arguments\": \"{bad\"}]");
 	RawTurn *bad = RawTurn::create("x", calls, "tool_calls", NULL, NULL, NULL, NULL);
 	RawTurn *turns[] = { bad, bad, bad,
-				     RawTurn::create("ok", NULL, "stop", NULL, NULL, NULL, NULL) };
-	struct script s = { turns, 0, { 0 } };
+			     RawTurn::create("ok", NULL, "stop", NULL, NULL, NULL, NULL) };
+	struct script s = { turns, 0, { -1, -1, -1, -1, -1, -1, -1, -1 }, { 0 } };
 	struct fake f = { 0 };
 	CoreResult *r = loop_run(opts_for(&s, &f));
 
@@ -286,6 +314,145 @@ static void test_invalid_json(void)
 		      "use an empty object: {}. Please retry with valid JSON.");
 }
 
+/** @brief The call one tool turn makes, the answer its result leads to. */
+
+static RawTurn *call_then_answer[] = {
+	RawTurn::create("", sp_json_loads("[{\"id\": \"a\", \"name\": \"terminal\", "
+					  "\"arguments\": \"{\\\"command\\\": \\\"echo hi\\\"}\"}]"),
+			"tool_calls", NULL, NULL, NULL, NULL),
+	RawTurn::create("Done.", NULL, "stop", NULL, NULL, NULL, NULL),
+};
+
+/**
+ * @brief With a settled threshold, a large prompt still runs its tool calls.
+ *
+ * The SNR-shaped case: the worker holds 8192 tokens, the reservation leaves
+ * less than that for the prompt, and the derived threshold would be negative.
+ * With the threshold the worker states, a prompt of 4700 tokens is under it,
+ * the call runs, its result is appended and the answer completes.
+ */
+
+static void test_explicit_threshold_runs_tool(void)
+{
+	struct script s = { call_then_answer, 0, { 4700, 5200, -1, -1, -1, -1, -1, -1 }, { 0 } };
+	struct fake f = { 0 };
+	struct loop_run_opts *o = opts_for(&s, &f);
+	CoreResult *r;
+
+	o->context_window = 8192;
+	o->max_tokens = 8192;
+	o->compress_at = 7168; /* SNR_BACKEND_CONTEXT_SHARE: 8192 - 8192 / 8. */
+	o->model = scripted_with_usage;
+	r = loop_run(o);
+
+	SP_EXPECT(r != NULL);
+	if (!r)
+		return;
+	SP_EXPECT_STR(r->stop, "completed");
+	SP_EXPECT_STR(r->final, "Done.");
+	SP_EXPECT_INT(r->records->len, 1);
+	SP_EXPECT_INT(r->iterations, 2);
+
+	/* The result of the call is in the conversation, and the second request
+	   carries it: the tool ran and its output was sent back. */
+
+	SP_EXPECT_INT(spv_len(r->messages), 5);
+	SP_EXPECT_STR(spv_get_str(spv_at(r->messages, 3), "role"), "tool");
+	SP_EXPECT(sp_contains(spv_get_str(spv_at(r->messages, 3), "content"), "hi"));
+}
+
+/**
+ * @brief A prompt over the settled threshold ends on the summary, as before.
+ */
+
+static void test_explicit_threshold_summarizes(void)
+{
+	RawTurn *turns[] = {
+		RawTurn::create("thinking", NULL, "stop", NULL, NULL, NULL, NULL),
+		RawTurn::create("summary", NULL, "stop", NULL, NULL, NULL, NULL),
+	};
+	struct script s = { turns, 0, { -1, -1, -1, -1, -1, -1, -1, -1 }, { 0 } };
+	struct fake f = { 0 };
+	struct loop_run_opts *o = opts_for(&s, &f);
+	CoreResult *r;
+
+	o->context_window = 8192;
+	o->max_tokens = 8192;
+	o->compress_at = 7168;
+	o->model = scripted_with_usage;
+	s.prompts[0] = 7500;
+	r = loop_run(o);
+
+	SP_EXPECT(r != NULL);
+	if (!r)
+		return;
+	SP_EXPECT_STR(r->stop, "context");
+	SP_EXPECT_STR(r->final, "summary");
+	SP_EXPECT_INT(r->iterations, 1);
+	SP_EXPECT_INT(spv_len(r->messages), 4);
+}
+
+/**
+ * @brief Without a settled threshold, the historical rule stands.
+ *
+ * The generic providers and the replays keep (context_window - max_tokens) / 2:
+ * a 32768 window with the 8192 reservation stops at 12288 prompt tokens, a
+ * 65536 window with LOOP_MAX_TOKENS stays off.
+ */
+
+static void test_generic_rule_unchanged(void)
+{
+	RawTurn *turns[] = {
+		RawTurn::create("thinking", NULL, "stop", NULL, NULL, NULL, NULL),
+		RawTurn::create("summary", NULL, "stop", NULL, NULL, NULL, NULL),
+	};
+	struct script s = { turns, 0, { -1, -1, -1, -1, -1, -1, -1, -1 }, { 0 } };
+	struct fake f = { 0 };
+	struct loop_run_opts *o = opts_for(&s, &f);
+	CoreResult *r;
+
+	o->context_window = 32768;
+	o->max_tokens = 8192;
+	o->model = scripted_with_usage;
+	s.prompts[0] = 12288;
+	r = loop_run(o);
+
+	SP_EXPECT(r != NULL);
+	if (!r)
+		return;
+	SP_EXPECT_STR(r->stop, "context");
+
+	/* One token under the same rule: the answer completes. */
+
+	turns[0] = RawTurn::create("Done.", NULL, "stop", NULL, NULL, NULL, NULL);
+	s.next = 0;
+	s.prompts[0] = 12287;
+	s.sent[0] = NULL;
+	r = loop_run(opts_for(&s, &f));
+
+	SP_EXPECT(r != NULL);
+	if (!r)
+		return;
+	SP_EXPECT_STR(r->stop, "completed");
+	SP_EXPECT_STR(r->final, "Done.");
+
+	/* A window that leaves nothing for the prompt disables the guard. */
+
+	turns[0] = RawTurn::create("Done.", NULL, "stop", NULL, NULL, NULL, NULL);
+	s.next = 0;
+	s.prompts[0] = 4700;
+	o = opts_for(&s, &f);
+	o->context_window = 8192;
+	o->max_tokens = 8192;
+	o->model = scripted_with_usage;
+	r = loop_run(o);
+
+	SP_EXPECT(r != NULL);
+	if (!r)
+		return;
+	SP_EXPECT_STR(r->stop, "completed");
+}
+
 /**
  * @brief Runs every test of this file.
  *
@@ -297,6 +464,9 @@ int main(void)
 	sp_init();
 	SP_RUN(test_completed);
 	SP_RUN(test_invalid_json);
+	SP_RUN(test_explicit_threshold_runs_tool);
+	SP_RUN(test_explicit_threshold_summarizes);
+	SP_RUN(test_generic_rule_unchanged);
 
 	return sp_test_report();
 }

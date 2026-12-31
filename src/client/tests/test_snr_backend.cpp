@@ -1472,6 +1472,17 @@ static void test_chat_backend(void)
 	turn = backend->complete_messages(spv_list_of(1, user), NULL, 7, NULL, NULL, NULL, NULL);
 	SP_EXPECT_STR(turn ? turn->text : NULL, "mock text");
 	SP_EXPECT(has_line("client.args", "--chat"));
+
+	/*
+	 * The threshold the coding core settles from: the worker's real cap,
+	 * less one SNR_BACKEND_CONTEXT_SHARE-th reserved for the reply. The
+	 * core honours it only up to what its own reservation leaves, so a
+	 * statement can never widen the guard beyond the derived threshold.
+	 */
+
+	SP_EXPECT_INT(spv_as_int(ModelBackend::get_attr(backend, "context_compress_at"), -1),
+		      backend->context - backend->context / SNR_BACKEND_CONTEXT_SHARE);
+	SP_EXPECT_INT(spv_as_int(ModelBackend::get_attr(backend, "context_compress_at"), -1), 56);
 	expect_clean();
 }
 

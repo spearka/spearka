@@ -202,7 +202,11 @@ fraction of the window the prompt may occupy before compaction (default
 These two, and the sampling settings below, govern the normative and general
 runtime. The :term:`coding core` (:doc:`/reasoning/implementation`) reserves its own
 output budget, sends no sampling parameters of its own, and does not compact:
-it stops at half the window and asks for a summary. One coding-core response
+it stops at half the window and asks for a summary. A backend whose real
+context cap sits far below the core's output reservation -- the SNR worker's --
+states its own threshold instead, computed against the cap it really has, so a
+call that fits is not dropped before its tool calls run; the core honours it
+only up to what its reservation leaves (:ref:`snr_backend`). One coding-core response
 is capped at ``SPEARKA_RESPONSE_MAX_TOKENS`` (:ref:`configuration`), so a reply
 that degenerates into a repeating tool call ends as truncated instead of
 running to the full reservation.
@@ -466,19 +470,24 @@ the mode allows; the backend adds nothing, searches nothing and looks nothing up
   ended the answer itself. A malformed call, a tool that was not offered, or text
   after a call fails the turn, and no call of that answer runs. The guards of the
   harness then judge the call as they judge any other.
-- The window is ``SPEARKA_SNR_CONTEXT``, 4096 tokens at most, and one
-  conversation is at most 65536 bytes. What does not fit fails with the reason:
-  the backend shortens nothing.
+- The window is ``SPEARKA_SNR_CONTEXT``: 4096 tokens in v3, or up to 8192 with
+  an explicit CPU v4 prefill (``SPEARKA_SNR_PREFILL_BATCH``); one conversation
+  is at most 65536 bytes. What does not fit fails with the reason: the backend
+  shortens nothing.
 - An incomplete configuration refuses the session with status 1.
 
 .. warning::
 
-   4096 tokens are little for an agent. The coding core asks for a summary as
-   soon as a prompt reaches half of what its reply reservation leaves, about
-   1450 tokens here, and its rules and tools can take more than that. Such a
-   turn ends on its ceiling: use ``--provider openai-compatible`` for that work.
-   The form of the tool calls was tested with mock programs only, not with the
-   real model.
+   8192 tokens are little for an agent. The coding core reserves an output
+   budget of its own and, against a window that small, derives its summary
+   threshold from the worker's real cap rather than from that reservation: the
+   backend states ``context - context / 8`` (7168 at the v4 cap), and the core
+   honours it only up to what its own reservation leaves, so the guard can
+   never be widened past the derived threshold. A prompt that fits is answered,
+   its tool calls included, instead of being dropped for a summary before they
+   run. The other providers and the replays keep the historical rule, half of
+   what the reservation leaves. The form of the tool calls was tested with mock
+   programs only, not with the real model: this is not a PASS of the real loop.
 
 The text-only chat
 ==================
