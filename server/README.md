@@ -5,17 +5,14 @@ ignorant of any particular deployment: every path, port and size comes from
 configuration that lives outside this checkout.
 
 ```
-inference/serve.sh              run llama.cpp from configuration
-inference/install-llamacpp.sh   build it, with CUDA, where serve.sh expects it
-inference/render-unit.sh        the systemd unit that supervises serve.sh
+inference/README.md            native SNR setup and transport
 scripts/fetch-model.sh          fetch a GGUF, shards and all
 scripts/fetch-embed-models.sh   fetch the embedding GGUF (BAAI/bge-m3 by default)
 scripts/serve-embed.sh          the embedding endpoint the worker relays to
-scripts/build-llama.sh          build the llama-server that serves the embeddings
+scripts/build-snr-dependencies.sh  build pinned native GGML/tokenizer libraries
 registry/run-registry.sh        the private registry workstations pull images from
 runtime/manifest.json           every pinned version, and the serving profile
-config/server.conf.example      what a deployment must say
-config/gpu.conf.example         which card it may use
+config/gpu.conf.example         explicit device allocation
 embed/                          the embedding worker's boundary — see its README
 ```
 
@@ -38,8 +35,8 @@ The client owns what the answer means: retrieval semantics, corpus identity,
 the vector database, the agent runtime, standards handling, and orchestration
 of the remote host.
 
-The server owns what the machine does: starting the inference process,
-loading weights, choosing a GPU, encoding.
+The server owns what the machine does: loading the worker weights, maintaining per-session state, executing attention
+and MoE, and optional remote encoding. The client owns the worker lifecycle.
 
 The client (`src/client/`) must never depend on the server (`src/server/`,
 `server/`): no client source includes a server header. Tests may look at

@@ -1,6 +1,6 @@
 # Embedding worker
 
-The client offloads corpus embedding to a machine with a GPU. This directory
+The client may offload corpus embedding to a trusted worker machine. The native reference encoder runs on CPU. This directory
 is what that machine runs: a wire format and a worker that speaks it. The
 sources live under `src/`:
 
@@ -13,7 +13,7 @@ sources live under `src/`:
 
 The worker computes nothing itself. It relays the request to the
 OpenAI-compatible `/v1/embeddings` endpoint of its own host — a
-`llama-server` in router mode serving the GGUF embedding models
+the native `spearka-embed-native` encoder serving the GGUF embedding models
 (`server/scripts/serve-embed.sh`) — and returns the vectors in the protocol's
 format.
 
@@ -51,7 +51,7 @@ manifest's default embedding models (`embedding.default_models`) into
 `<runtime>/models/embed`, and writes
 the launcher `<runtime>/embed/run-worker.sh`. The launcher pins the card
 named in `<runtime>/embed/gpu.conf` and, unless `SPEARKA_EMBED_URL` names an
-endpoint already, starts the runtime's `llama-server` on loopback with those
+endpoint already, starts the runtime's native embedding endpoint on loopback with those
 models (it is reused by later requests) before it runs the worker.
 
 By hand, the same thing is:
@@ -138,7 +138,7 @@ from "this command is not a worker".
 
 ## Vectors and earlier indexes
 
-The GGUF models served by `llama-server` do not reproduce, bit for bit, the
+The GGUF models served by the native encoder do not reproduce, bit for bit, the
 vectors of the PyTorch models the Python implementation computed with. An
 index built before the port is rebuilt, never extended
 (`doc/source/using/retrieval.rst`).

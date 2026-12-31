@@ -8,14 +8,15 @@ The server side of a SPEARKA deployment is a directory, not a package:
 .. code-block:: text
 
    <runtime>/
-     llama.cpp/        a pinned revision of llama.cpp, built
+     llama.cpp/        pinned native libraries, built
+     snr/              native block worker, built
      models/gguf/      the served weights
      embed/            the embedding worker (spearka-embed-server), built, and its launcher
      models/embed/     the embedding models, GGUF
-     config/           server.conf and gpu.conf
+     config/           snr.conf and gpu.conf
      log/              empty; whatever supervises the server owns the output
 
-Nothing in it is in Git.  It is 49 GB of weights, a CUDA build tree and the
+Nothing in it is in Git.  It is 49 GB of weights, native build trees and the
 embedding models — a repository that held them is a repository nobody can
 clone.  So the contents are *described* in the checkout and reconstructed
 on the machine:
@@ -38,7 +39,7 @@ of them is immutable:
 llama.cpp                     a full 40-character commit, never a branch
 model shards                  exact byte sizes and the publisher's sha256
 embedding models              exact revisions, byte sizes and sha256
-serving defaults              the numbers the profile was measured at
+runtime profile               the scope and limits of prior qualification
 ============================  ==================================================
 
 The llama.cpp pin is the one worth dwelling on.  ``git clone`` with no
@@ -81,19 +82,15 @@ The bootstrap orchestrates; it does not reimplement.
 
 * the model download is ``server/scripts/fetch-model.sh`` — which already
   resolves a shard set from any one member's name and resumes with ``-c``;
-* the build is ``server/inference/install-llamacpp.sh`` — which already
-  picks a CUDA compiler new enough for the target architecture;
-* the serving command is ``server/inference/serve.sh``;
+* the build uses ``server/scripts/build-snr-dependencies.sh`` and the
+  native ``src/server/snr`` CMake target ``snr-block-server``;
+* the worker is started over SSH by the client, with no listening service;
 * the embedding models come from ``server/scripts/fetch-embed-models.sh``, and
   the embedding endpoint the worker relays to is started by
   ``server/scripts/serve-embed.sh``.
 
-That last one matters for verification.  ``--verify`` does not describe what
-it thinks the command line would be: it runs the real launcher against a
-stub binary that prints its own argv, so precedence, the mixture-of-experts
-guess and the fixed flags are *exercised* rather than assumed.  A second
-description of the command line could drift from the launcher that actually
-serves; the launcher itself cannot.
+Verification checks the pinned dependency revision, the native worker
+binary and its dependency closure. It does not start inference.
 
 
 Idempotency
@@ -117,10 +114,9 @@ embedding worker     ``spearka-embed-server`` built, the
 configuration        present — and then left alone entirely
 ===================  =============================================================
 
-Configuration is never overwritten.  ``server.conf`` is generated from the
-manifest defaults the first time and is the deployment's thereafter: a
-second run that reset an operator's context size to the profile's would be
-exactly the drift this file exists to end.  Logs are never touched.
+Configuration is never overwritten. ``snr.conf`` is generated with the native
+worker and shard paths the first time, and remains the deployment's thereafter.
+Logs are never touched.
 
 
 Integrity
