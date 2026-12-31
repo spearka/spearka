@@ -493,6 +493,14 @@ run_on_host() {
     if [ "$ACTION" = restart ]; then
         "$client" -- 'test -x "$SPEARKA_SOURCE/docker/spearka-connect"' 2>/dev/null ||
             die "the session host does not answer, or has no checkout: nothing was stopped"
+        # Older launchers may have bound the entire home as the implicit
+        # work tree. Such a container cannot be made maintenance-safe in
+        # place. Do not stop or restart a working bridge in that case.
+        "$client" -- 'root=$(readlink -m "${SPEARKA_LAUNCH_ROOT:-.}") &&
+            protected=$(readlink -m "$HOME/.local/state/spearka-maintenance") &&
+            case "$root" in /) exit 1;; esac &&
+            case "$protected/" in "$root/"*) exit 1;; *) exit 0;; esac' 2>/dev/null ||
+            die "the session host launch root is not maintenance-safe or cannot be verified: nothing was stopped; relaunch in the SPEARKA checkout"
         check_state
         migrate_legacy_mode
         stop_all

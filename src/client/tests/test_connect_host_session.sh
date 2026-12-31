@@ -134,7 +134,11 @@ connect host stop || fail "stop: $(cat "$tmp/out")"
 cat > "$tmp/bin/spearka-session" <<'EOF'
 #!/bin/bash
 [ ! -e "$TEST_DOWN" ] || exit 125
-printf '%s\n' "${@: -1}" >> "$TEST_LOG"
+command="${@: -1}"
+printf '%s\n' "$command" >> "$TEST_LOG"
+case "$command" in
+    root=*) exec sh -c "$command" ;;
+esac
 EOF
 chmod +x "$tmp/bin/spearka-session"
 export TEST_DOWN="$tmp/down" TEST_LOG="$tmp/session.log" SPEARKA_SESSION_SOCKET=/run/spearka-session/host.sock
@@ -143,6 +147,12 @@ connect container start --no-net-watch || fail "a bridge in the container: $(cat
 connect container restart --host-session && fail "a host that does not answer was accepted"
 connect container status || fail "the bridge was stopped for a host that does not answer"
 rm "$tmp/down"
+SPEARKA_LAUNCH_ROOT="$home" connect container restart --host-session &&
+    fail "home launch root accepted"
+grep -q 'not maintenance-safe.*nothing was stopped' "$tmp/out" ||
+    fail "no isolation explanation: $(cat "$tmp/out")"
+connect container status || fail "unsafe restart stopped the bridge"
+export SPEARKA_LAUNCH_ROOT="$src"
 connect container restart --auto --spearka-arg "a 'b" --host-session || fail "from a container: $(cat "$tmp/out")"
 connect container status && fail "the bridge of the container still runs"
 printf '%s\n' '#!/bin/sh' 'printf "%s\n" "$@"' > "$src/docker/spearka-connect"

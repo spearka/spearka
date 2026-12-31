@@ -127,6 +127,16 @@ while the bridge goes on.  From the next container, the same command gives it
 the new one.  ``start``, ``status`` and ``stop`` take the option too and are then
 about the bridge of the host.  A session the bridge drives cannot do this.
 
+An explicit host-session launch from the home directory uses the SPEARKA
+checkout as its work tree when available, rather than mounting the whole
+home. The launcher refuses its generated binds that expose the maintenance
+controller's private state or executable. A restart from an older container
+with an unsafe host launch root is refused before stopping the bridge.
+This is a preliminary check: the Maintenance Controller still independently
+checks all live container mounts. An already running container with an
+unsafe mount must be closed and relaunched; its mounts cannot be changed
+by restarting the bridge.
+
 Without a container, on the host itself, in two terminals:
 
 .. code-block:: console

@@ -321,6 +321,7 @@ MODEL="${SPEARKA_MODEL:-}"
 STATE="${SPEARKA_STATE_DIR:-$(spearka_user_dir "${XDG_STATE_HOME:-$HOME/.local/state}")}"
 KEEP_AWAKE=0
 HOST_SESSION="${SPEARKA_HOST_SESSION:-0}"
+HOST_SESSION_LAUNCH_ROOT=""
 CORPUS=""
 TREE=""
 PULL=0
@@ -1907,6 +1908,14 @@ elif [ -n "$PROJECT_PRIVATE" ] && { [ "$PWD" = "$SPEARKA_PROJECT_ROOT" ] ||
 elif [ -n "$SOURCE" ] && { [ "$PWD" = "$SOURCE" ] || [ "${PWD#"$SOURCE"/}" != "$PWD" ]; }; then
     WORKDIR="$SOURCE_AT${PWD#"$SOURCE"}"
     LAUNCH_ROOT="$SOURCE_AT"
+elif [ "$HOST_SESSION" = 1 ] && [ -z "${SPEARKA_BRIDGE_SESSION:-}" ] &&
+        [ "$(pwd -P)" = "$(readlink -f "$HOME")" ] && [ -n "$SOURCE" ]; then
+    # An operator opening supervision from their home needs the checkout,
+    # not a bind exposing the maintenance controller and its private state.
+    WORKDIR="$SOURCE_AT"
+    LAUNCH_ROOT="$SOURCE_AT"
+    HOST_SESSION_LAUNCH_ROOT="$SOURCE"
+    echo "spearka: host-session from home: working in $SOURCE without mounting the home directory" >&2
 else
     BINDS+=(-v "$PWD:$PWD")
     WORKDIR="$PWD"
@@ -2442,14 +2451,41 @@ host_session_cleanup() {
     [ -z "$HOST_SESSION_DIR" ] || rm -rf "$HOST_SESSION_DIR"
 }
 
+# Check the launcher-generated bind sources before creating a session host. The controller
+# independently validates every live container; never relax its check.
+check_host_session_mounts() {
+    local source spec protected executable i
+    protected="$(readlink -m "$HOME/.local/state/spearka-maintenance")"
+    executable="$(readlink -m "$HOME/.local/bin/spearka-maintenance")"
+    local sources=("$STATE")
+    for ((i=0; i<${#BINDS[@]}; i+=2)); do
+        spec="${BINDS[i+1]}"
+        case "${BINDS[i]}" in
+            -v) sources+=("${spec%%:*}") ;;
+            --mount) source="${spec#*source=}"
+                     sources+=("${source%%,target=*}") ;;
+        esac
+    done
+    for source in "${sources[@]}"; do
+        source="$(readlink -m "$source")" || die "cannot resolve host-session bind source"
+        if [ "$source" = / ] ||
+                [[ "$protected/" == "$source/"* || "$source/" == "$protected/"* ||
+                   "$executable" == "$source" || "$executable" == "$source/"* ]]; then
+            die "host-session bind $source exposes maintenance-controller state or executable; choose a narrower working directory"
+        fi
+    done
+}
+
 start_host_session() {
-    local program base tries
+    local program base tries launch
 
     [ "$HOST_SESSION" = 1 ] || return 0
 
     # Whatever the configuration file says, a session the bridge drives has none.
 
     [ -z "${SPEARKA_BRIDGE_SESSION:-}" ] || return 0
+    check_host_session_mounts
+    launch="${HOST_SESSION_LAUNCH_ROOT:-$PWD}"
     program="$(PATH="$HOME/.local/bin:$PATH" command -v spearka-session)" ||
         die "--host-session needs spearka-session on this machine: scripts/install-maintenance.sh installs it"
 
@@ -2460,9 +2496,10 @@ start_host_session() {
 
     # What spearka-connect --host-session of the container needs, once run here.
 
-    SPEARKA_STATE_DIR="$STATE" SPEARKA_SOURCE="$SOURCE" SPEARKA_LAUNCH_ROOT="$PWD" \
+    (cd "$launch" && \
+        SPEARKA_STATE_DIR="$STATE" SPEARKA_SOURCE="$SOURCE" SPEARKA_LAUNCH_ROOT="$launch" \
         SPEARKA_SESSION_SOCKET="$HOST_SESSION_DIR/host.sock" \
-        setsid "$program" --auto --container "$HOST_SESSION_DIR" \
+        exec setsid "$program" --auto --container "$HOST_SESSION_DIR") \
         </dev/null >"$HOST_SESSION_DIR/log" 2>&1 &
     HOST_SESSION_PID=$!
     for ((tries = 0; tries < 50; tries++)); do

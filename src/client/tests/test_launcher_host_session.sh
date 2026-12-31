@@ -21,6 +21,7 @@ fail() { echo "FAIL: $*" >&2; exit 1; }
 set -eu
 die() { echo "REFUSED: $*"; exit 1; }
 BINDS=()
+[ -z "${TEST_BIND:-}" ] || BINDS+=(-v "$TEST_BIND:/fixture")
 ENVS=()
 STATE=/a/state
 SOURCE=/a/checkout
@@ -56,6 +57,31 @@ run_launcher 0 || fail "a run without the option failed: $(cat "$tmp/out")"
 
 SPEARKA_BRIDGE_SESSION=abc run_launcher 1 || fail "a bridge session failed: $(cat "$tmp/out")"
 [ -z "$(value BINDS)$(value PID)" ] || fail "a bridge session was given a host: $(cat "$tmp/out")"
+
+# A home or controller-state bind is refused before a host is created.
+TEST_BIND="$home" run_launcher 1 && fail "home bind accepted"
+grep -q 'REFUSED:.*exposes maintenance-controller' "$tmp/out" ||
+    fail "no explanation: $(cat "$tmp/out")"
+[ ! -e "$home/.local/state" ] || fail "unsafe bind created host state"
+mkdir -p "$home/.local/state/spearka-maintenance"
+TEST_BIND="$home/.local/state/spearka-maintenance" run_launcher 1 &&
+    fail "maintenance-state bind accepted"
+grep -q 'REFUSED:.*exposes maintenance-controller' "$tmp/out" || fail "state bind not checked"
+ln -s "$home" "$tmp/home-alias"
+TEST_BIND="$tmp/home-alias" run_launcher 1 && fail "symlink to home accepted"
+grep -q 'REFUSED:.*exposes maintenance-controller' "$tmp/out" || fail "symlink not checked"
+
+# Derive the working-directory selection from the real launcher, without Docker.
+mkdir -p "$tmp/checkout"
+(
+    cd "$home" || exit 1
+    HOME="$home" SOURCE="$tmp/checkout" SOURCE_AT=/opt/llm/spearka HOST_SESSION=1
+    CORPUS= TREE= PROJECT_TREE= PROJECT_PRIVATE= REGISTRY= HOST_SESSION_LAUNCH_ROOT=
+    BINDS=(-v "$SOURCE:$SOURCE_AT")
+    eval "$(sed -n '/^# Where the work happens:/,/^# The cross compilers/{ /^# The cross compilers/d; p; }' "$launcher")"
+    [ "$WORKDIR" = "$SOURCE_AT" ] && [ "$LAUNCH_ROOT" = "$SOURCE_AT" ] &&
+        [ "$HOST_SESSION_LAUNCH_ROOT" = "$SOURCE" ] && [ "${#BINDS[@]}" = 2 ]
+) || fail "home supervision must use only the checkout work tree"
 
 # On, without the program: refused, and the message says what installs it.
 
