@@ -176,6 +176,30 @@ sp_val *FakeBackend::attr(const char *name)
 	return NULL;
 }
 
+/** @brief Native SNR declares the threshold that the recorder must preserve. */
+class ThresholdFixture : public FakeBackend {
+public:
+	sp_val *attr(const char *name) override
+	{
+		return sp_streq(name, "context_compress_at") ? spv_int(7168) : FakeBackend::attr(name);
+	}
+};
+
+static void test_native_context_threshold(void)
+{
+	char *dir = sp_fs_mkdtemp("spearka-test-threshold-", NULL, NULL);
+	char *path = sp_path_join(dir, "rec.jsonl", NULL);
+	ThresholdFixture fixture;
+	RecordingBackend *rec = RecordingBackend::create(&fixture, path);
+	SP_EXPECT(rec != NULL);
+	SP_EXPECT_INT(spv_as_int(ModelInference::get_attr(rec, "context_compress_at"), -1), 7168);
+	ReplayBackend *replay = ReplayBackend::create(path, NULL);
+	SP_EXPECT(replay != NULL);
+	SP_EXPECT_INT(spv_as_int(ModelInference::get_attr(replay, "context_compress_at"), -1), 7168);
+	SP_EXPECT(sp_contains(sp_fs_read_text(path), "\"context_compress_at\": 7168"));
+	sp_fs_rmtree(dir, false);
+}
+
 static FakeBackend fake;
 
 /**
@@ -337,6 +361,7 @@ int main(int argc, char **argv)
 	sp_env_set(SESSION_REPLAY_RESULT_KEY_ENV, "k1");
 	sp_env_unset("SPEARKA_CTX");
 	SP_RUN(test_record_and_replay);
+	SP_RUN(test_native_context_threshold);
 	SP_RUN(test_conditions_from_env);
 	SP_RUN(test_env_window);
 

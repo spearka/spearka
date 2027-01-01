@@ -497,11 +497,20 @@ static sp_val *header_conditions(const sp_val *header)
 				SESSION_REPLAY_THINKING_PROFILE_FIELD, sp_repr(profile)));
 	}
 
-	return spv_dict_of(SESSION_REPLAY_CONTEXT_WINDOW_FIELD, spv_int(window),
+	sp_val *fields = spv_dict_of(SESSION_REPLAY_CONTEXT_WINDOW_FIELD, spv_int(window),
 			   SESSION_REPLAY_RESPONSE_CAP_FIELD, spv_int(cap),
 			   SESSION_REPLAY_THINKING_PROFILE_FIELD, spv_str(profile),
 			   SESSION_REPLAY_THINKING_BUDGET_FIELD, budget ? spv_int(budget) : NULL,
 			   NULL);
+	/* Optional in new recordings; historical recordings retain their old guard. */
+	if (spv_has(header, "context_compress_at")) {
+		int64_t limit = token_count(spv_get(header, "context_compress_at"));
+		if (!limit || limit > window)
+			return static_cast<sp_val*>(sp_raise(&ReplayConditionsError,
+				"context_compress_at must be positive and within the recorded context"));
+		spv_set_int(fields, "context_compress_at", limit);
+	}
+	return fields;
 }
 
 /**
@@ -585,6 +594,9 @@ static sp_val *recorded_conditions(ModelInference *inner, int64_t window)
 	spv_set_str(fields, SESSION_REPLAY_THINKING_PROFILE_FIELD, policy->profile);
 	spv_set(fields, SESSION_REPLAY_THINKING_BUDGET_FIELD, spv_copy(policy->budget));
 
+	int64_t compress_at = token_count(ModelInference::get_attr(inner, "context_compress_at"));
+	if (compress_at)
+		spv_set_int(fields, "context_compress_at", compress_at > window ? window : compress_at);
 	return fields;
 }
 
@@ -834,7 +846,7 @@ static RawTurn *raw_turn_from_val(const sp_val *raw)
 /**
  * @brief The attributes a recording backend answers.
  *
- * @param name  "max_tokens", "streams_cancellably", "thinking_label" or "path".
+ * @param name  A recording attribute or the native context-compression threshold.
  * @return The value, or NULL for any other name.
  */
 
@@ -851,6 +863,8 @@ sp_val *RecordingBackend::attr(const char *name)
 	if (sp_streq(name, "thinking_label"))
 		return spv_str(backend->thinking_label());
 
+	if (sp_streq(name, "context_compress_at"))
+		return ModelInference::get_attr(backend->inner, name);
 	if (sp_streq(name, "path"))
 		return spv_str(backend->path);
 
@@ -1166,6 +1180,8 @@ sp_val *ReplayBackend::attr(const char *name)
 	if (sp_streq(name, "context_window"))
 		return backend->context_window();
 
+	if (sp_streq(name, "context_compress_at"))
+		return spv_get(backend->conditions, name);
 	if (sp_streq(name, "response_cap"))
 		return backend->response_cap();
 

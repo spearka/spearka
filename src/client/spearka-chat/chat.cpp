@@ -3147,8 +3147,8 @@ static int model_turn(struct session *s, const char *user_input, sp_val *turn_bu
 		if (!parts->len && sp_streq(sp_or(task_result->terminal_reason, ""),
 					    runtime_terminal_reason_str(
 						    RUNTIME_TERMINAL_REASON_BUDGET_EXHAUSTED)))
-			parts->push(sp_fmt("the prompt fills half of the context window, "
-					   "%lld tokens, %s", (long long)ctx_limit,
+			parts->push(sp_fmt("the prompt reached the context compression threshold (window: "
+					   "%lld tokens, %s)", (long long)ctx_limit,
 					   sp_or(model_io_ctx_source(), "")));
 
 		message = parts->len ? sp_join(" · ", parts) : "no detail recorded";
