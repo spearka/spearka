@@ -1157,13 +1157,13 @@ snr_args() {
     local name value mapped
     BACKEND=()
     for name in HOST WORKER SHARDS MEMORY_LIMIT BLOCKS CONTEXT MAX_NEW_TOKENS SAMPLING PREFILL_BATCH CHECKPOINTS SEED WORKER_THREADS \
-                BACKEND DEVICE HEAD_BACKEND HEAD_DEVICE HEAD_MEMORY_LIMIT HC_CUDA REMOTE_HC_DIR TIMEOUT; do
+                BACKEND DEVICE HEAD_BACKEND HEAD_DEVICE HEAD_MEMORY_LIMIT HC_CUDA REMOTE_HC_DIR VECTORIZED_PREFILL TIMEOUT; do
         name="SPEARKA_SNR_$name"
         value="${!name:-}"
         [ -z "$value" ] || BACKEND+=(-e "$name=$value")
     done
     [ -z "${SPEARKA_TEMP:-}" ] || BACKEND+=(-e "SPEARKA_TEMP=$SPEARKA_TEMP")
-    for name in CLIENT CLIENT_PACKAGE HEAD_PACKAGE PLE_PACKAGE HC_DIR TRANSPORT; do
+    for name in CLIENT CLIENT_PACKAGE HEAD_PACKAGE PLE_PACKAGE HC_DIR LOCAL_BLOCK TRANSPORT; do
         name="SPEARKA_SNR_$name"
         value="${!name:-}"
         [ -n "$value" ] || continue

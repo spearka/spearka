@@ -159,6 +159,23 @@ Unset the remote directory to retain the original split. Automatic CPU/CUDA
 placement remains independent on the two machines. The worker accounts for
 an additional 1 GiB HC allocation budget before selecting a device.
 
+**Local first block (experimental v9):** Set
+``SPEARKA_SNR_LOCAL_BLOCK`` to a readable standalone GGUF containing only the
+original block 0 tensors with matching architecture metadata, in addition to
+the grouped configuration. The client executes block 0 attention, experts,
+hyper-connections and PLE, and the worker executes blocks 1--39. One
+round trip per token or batch replaces three; four-stream residuals are
+still exchanged after PLE over the same authenticated SSH connection.
+A prefix checkpoint stores the local recurrent state, PLE history and
+remote 39-block state together. Automatic local placement uses the same
+CUDA/CPU policy; inadequate GPU memory is handled before the first activation.
+The worker's preflight still conservatively budgets all 40 blocks.
+
+``SPEARKA_SNR_VECTORIZED_PREFILL=1`` additionally enables experimental
+batched recurrent and MoE execution on CUDA workers. It is disabled by
+default: the initial benchmark showed different logits and generated tokens
+from the scalar implementation.
+
 **Privacy trade-off:** grouped placement discloses the full four-stream
 intermediate residual and executes downstream hyper-connections on the
 worker. Text, token IDs, input embeddings, PLE and logits remain local;

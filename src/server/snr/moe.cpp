@@ -714,7 +714,7 @@ int Stage::enable_device_graph(size_t *remaining)
 
 int Stage::run_output(const std::vector<float> &input, std::vector<float> *out) const
 {
-	if (!device_buffer) {
+	if (!device_buffer || input.size() != static_cast<size_t>(hidden)) {
 		Result result;
 		if (run(input, &result) < 0)
 			return -1;

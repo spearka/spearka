@@ -65,7 +65,7 @@ int Session::accept(const Header &header)
 		break;
 
 	case Phase::ATTENTION:
-		expected = attention_op;
+		expected = mode.version == local_first_version ? grouped_op : attention_op;
 		break;
 
 	case Phase::MOE:
@@ -87,11 +87,12 @@ int Session::accept(const Header &header)
 		phase = Phase::FAILED;
 		return SP_RAISE_INT(&ValueError, "SNBK context full: %u tokens", mode.context);
 	}
-	if (header.layer != layer || header.position != token) {
+	const uint32_t expected_layer = mode.version == local_first_version && expected == grouped_op ? 1 : layer;
+	if (header.layer != expected_layer || header.position != token) {
 		phase = Phase::FAILED;
 		return SP_RAISE_INT(&ValueError, "SNBK request for block %u at position %u, "
 				    "expected block %u at position %u", header.layer, header.position,
-				    layer, token);
+				    expected_layer, token);
 	}
 
 	if (batched_version(mode.version) && expected != hello_op) {
@@ -163,7 +164,7 @@ int BlockProtocol::body_size(uint32_t op, uint32_t version)
 		return SP_RAISE_INT(&ValueError, "SNBK checkpoint requires version 5, 6 or 7");
 	case grouped_op:
 	case grouped_op | response_bit:
-		if (version == grouped_checkpoint_version)
+		if (grouped_version(version))
 			return static_cast<int>(grouped_row_size);
 		return SP_RAISE_INT(&ValueError, "grouped stage requires SNBK v8");
 	case attention_op:
@@ -185,7 +186,7 @@ int BlockProtocol::check_mode(const Mode &mode)
 		return 0;
 	if ((mode.version == prefix_version || batched_version(mode.version)) &&
 	    mode.blocks && mode.blocks <= main_blocks &&
-	    (mode.version != grouped_checkpoint_version || mode.blocks == main_blocks) &&
+	    (!grouped_version(mode.version) || mode.blocks == main_blocks) &&
 	    mode.context && mode.context <= (batched_version(mode.version) ? max_batch_context : max_context))
 		return 0;
 
@@ -387,11 +388,12 @@ static std::vector<uint8_t> block_caps(const Mode &mode, uint32_t backend)
 	uint32_t graph = graph_id;
 
 	if (block_located(mode.version))
-		graph = mode.version == grouped_checkpoint_version ? grouped_checkpoint_graph_id :
+		graph = mode.version == local_first_version ? local_first_graph_id :
+			(mode.version == grouped_checkpoint_version ? grouped_checkpoint_graph_id :
 			(mode.version == large_checkpoint_version ? large_checkpoint_graph_id :
 			(mode.version == wide_checkpoint_version ? wide_checkpoint_graph_id :
 			(mode.version == checkpoint_version ? checkpoint_graph_id :
-			(batched_version(mode.version) ? batch_graph_id : (prefix ? prefix_graph_id : chain_graph_id)))));
+			(batched_version(mode.version) ? batch_graph_id : (prefix ? prefix_graph_id : chain_graph_id))))));
 
 	FfnProtocol::put32(caps.data(), graph);
 	FfnProtocol::put32(caps.data() + 4, block_located(mode.version) ? mode.blocks : model_block);

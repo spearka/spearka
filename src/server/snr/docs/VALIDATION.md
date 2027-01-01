@@ -180,3 +180,41 @@ The grouped protocol reduces 80 stage round trips to three per token or
 batch; raw text, token IDs, input embeddings, PLE and logits stay local,
 but four-stream residuals after PLE are visible to the remote worker.
 No deployment or qualification claim is made by this benchmark.
+
+### Local first block and batched prefill candidate (2027-01-01)
+
+Same 97-token input, 32 generated tokens, context 512, greedy Q8_0
+fixture, batch limit 128, CUDA on both peers, separate sequential sessions.
+No other project or deployed container was changed. One vectorized trial
+overlapped the authorized block-0 transfer and was excluded; the clean trial
+ran after the transfer and SHA-256 verification.
+
+| Candidate | Prefill (s) | Decode (s) | Prefill tok/s | Decode tok/s |
+| --- | ---: | ---: | ---: | ---: |
+| v8 scalar grouped | 2.42987 | 2.11273 | 39.92 | 15.15 |
+| v8 vectorized | 2.15784 | 2.14126 | 44.95 | 14.94 |
+| v9 scalar local block 0 | 2.30325 | 1.71058 | 42.12 | 18.71 |
+| v9 vectorized | 2.16948 | 1.74606 | 44.71 | 18.33 |
+
+v9 transfers 8,390,872 protocol bytes (v8: 12,589,400) and uses one
+stage round trip instead of three. All 32 generated tokens, the text
+and all final FP32 logits match v8 scalar byte-for-byte. The vectorized
+candidates match one another but differ from the scalar reference, so
+vectorization remains explicitly opt-in and is not qualified.
+The v9 scalar warm session restored a 64-token prefix following an
+unrelated request. Prefill took 0.81639 s instead of 2.30325 s cold
+(2.82x); all tokens, text and final logits were identical.
+A separate v9 smoke request with a 1 MiB head limit selected local CPU
+for the HC, head and complete block 0, and CUDA on the worker; it
+completed 97 input and 2 generated tokens.
+The server CPU fallback is unchanged but has not been requalified in
+v9. The server conservatively budgets all 40 blocks although it loads
+only 39 in v9. The local checkpoint stores block 0's recurrent history
+and delta state plus PLE history; the server snapshots blocks 1--39.
+The authorized standalone package contains 21 block-0 tensors
+(910,142,208 tensor bytes; package SHA-256
+82257697d0fcca920b10a1cd98532d9ea70050d0fe33f1136fa4babfef651f90).
+Evidence: build/qualification-20270101-gpu/grouped/{benchmark,vector-clean,
+local-first,local-first-vector,local-first-warm,local-first-cpu-fallback}.
+Isolated native benchmarking only: no claim of qualified Docker, real
+harness tool calls or production deployment for this candidate.

@@ -206,6 +206,8 @@ def parse_options():
 			    help="CUDA device of the worker, with the cuda backend (default: 0)")
 	parser.add_argument("--rounds", type=int, help="ffn: synthetic requests (default: 20)")
 	parser.add_argument("--verify", action="store_true", help="ffn only")
+	parser.add_argument("--local-block", metavar="FILE", help="local block 0 GGUF; requires grouped mode")
+	parser.add_argument("--vectorized-prefill", action="store_true", help="experimental batched server prefill")
 	parser.add_argument("--remote-hc-dir", metavar="DIR", help="explicit grouped v8 placement: remote HC packages of blocks 1..39")
 	parser.add_argument("--hc-package", metavar="FILE", action="append",
 			    help="block: local hyper-connection weights, never sent; repeat it for "
@@ -271,6 +273,8 @@ def parse_options():
 			    help="generate, with --session: one prompt per line, read in order; "
 				"its end ends the session")
 	options = parser.parse_args()
+	if (options.local_block or options.vectorized_prefill) and not options.remote_hc_dir:
+		parser.error("local block and vectorized prefill require grouped mode")
 	if options.remote_hc_dir is not None and (options.mode != "generate" or not options.checkpoints or
 	    options.blocks != 40 or not os.path.isabs(options.remote_hc_dir)):
 		parser.error("--remote-hc-dir needs an absolute path, generate checkpoints and --blocks 40")
@@ -542,7 +546,11 @@ def run_session(options, worker, client):
 	if options.progress_file is not None:
 		client.extend(("--session-progress", options.progress_file))
 	if options.remote_hc_dir is not None:
-		worker.extend(("--protocol", "8", "--hc-dir", options.remote_hc_dir))
+		worker.extend(("--protocol", "9" if options.local_block else "8", "--hc-dir", options.remote_hc_dir))
+		if options.local_block:
+			client.extend(("--local-block", options.local_block))
+		if options.vectorized_prefill:
+			worker.extend(("--vectorized-prefill", "1"))
 		client.extend(("--checkpoints", "--grouped"))
 	elif options.checkpoints:
 		worker.extend(("--protocol", "7" if (options.prefill_batch or 1) > 32 else ("6" if (options.prefill_batch or 1) > 8 else "5")))

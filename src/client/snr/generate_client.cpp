@@ -94,6 +94,7 @@ class SplitEngine final : public generation::Engine
 	struct Prefix {
 		std::vector<int32_t> tokens;
 		ple::SequenceState ple = {};
+		linear::RecurrentState local = {};
 	};
 	std::array<Prefix, block::checkpoint_slots> prefixes;
 	std::vector<int32_t> observed;
@@ -133,7 +134,7 @@ public:
 	unsigned prefill_batch(void) const override { return batch; }
 	unsigned prefill_limit(uint32_t position) const override
 	{
-		if (mode.version == block::large_checkpoint_version || mode.version == block::grouped_checkpoint_version) {
+		if (mode.version == block::large_checkpoint_version || block::grouped_version(mode.version)) {
 			for (uint32_t boundary : {64u, 256u, 1024u, 4096u})
 				if (position < boundary)
 					return std::min(batch, boundary - position);
@@ -178,7 +179,7 @@ int SplitEngine::check_model(void) const
 int SplitEngine::create(const ClientOptions &opts)
 {
 	batch = opts.batch;
-	mode = {opts.packages.grouped ? block::grouped_checkpoint_version : opts.checkpoints ? (batch > block::max_wide_batch_rows ? block::large_checkpoint_version :
+	mode = {opts.packages.local_block ? block::local_first_version : opts.packages.grouped ? block::grouped_checkpoint_version : opts.checkpoints ? (batch > block::max_wide_batch_rows ? block::large_checkpoint_version :
 		(batch > block::max_batch_rows ? block::wide_checkpoint_version : block::checkpoint_version)) :
 		(batch > 1 ? block::batch_version : block::prefix_version),
 		static_cast<uint32_t>(opts.packages.hc.size()),
@@ -208,13 +209,15 @@ int SplitEngine::create(const ClientOptions &opts)
 		else
 			rc = output.place(opts.placement);
 	}
+	if (!rc)
+		rc = runner.place_local();
 	if (opts.head_backend && !strcmp(opts.head_backend, "auto")) {
 		if (rc < 0 && (sp_err_is(&MemoryError) || sp_err_is(&RuntimeError))) {
 			fprintf(stderr, "SNR local auto fallback to CPU: %s\n", sp_err_msg());
 			runner.unplace_hc();
 			output.unplace();
 			sp_err_clear();
-			rc = 0;
+			rc = runner.place_local();
 		}
 		if (!rc)
 			fprintf(stderr, "SNR local auto selected %s\n", output.device_bytes() ? "cuda" : "cpu");
@@ -294,7 +297,7 @@ int SplitEngine::prepare(const std::vector<int32_t> &fresh, std::vector<int32_t>
 	if (!reuse_current) {
 		if (client->control(block::restore_op, slot, static_cast<uint32_t>(best)) < 0)
 			return -1;
-		runner.restore(slot ? &prefixes[slot - 1].ple : nullptr);
+		runner.restore(slot ? &prefixes[slot - 1].ple : nullptr, slot ? &prefixes[slot - 1].local : nullptr);
 		if (slot)
 			*kept = prefixes[slot - 1].tokens;
 		else
@@ -321,7 +324,9 @@ int SplitEngine::checkpoint_prefill(const std::vector<int32_t> &tokens, uint32_t
 		if (client->control(block::checkpoint_op, static_cast<uint32_t>(i + 1),
 				    static_cast<uint32_t>(observed.size())) < 0)
 			return -1;
-		prefixes[i] = {observed, runner.sequence()};
+		prefixes[i] = {observed, runner.sequence(), {}};
+		if (runner.save_local(&prefixes[i].local) < 0)
+			return -1;
 	}
 	return 0;
 }
@@ -774,6 +779,8 @@ static int client_options(int argc, char **argv, ClientOptions *opts)
 
 		if (!strcmp(argv[i], "--hc-package"))
 			value = &opts->packages.hc.emplace_back(nullptr);
+		else if (!strcmp(argv[i], "--local-block"))
+			value = &opts->packages.local_block;
 		else if (!strcmp(argv[i], "--ple-package"))
 			value = &opts->packages.ple;
 		else if (!strcmp(argv[i], "--client-package"))
@@ -805,6 +812,8 @@ static int client_options(int argc, char **argv, ClientOptions *opts)
 				    "one --hc-package for each block are required");
 	if (opts->chat && opts->run.parse_special)
 		return SP_RAISE_INT(&ValueError, "--chat and --parse-special are incompatible");
+	if (opts->packages.local_block && !opts->packages.grouped)
+		return SP_RAISE_INT(&ValueError, "--local-block requires --grouped");
 	if (opts->packages.grouped && (!opts->checkpoints || opts->packages.hc.size() != block::main_blocks))
 		return SP_RAISE_INT(&ValueError, "--grouped requires checkpoints and all 40 blocks");
 	if (opts->batch > block::max_batch_rows && !opts->checkpoints)

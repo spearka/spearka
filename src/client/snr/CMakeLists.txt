@@ -157,7 +157,8 @@ if(SNR_TOKENIZER_ROOT)
   target_link_libraries(snr-head-verify PRIVATE snrhead)
 
   # The local half of the blocks, common to the two clients of the block worker.
-  add_library(snrmodel STATIC EXCLUDE_FROM_ALL model.cpp)
+  add_library(snrmodel STATIC EXCLUDE_FROM_ALL model.cpp
+    ../../server/snr/block_roster.cpp ../../server/snr/linear_attn.cpp ../../server/snr/moe.cpp)
   target_compile_options(snrmodel PRIVATE -Wall -Wextra)
   target_link_libraries(snrmodel PUBLIC snrhc snr_ple snrblockprotocol)
   if(SNR_HEAD_CUDA_BUILD)

@@ -11,6 +11,8 @@
 #include <client/snr/hc.h>
 #include <client/snr/ple.h>
 #include <common/snr/block.h>
+#include <server/snr/linear_attn.h>
+#include <server/snr/moe.h>
 
 #include <vector>
 
@@ -47,6 +49,7 @@ enum Step {
 struct Packages {
 	std::vector<const char *> hc;
 	const char *ple = NULL;		/* Required from two blocks on. */
+	const char *local_block = NULL; /* Optional local block 0 weights. */
 	bool grouped = false; /* Only block 0 has local HC in SNBK v8. */
 	int hc_device = -1; /* Optional CUDA device for HC pre-mixers. */
 };
@@ -132,6 +135,8 @@ public:
 
 	/** @brief Runs consecutive residuals through one block over SNBK version 4. */
 
+	int run_local(linear::RecurrentStage &mixer, linear::RecurrentState *state, moe::Stage &mixture,
+		const std::vector<float> &initial, std::vector<float> *last);
 	int run_batch(BlockClient *client, uint32_t position, const std::vector<std::vector<float>> &initial,
 		      std::vector<std::vector<float>> *last);
 
@@ -156,6 +161,11 @@ class ModelRunner
 {
 	BlockRunner blocks[main_blocks];
 	ggml_backend_t hc_backend = NULL;
+	ggml_backend_t local_cpu = NULL;
+	const char *local_path = NULL;
+	linear::RecurrentStage local_mixer = {};
+	linear::RecurrentState local_state = {};
+	moe::Stage local_mixture = {};
 	uint32_t count = 0;
 	uint32_t local_count = 0;
 	ple::PleStage memory = {};
@@ -181,6 +191,9 @@ public:
 
 	/** @brief Places HC pre-mixers after loading the CPU weights. */
 	int place_hc(int device);
+	int place_local();
+	void unplace_local();
+	int save_local(linear::RecurrentState *snapshot) const;
 
 	/** @brief Drops all HC device copies without losing the CPU weights. */
 	void unplace_hc(void);
@@ -215,7 +228,7 @@ public:
 	/** @brief Local PLE history, kept entirely on the client. */
 	const ple::SequenceState &sequence() const { return history; }
 	/** @brief Restores a previously saved local PLE history, or the empty state. */
-	void restore(const ple::SequenceState *state);
+	void restore(const ple::SequenceState *state, const linear::RecurrentState *local = nullptr);
 
 	/** @brief Prints the durations of the steps. */
 

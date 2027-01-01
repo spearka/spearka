@@ -63,10 +63,17 @@ constexpr uint32_t max_large_batch_rows = 128;
 /* v8 preserves block 0 and local PLE, then groups blocks 1..39 on the worker. */
 constexpr uint32_t grouped_checkpoint_version = 8;
 constexpr uint32_t grouped_checkpoint_graph_id = 0x51424c37;
+/* v9 keeps all of block 0 on the client. */
+constexpr uint32_t local_first_version = 9;
+constexpr uint32_t local_first_graph_id = 0x51424c38;
+constexpr bool grouped_version(uint32_t version)
+{
+	return version == grouped_checkpoint_version || version == local_first_version;
+}
 constexpr bool checkpointed_version(uint32_t version)
 {
 	return version == checkpoint_version || version == wide_checkpoint_version ||
-	       version == large_checkpoint_version || version == grouped_checkpoint_version;
+	       version == large_checkpoint_version || grouped_version(version);
 }
 constexpr bool batched_version(uint32_t version)
 {
@@ -74,7 +81,7 @@ constexpr bool batched_version(uint32_t version)
 }
 constexpr uint32_t batch_capacity(uint32_t version)
 {
-	return (version == large_checkpoint_version || version == grouped_checkpoint_version) ? max_large_batch_rows :
+	return (version == large_checkpoint_version || grouped_version(version)) ? max_large_batch_rows :
 	       (version == wide_checkpoint_version ? max_wide_batch_rows : max_batch_rows);
 }
 
@@ -386,7 +393,7 @@ public:
 	 */
 
 	int finish(void);
-	bool grouped_mode(void) const { return mode.version == grouped_checkpoint_version; }
+	bool grouped_mode(void) const { return grouped_version(mode.version); }
 };
 
 }

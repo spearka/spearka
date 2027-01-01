@@ -5,6 +5,7 @@
 #include <client/snr/model.h>
 
 #include <fcntl.h>
+#include <ggml-cpu.h>
 #include <cstdlib>
 #ifdef SNR_HC_CUDA
 #include <ggml-cuda.h>
@@ -220,6 +221,20 @@ void BlockRunner::batch_totals(double totals[STEP_COUNT]) const
 		totals[i] += batch_elapsed[i];
 }
 
+int BlockRunner::run_local(linear::RecurrentStage &mixer, linear::RecurrentState *state,
+			   moe::Stage &mixture, const floats &initial, floats *last)
+{
+	floats mixed, inject, result, middle;
+	if (attn.pre(initial, &mixed, &inject) < 0 ||
+	    mixer.run(mixed, state, &result) < 0 ||
+	    attn.post(initial, result, inject, &middle) < 0 ||
+	    ffn.pre(middle, &mixed, &inject) < 0 ||
+	    mixture.run_output(mixed, &result) < 0 ||
+	    ffn.post(middle, result, inject, last) < 0)
+		return -1;
+	return 0;
+}
+
 int ModelRunner::create(const Packages &packages)
 {
 	uint32_t layer;
@@ -233,6 +248,7 @@ int ModelRunner::create(const Packages &packages)
 	if (packages.grouped && count != main_blocks)
 		return SP_RAISE_INT(&ValueError, "grouped SNR needs all 40 blocks");
 	local_count = packages.grouped ? 1 : count;
+	local_path = packages.local_block;
 	for (layer = 0; layer < local_count; layer++)
 		if (blocks[layer].create(packages.hc[layer], layer) < 0)
 			return -1;
@@ -281,8 +297,56 @@ int ModelRunner::place_hc(int device)
 #endif
 }
 
+int ModelRunner::place_local()
+{
+	if (!local_path)
+		return 0;
+	ggml_backend_t backend = hc_backend;
+	if (backend) {
+		size_t available = 0, total = 0;
+		ggml_backend_dev_memory(ggml_backend_get_device(backend), &available, &total);
+		if (available < size_t{1536} * 1024 * 1024)
+			return SP_RAISE_INT(&MemoryError, "local block 0 needs 1.5 GiB free");
+	} else {
+		local_cpu = ggml_backend_cpu_init();
+		if (!local_cpu)
+			return SP_RAISE_INT(&RuntimeError, "cannot open local block CPU");
+		ggml_backend_cpu_set_n_threads(local_cpu, 8);
+		backend = local_cpu;
+	}
+	const std::vector<std::string> paths = {local_path};
+	if (linear::RecurrentStage::create(&local_mixer, backend, paths, 0) < 0 ||
+	    moe::Stage::create(&local_mixture, backend, paths, 0) < 0)
+		return -1;
+	if (hc_backend) {
+		size_t budget = size_t{64} * 1024 * 1024;
+		if (local_mixer.enable_device_state() < 0 ||
+		    local_mixer.enable_device_graph(&budget) < 0 ||
+		    local_mixture.enable_device_graph(&budget) < 0)
+			return -1;
+	}
+	local_mixer.reset(&local_state);
+	fprintf(stderr, "SNR local block 0 backend=%s\n", hc_backend ? "cuda" : "cpu");
+	return 0;
+}
+
+void ModelRunner::unplace_local()
+{
+	local_mixture.close();
+	local_mixer.close();
+	if (local_cpu)
+		ggml_backend_free(local_cpu);
+	local_cpu = NULL;
+}
+
+int ModelRunner::save_local(linear::RecurrentState *snapshot) const
+{
+	return local_path ? local_mixer.save(local_state, snapshot) : 0;
+}
+
 void ModelRunner::unplace_hc(void)
 {
+	unplace_local();
 	for (BlockRunner &block : blocks)
 		block.unplace();
 	if (hc_backend)
@@ -303,8 +367,14 @@ int32_t ModelRunner::ple_eos(void) const
 	return count > ple_layer ? memory.eos_token() : -1;
 }
 
-void ModelRunner::restore(const ple::SequenceState *state)
+void ModelRunner::restore(const ple::SequenceState *state, const linear::RecurrentState *local)
 {
+	if (local_path) {
+		if (local)
+			local_mixer.restore(*local, &local_state);
+		else
+			local_mixer.reset(&local_state);
+	}
 	if (state)
 		history = *state;
 	else
@@ -340,7 +410,7 @@ int ModelRunner::run(BlockClient *client, uint32_t position, int32_t token, cons
 			current.swap(result[0]);
 			break;
 		}
-		if (blocks[layer].run(client, position, current, &next) < 0)
+		if ((layer == 0 && local_path ? blocks[0].run_local(local_mixer, &local_state, local_mixture, current, &next) : blocks[layer].run(client, position, current, &next)) < 0)
 			return -1;
 		current.swap(next);
 	}
@@ -390,7 +460,12 @@ int ModelRunner::run_batch(BlockClient *client, uint32_t position, const std::ve
 			current.swap(next);
 			break;
 		}
-		if (blocks[layer].run_batch(client, position, current, &next) < 0)
+		if (!layer && local_path) {
+			next.assign(n, {});
+			for (size_t i = 0; i < n; i++)
+				if (blocks[0].run_local(local_mixer, &local_state, local_mixture, current[i], &next[i]) < 0)
+					return -1;
+		} else if (blocks[layer].run_batch(client, position, current, &next) < 0)
 			return -1;
 		current.swap(next);
 	}
