@@ -4,6 +4,110 @@ Glossary
 ########
 
 .. glossary::
+   :sorted:
+
+   SPEARKA
+      Specification-driven Platform for Embedded Agentic Reasoning with
+      Knowledge and Adaptation. An engineering agent specializing in embedded
+      systems development, with controlled execution and verifiable evidence.
+
+   SNR
+      Secure & eNergy-aware Reasoning. SPEARKA's native distributed inference
+      mechanism: the client retains text, tokenization, embeddings and the
+      output head; a remote worker computes attention and feed-forward stages
+      over an authenticated SSH channel. Only activations and protocol control
+      metadata cross that channel, not raw prompts or token IDs. This reduces
+      exposure of source data but does not rule out reconstruction from
+      activations. See :ref:`snr_backend` for the split and threat model.
+
+   LLM
+      Large Language Model. A neural model that generates text by predicting
+      the next token from its context.
+
+   RAG
+      Retrieval-Augmented Generation. Relevant passages retrieved from local
+      corpora are added to the model's context before inference.
+
+   CPU
+      Central Processing Unit. General-purpose processor; SNR can execute
+      inference on CPU when CUDA placement is unavailable or cannot fit.
+
+   GPU
+      Graphics Processing Unit. Parallel accelerator used for tensor
+      computation in SNR on client and server independently.
+
+   CUDA
+      Compute Unified Device Architecture. NVIDIA's GPU computing platform.
+
+   VRAM
+      Video Random Access Memory. Device memory for GPU-resident weights,
+      computation buffers and persistent model states.
+
+   GGML
+      Tensor computation library used by the native SNR runtime. Its CPU and
+      CUDA implementations execute the same distributed model graph.
+
+   GGUF
+      Binary file format for storing model tensors and metadata. SNR packages
+      contain the weights and metadata for the local and remote model stages.
+
+   Token
+      One unit of a model's vocabulary, obtained from text by tokenization.
+      Token IDs stay on the SNR client.
+
+   Embedding
+      A numerical vector representing a token or text. Token embeddings enter
+      the Transformer; retrieval embeddings support similarity search.
+
+   Activation
+      An intermediate tensor produced by the model. SNR exchanges activations
+      rather than raw conversation text between client and worker.
+
+
+   HC
+      Hyper-Connection. Learned mixing of model streams around a Transformer
+      stage; in SNR these operations are local to the client.
+
+   PLE
+      Per-Layer Embedding. Learned token-dependent embeddings used at
+      individual model layers and accessed locally by the SNR client.
+
+   MoE
+      Mixture of Experts. A feed-forward architecture that routes each token
+      to selected expert networks; its main computation runs on the SNR worker.
+
+   KV cache
+      Key-value cache. Stored attention keys and values that avoid recomputing
+      the previous context; linear-attention blocks instead retain recurrent
+      state. SNR persists both kinds of Transformer state.
+
+   Prefill
+      Evaluation of the input context before generation. When a matching
+      checkpoint is restored, only the unmatched suffix needs evaluation.
+
+   Decode
+      Autoregressive generation of new tokens after prefill.
+
+   SNR checkpoint
+      A saved, compatible model state at a token-prefix boundary, including
+      worker attention and recurrent states and corresponding client state.
+      Restoration avoids recomputing a matching prefix.
+
+   SNBK
+      Wire identifier of the native SNR block protocol, carried over SSH.
+      Its version defines capabilities such as state persistence and batching.
+
+   SSH
+      Secure Shell. Authenticated, encrypted transport used to launch the
+      remote SNR worker and exchange binary protocol messages.
+
+   MCP
+      Model Context Protocol. Protocol for exposing external tools and
+      capabilities to the harness.
+
+   Maintenance Controller
+      Independent host-side component that coordinates SPEARKA maintenance,
+      controlled redeployment, and session recovery.
 
    Request class
       What a request is, read from its own words and from whether a standard

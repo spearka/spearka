@@ -43,7 +43,10 @@ did, the normative reasoning about a bound standard, and the compliance
 evidence that judges a change — and computes its verdicts from that evidence on
 the :term:`final source state`. Each turn is given the context of its own workspace —
 rules, skills, knowledge, project metadata and external capabilities — selected
-deterministically by workspace and request class.
+deterministically by workspace and request class. Its native distributed
+inference mechanism is :term:`SNR` (Secure & eNergy-aware Reasoning); see
+:ref:`snr_backend` for the client/server split and the :ref:`glossary` for
+the terminology.
 
 .. rst-class:: left
 

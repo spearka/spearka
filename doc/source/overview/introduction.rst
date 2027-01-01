@@ -22,7 +22,9 @@ a platform specializing in **embedded systems development**: firmware,
 device drivers, board support, real-time and operating-system software.
 It targets engineering work where an agent must reason from an authoritative
 technical source, inspect an implementation, change it under control, and keep
-the evidence for every conclusion it reports.
+the evidence for every conclusion it reports. Its native inference mechanism,
+:term:`SNR` (Secure & eNergy-aware Reasoning), distributes computations
+between the client and a remote worker (:ref:`snr_backend`).
 
 It is not a retrieval front-end, not a general coding assistant, and not tied
 to one standard. Its design rests on keeping six things apart that a single

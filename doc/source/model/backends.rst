@@ -3,7 +3,7 @@
 Native SPEARKA inference
 ########################
 
-SNR (Secure & eNergy-aware Reasoning) is the only text-generation mechanism
+:term:`SNR` (Secure & eNergy-aware Reasoning) is the only text-generation mechanism
 of SPEARKA. The harness uses ModelInference directly: there is no selectable
 chat provider and no HTTP inference endpoint. Claude Code is a separate
 executable in the container.
@@ -11,7 +11,7 @@ executable in the container.
 .. _backend_ports:
 
 The worker is launched over an authenticated SSH channel by the client; there
-is no public chat inference port. RAG uses its independent native embedding
+is no public chat inference port. Retrieval-Augmented Generation (:term:`RAG`) uses its independent native embedding
 endpoint.
 
 .. _snr_backend:
@@ -20,8 +20,8 @@ The SNR mechanism
 *****************
 
 SNR generates text using the distributed native runtime.
-The tokenizer, the embedding, the hyper-connections, the PLE and the output head
-run on this machine. The attention and the MoE run on a remote worker, reached
+The tokenizer, the embedding, the hyper-connections (:term:`HC`), the per-layer embeddings (:term:`PLE`) and the output head
+run on this machine. The attention and the mixture of experts (:term:`MoE`) run on a remote worker, reached
 over SSH. No inference server is involved, and an SNR failure never selects another mechanism.
 
 It serves the session, and two diagnostics: a text-only chat and one raw prompt.
