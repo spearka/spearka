@@ -32,6 +32,10 @@ RUN if ! { ldconfig -p | grep -q libepoxy && python3 -c "import elftools"; } 2>/
     fi
 COPY --from=tools / /
 
+# Old content layers may carry the former embedding/chat HTTP executable.
+# Remove only SPEARKA-owned copies when laying native SNR on those images.
+RUN rm -f /opt/spear/llama/llama-server /opt/spearka/llama/llama-server
+
 # A content image of the former layout keeps its rules.d, skills and benches
 # beside the code: they move under knowledge/, where the harness reads them.
 
@@ -62,6 +66,8 @@ ENV SPEARKA_CORPUS_ROOT=${SPEARKA_CORPUS_ROOT:-$SPEAR_CORPUS_ROOT}
 ENV SPEARKA_SHIPPED_DB_PATH=${SPEARKA_SHIPPED_DB_PATH:-$SPEAR_SHIPPED_DB_PATH}
 ENV SPEARKA_PROJECT_DB_PATH=${SPEARKA_PROJECT_DB_PATH:-$SPEAR_PROJECT_DB_PATH}
 ENV SPEARKA_EMBED_NATIVE_BIN=/opt/spearka/snr/bin/spearka-embed-native
+ENV SPEARKA_EMBED_LLAMA_BIN=
+ENV SPEAR_EMBED_LLAMA_BIN=
 ENV SPEARKA_EMBED_MODELS_DIR=${SPEARKA_EMBED_MODELS_DIR:-$SPEAR_EMBED_MODELS_DIR}
 
 ENV SPEARKA_SNR_CLIENT=/opt/spearka/snr/bin/snr-generate-client
