@@ -70,8 +70,13 @@ export SPEARKA_STATE_DIR="${XDG_STATE_HOME:-$HOME/.local/state}/spearka"
 #export SPEARKA_SNR_SAMPLING=greedy
 # Choose cpu, strict cuda, or auto independently on each machine.
 # Auto uses CPU if the CUDA device is missing or cannot fit the session.
-#export SPEARKA_SNR_BACKEND=cpu
-#export SPEARKA_SNR_HEAD_BACKEND=cpu
+#export SPEARKA_SNR_BACKEND=auto
+#export SPEARKA_SNR_HEAD_BACKEND=auto
+# In Docker, point CLIENT at the CPU binary and CUDA_CLIENT at its CUDA 12
+# companion. Both must be in state or the checkout with their own lib/ beside
+# them. The launcher probes local CUDA independently of the SSH worker.
+#export SPEARKA_SNR_CUDA_CLIENT=/absolute/snr-generate-client-cuda
+#export SPEARKA_SNR_HC_CUDA=1
 # Exact prefix checkpoints require matching client and worker versions.
 # Long window example for the 40-block Q8 model. Replace the smaller context
 # and memory settings above. The memory limit is in MiB. Check available

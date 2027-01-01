@@ -1151,11 +1151,77 @@ snr_container_path() {
     return 1
 }
 
+# A CUDA-linked binary cannot start without its shared libraries. Probe the
+# optional companion in the actual image, before exposing a device to a shell.
+# The CPU client and remote placement are independent of this probe.
+SNR_DEVICES=()
+snr_cuda_probe() {
+    local client="$1" index="${SPEARKA_SNR_HEAD_DEVICE:-0}" node name path cache
+    local -a devices=()
+    [[ "$index" =~ ^([0-9]|[1-5][0-9]|6[0-3])$ ]] || return 1
+    client="$(readlink -e -- "$client")" || return 1
+    [[ "$client" != *,* && -f "$client" && -x "$client" ]] || return 1
+    snr_container_path "$client" >/dev/null || return 1
+    [ -d "${client%/*}/lib" ] && snr_container_path "${client%/*}/lib" >/dev/null || return 1
+    for node in "/dev/nvidia$index" /dev/nvidiactl /dev/nvidia-uvm; do
+        [ -c "$node" ] && [ -r "$node" ] && [ -w "$node" ] || return 1
+        devices+=("--device=$node:rw")
+    done
+
+    # Minimal NVIDIA driver and CUDA 12 dependency set, without privileged
+    # mode or a host-wide Docker runtime change.
+    cache="$(ldconfig -p 2>/dev/null)" || return 1
+    for name in libcuda.so.1 libcudart.so.12 libcublas.so.12 libcublasLt.so.12 \
+                libnvidia-ptxjitcompiler.so.1 libnvidia-gpucomp.so; do
+        path="$(awk -v n="$name" '$2 ~ /x86-64/ && ($1 == n ||
+            (n == "libnvidia-gpucomp.so" && index($1,n ".") == 1)) {print $NF;exit}' <<< "$cache")"
+        if [ -z "$path" ]; then
+            [[ "$name" == libnvidia-* ]] && continue
+            return 1
+        fi
+        [ "$name" != libnvidia-gpucomp.so ] || name="${path##*/}"
+        path="$(readlink -e -- "$path")" || return 1
+        devices+=(--mount "type=bind,src=$path,dst=/usr/lib/x86_64-linux-gnu/$name,readonly")
+    done
+
+    # No model, project, credentials or network in the probe container.
+    docker run --rm --pull=never --network none --read-only --cap-drop ALL \
+        --security-opt no-new-privileges --user "$(id -u):$(id -g)" \
+        --tmpfs /tmp "${devices[@]}" \
+        --mount "type=bind,src=$client,dst=/probe/client,readonly" \
+        --mount "type=bind,src=${client%/*}/lib,dst=/probe/lib,readonly" \
+        --entrypoint python3 "$IMAGE" -c '
+import ctypes as c, os, sys
+runtime = c.CDLL("libcudart.so.12")
+free, total = c.c_size_t(), c.c_size_t()
+if runtime.cudaMemGetInfo(c.byref(free), c.byref(total)) or not free.value:
+    sys.exit(1)
+os.execl("/probe/client", "client", "--help")' >/dev/null 2>&1 || return 1
+    SNR_DEVICES=("${devices[@]}")
+}
+
 # Pass only the operator's explicit SNR settings; remote paths stay remote.
 # Local paths must be visible through the existing state or checkout bind.
 snr_args() {
     local name value mapped
     BACKEND=()
+    SNR_DEVICES=()
+    if [ -n "${SPEARKA_SNR_CUDA_CLIENT:-}" ]; then
+        case "${SPEARKA_SNR_HEAD_BACKEND:-cpu}" in
+            auto|cuda)
+                if snr_cuda_probe "$SPEARKA_SNR_CUDA_CLIENT"; then
+                    # Only the selected physical card is visible to CUDA.
+                    local SPEARKA_SNR_CLIENT="$SPEARKA_SNR_CUDA_CLIENT"
+                    local SPEARKA_SNR_HEAD_DEVICE=0
+                elif [ "$SPEARKA_SNR_HEAD_BACKEND" = cuda ]; then
+                    die "SNR local CUDA client or device unavailable in $IMAGE"
+                else
+                    echo "spearka: local CUDA unavailable, using the SNR CPU client" >&2
+                    local SPEARKA_SNR_HEAD_BACKEND=cpu SPEARKA_SNR_HC_CUDA=0
+                    local SPEARKA_SNR_HEAD_DEVICE="" SPEARKA_SNR_HEAD_MEMORY_LIMIT=""
+                fi ;;
+        esac
+    fi
     for name in HOST WORKER SHARDS MEMORY_LIMIT BLOCKS CONTEXT MAX_NEW_TOKENS SAMPLING PREFILL_BATCH CHECKPOINTS SEED WORKER_THREADS \
                 BACKEND DEVICE HEAD_BACKEND HEAD_DEVICE HEAD_MEMORY_LIMIT HC_CUDA REMOTE_HC_DIR VECTORIZED_PREFILL SPECULATIVE TIMEOUT; do
         name="SPEARKA_SNR_$name"
@@ -1170,6 +1236,7 @@ snr_args() {
         if ! mapped="$(snr_container_path "$value")"; then
             WHY="$name must be a readable path inside the configured state or SPEARKA checkout"
             BACKEND=()
+            SNR_DEVICES=()
             return 1
         fi
         BACKEND+=(-e "$name=$mapped")
@@ -2282,7 +2349,7 @@ TERMINAL_RUN=(run --rm --name "$NAME" "${NATIVE_ARGS[@]}" "${TTY[@]}" \
     "${ROOTFS[@]}" "${LIMITS[@]}" \
     --network "${SPEARKA_DOCKER_NETWORK:-host}" \
     --user "$(id -u):$(id -g)" \
-    "${BACKEND[@]}" \
+    "${BACKEND[@]}" "${SNR_DEVICES[@]}" \
     -e "SPEARKA_STATE_DIR=/state" \
     -e "SPEARKA_LAUNCH_ROOT=$LAUNCH_ROOT" \
     -e "HOME=/state/home" \

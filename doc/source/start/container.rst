@@ -10,6 +10,11 @@ the building host's retrieval index, normative store and team knowledge as
 well (:ref:`image-profiles`).  The recipient mounts their own checkouts and points it
 at a compatible SNR worker, with the local model packages (:ref:`snr_backend`).
 
+For an existing project, run ``spearka`` from its checkout and then
+``spearka-chat`` in the shell. With :ref:`automatic SNR placement <snr_docker_auto>`
+configured, the workstation and worker each select their own device.
+After changing host settings, exit the old shell and start a new one.
+
 This chapter is for whoever **builds** the images: what goes in, how a
 deployment's content gets there, and how an image is published.  To run a
 published one, read :ref:`container_run`, the user's page, instead.
@@ -276,7 +281,7 @@ itself a prebuilt index. The project's knowledge layer is read over the
 image's on every request.
 
 Refreshing an existing project inside the container
-~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
 
 In images built with the current launcher, open the trusted project's
 mounted root and run the following only when you maintain the launch files.

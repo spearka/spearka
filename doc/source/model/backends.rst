@@ -270,6 +270,39 @@ The prompt is used as it is, without a chat template. The answer goes to a new
 file of mode 0600. An existing file is never overwritten. The command prints
 counts and the stop reason, but no text.
 
+.. _snr_docker_auto:
+
+Automatic placement with Docker
+===============================
+
+Use the usual ``spearka`` command on the host and ``spearka-chat`` in its
+shell. The worker and the client make independent placement decisions.
+For a local Linux x86-64 Docker engine, add the following to the host's
+``~/.config/spearka/local.conf`` alongside the model settings below.
+Adjust the directory to the installed pair of matching SNR clients.
+
+.. code-block:: sh
+
+   export SPEARKA_SNR_CLIENT="$SPEARKA_STATE_DIR/snr/bin/snr-generate-client"
+   export SPEARKA_SNR_CUDA_CLIENT="$SPEARKA_STATE_DIR/snr/bin/snr-generate-client-cuda"
+   export SPEARKA_SNR_HEAD_BACKEND=auto
+   export SPEARKA_SNR_HC_CUDA=1
+   export SPEARKA_SNR_BACKEND=auto
+
+Both binaries must live under the configured state directory or mounted
+checkout. Keep their GGML libraries in a sibling ``lib/`` directory resolved
+via ``$ORIGIN/lib``. The CPU client must start without NVIDIA libraries.
+Use a CUDA-capable worker with CPU support on the remote machine.
+
+Before opening the shell, the launcher checks the selected NVIDIA device,
+the host driver and CUDA 12 libraries, and the CUDA client in a read-only
+container without network access. If the check fails in ``auto`` mode,
+the shell uses the CPU client. If the check succeeds, the launcher passes
+the selected card, the control and UVM devices, and read-only libraries.
+Native SNR checks available memory when loading the model. A CPU fallback
+on either machine leaves the other machine's placement unchanged. Start
+a new shell to repeat device detection after a hardware change.
+
 Configuration
 =============
 
@@ -294,6 +327,9 @@ any connection.
      - MiB the worker may use; it refuses to load more
    * - ``SPEARKA_SNR_CLIENT``
      - local ``snr-generate-client``; the container supplies its bundled CPU client
+   * - ``SPEARKA_SNR_CUDA_CLIENT``
+     - optional path on the Docker host to the matching CUDA client.
+       See :ref:`snr_docker_auto`.
    * - ``SPEARKA_SNR_CLIENT_PACKAGE``
      - local package of the tokenizer and the embedding
    * - ``SPEARKA_SNR_HEAD_PACKAGE``
