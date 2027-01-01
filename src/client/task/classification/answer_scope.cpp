@@ -215,6 +215,30 @@ bool answer_scope_self_contained(const char *message)
 	return !REFERENT->match(sp_strip(message));
 }
 
+bool answer_scope_browser_navigation(const char *message)
+{
+	const char *text = sp_strip(sp_or(message, ""));
+	const Re *action = Re::compile(
+		"^\\s*(?:please\\s+)?(?:show|open|display|navigate|visit|take|go|find|"
+		"montre|ouvre|affiche|navigue|am[èe]ne|va)\\b", SP_RE_I);
+	const Re *browser = Re::compile("\\b(?:chrome|browser|navigateur)\\b", SP_RE_I);
+	const Re *resource = Re::compile(
+		"\\b(?:commit|commits|branch|branche|repository|repositories|repo|d[ée]p[ôo]t|"
+		"pull request|merge request|release|tag|page|website|site|url)\\b", SP_RE_I);
+	const Re *dependent = Re::compile(
+		"\\b(?:as before|same one|that one|this one|same page|previous|earlier|"
+		"last time|comme avant|m[êe]me page|pr[ée]c[ée]dent)\\b", SP_RE_I);
+
+	const Re *mixed = Re::compile(
+		"\\b(?:explain|analyse|analyze|compare|review|debug|investigate|build|compile|"
+		"run|tests?|implementation|source code|explique|analyse[rz]?|compare[rz]?|"
+		"compile[rz]?|impl[ée]mentation|code source)\\b", SP_RE_I);
+
+	return action->match(text) && browser->search(text) && resource->search(text) &&
+	       !dependent->search(text) && !mixed->search(text) && !CHANGE->search(text) &&
+	       !EXPLICIT_HISTORY->search(text) && !CODE_SHAPED->search(text);
+}
+
 /**
  * @brief Gives what was actually said, without the appended tool transcript.
  *

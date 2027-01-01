@@ -94,6 +94,12 @@ const char *answer_scope_of(const char *message, const char *prior, bool standar
 bool answer_scope_self_contained(const char *message);
 
 /**
+ * @brief A self-contained request to show a repository resource in Chrome.
+ *        It needs live browser evidence, not old project source excerpts.
+ */
+bool answer_scope_browser_navigation(const char *message);
+
+/**
  * @brief Gives what was actually said, without the appended tool transcript.
  *
  * @param text  A stored user message; NULL reads as "".

@@ -55,6 +55,13 @@ static void test_of(void)
 	SP_EXPECT(!answer_scope_self_contained("does it work?"));
 	SP_EXPECT(!answer_scope_self_contained("  It is fine"));
 	SP_EXPECT(answer_scope_self_contained("Iterate"));
+	SP_EXPECT(answer_scope_browser_navigation("show me in chrome where to get the latest commit of project-x"));
+	SP_EXPECT(answer_scope_browser_navigation("Ouvre le dernier commit du dépôt dans Chrome"));
+	SP_EXPECT(!answer_scope_browser_navigation("show me the implementation of chrome.c"));
+	SP_EXPECT(!answer_scope_browser_navigation("show me the previous commit in Chrome as before"));
+	SP_EXPECT(!answer_scope_browser_navigation("open Chrome and modify the repository"));
+	SP_EXPECT(!answer_scope_browser_navigation("show me the commit in Chrome and explain the implementation"));
+	SP_EXPECT(!answer_scope_browser_navigation("how does the Chrome repository implement navigation?"));
 	SP_EXPECT_STR(answer_scope_spoken_part("a\n\n[Tools executed during this turn]\nb"), "a");
 }
 

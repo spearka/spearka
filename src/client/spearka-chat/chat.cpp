@@ -2487,7 +2487,7 @@ static int model_turn(struct session *s, const char *user_input, sp_val *turn_bu
 	int64_t max_tool_rounds, max_commands, max_tokens, max_turn_seconds, benchmark_turns;
 	int64_t ctx_limit = model_io_ctx_limit();
 	double fraction;
-	bool writing, self_improvement, bound_turn, project_bound;
+	bool writing, self_improvement, browser_navigation, bound_turn, project_bound;
 	const char *retrieval_ctx, *retrieval_source, *cwd_note, *turn_scope, *prior_scope;
 	const char *said_before = "", *turn_phase, *focus_note = "", *response_text;
 	const char *user_msg, *user_record, *full_response, *tool_guide_source;
@@ -2563,6 +2563,8 @@ static int model_turn(struct session *s, const char *user_input, sp_val *turn_bu
 		sp_print("%s  ⎿  %s%s", C_DIM, hint, C_RST);
 
 	self_improvement = answer_scope_standalone_self_improvement(user_input);
+	browser_navigation = !self_improvement && !writing && tool_handlers_browser_enabled() &&
+			     answer_scope_browser_navigation(user_input);
 	extra = operator_input_auto_detect_and_run(user_input, s->collection, &desc);
 	SP_PROPAGATE(-1);
 	skill_matches = knowledge_commands_library_skills();
@@ -2574,6 +2576,10 @@ static int model_turn(struct session *s, const char *user_input, sp_val *turn_bu
 	if (self_improvement) {
 		retrieval_ctx = "";
 		retrieval_source = "self_improvement_no_project_rag";
+	} else if (browser_navigation) {
+		retrieval_ctx = "";
+		retrieval_source = "standalone_browser_navigation_live_evidence";
+		sp_print("%s  ⎿  Browser navigation: live evidence, no project RAG%s", C_DIM, C_RST);
 	} else if (s->collection) {
 		Set *files = NULL;
 		char *context;
@@ -2638,7 +2644,7 @@ static int model_turn(struct session *s, const char *user_input, sp_val *turn_bu
 	else
 		user_msg = user_input;
 
-	if (self_improvement) {
+	if (self_improvement || browser_navigation) {
 		hist = spv_list();
 	} else {
 		hist = model_io_sanitize_history(spv_slice(s->history,

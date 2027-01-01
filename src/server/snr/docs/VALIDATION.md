@@ -419,3 +419,25 @@ client selected CPU and REDS selected CUDA, and again when the client
 selected CUDA and REDS selected CPU. Neither test changed the unrelated
 GPU process. The model-free snr_idle_session test passed after a
 31-second delay. The HTML documentation built with warnings as errors.
+
+### Standalone browser navigation (2027-01-01)
+
+The operator's authenticated repeat used the usual Docker launcher, actual
+project and saved history (50 messages). Dedicated standalone navigation
+context avoids injecting project RAG, old conversation payload and recalled
+trajectory into this turn; other requests keep their normal context.
+The model was instructed to click the actual resource link.
+
+The first main request dropped from 29,828 input positions in the operator's
+previous run to 13,848 (53.6% fewer). The cold prefill dropped from 192.972 s
+to 97.953 s, with different GPU load and a different prompt. The model
+executed a read-only Git remote inspection, browser_list, browser_navigate,
+browser_snapshot and browser_click. Each result succeeded; the session
+snapshot contains the actual commit-detail URL and title with SHA f448b44f.
+It completed in 258.62 s including browser actions and post-turn work.
+The last inference reused 22,324 of 22,681 positions, prefilled 357 in
+2.595 s and generated 139 tokens. The full repository snapshot added 6,476
+new positions; further prompt and snapshot reduction remains useful.
+The click is qualified, and existing cursor code is enabled with its
+default 2-second pause, but no screen recording was made to independently
+certify visual cursor visibility.

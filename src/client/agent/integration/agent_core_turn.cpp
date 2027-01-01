@@ -1991,7 +1991,8 @@ static char *core_system(struct core_turn *t, const Strv *names,
 	if (t->causal_review)
 		guidance->push(CAUSAL_REVIEW_GUIDANCE);
 
-	if (!sp_empty(learning_note))
+	if (!sp_empty(learning_note) &&
+	    !(names && names->contains("browser_call") && answer_scope_browser_navigation(t->objective)))
 		guidance->push(learning_note);
 
 	opts.project_rules = sp_cat(sp_or(context->coding_context, ""), focus_note, NULL);

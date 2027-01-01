@@ -10,6 +10,18 @@ what Chrome keeps outside pages — history, tabs, bookmarks, downloads, site
 permissions and privacy settings.  The user approves it in Chrome and watches
 every action happen there.
 
+For a standalone request to show a repository resource in Chrome, the
+harness uses current browser evidence rather than injecting older project
+RAG excerpts or an unrelated conversation. The saved history remains intact.
+Requests that combine navigation with implementation analysis or changes,
+or depend on earlier turns, retain the normal context selection.
+When the user asks to see a specific resource, SPEARKA opens the actual
+resource link and verifies the resulting page, instead of stopping at its
+parent and merely explaining which link to click. The visible cursor
+accompanies element actions (such as clicks), not a plain URL navigation
+or snapshot. Its default pause is 2000 ms.
+
+
 Nothing is installed on the host but the SPEARKA Chrome extension: Node, the
 Playwright MCP server and the controller all live in the SPEARKA image.
 
