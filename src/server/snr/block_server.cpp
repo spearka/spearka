@@ -23,6 +23,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <deque>
+#include <new>
 #include <string>
 
 namespace snr::block {
@@ -44,6 +45,15 @@ struct BlockStages {
 	moe::Stage mixture = {};
 };
 
+/** @brief One block's checkpoint: recurrent history or exact attention cache. */
+struct BlockCheckpoint {
+	linear::RecurrentState linear;
+	attention::Snapshot full;
+};
+
+/* Host-memory budget for the private checkpoint slots. */
+constexpr size_t checkpoint_budget = size_t{1024} * 1024 * 1024;
+
 /** @brief The stages of the blocks 0 to n - 1, for the sequence of the connection. */
 
 class BlockWorker final : public Stages
@@ -51,6 +61,8 @@ class BlockWorker final : public Stages
 	/* A cache points to its stage, so the blocks must not move. */
 
 	std::deque<BlockStages> blocks;
+	std::array<std::vector<BlockCheckpoint>, checkpoint_slots + 1> saved;
+	std::array<size_t, checkpoint_slots + 1> saved_bytes = {};
 	moe::Result scratch;
 
 	int create_mixer(BlockStages *block, ggml_backend_t backend,
@@ -79,6 +91,9 @@ public:
 		      std::vector<float> *result) override;
 	int experts(uint32_t layer, const std::vector<float> &row,
 		    std::vector<float> *result) override;
+	int checkpoint(uint32_t slot, uint32_t position) override;
+	int restore(uint32_t slot, uint32_t position) override;
+
 };
 
 /**
@@ -160,6 +175,74 @@ int BlockWorker::experts(uint32_t layer, const std::vector<float> &row,
 	return 0;
 }
 
+int BlockWorker::checkpoint(uint32_t slot, uint32_t position)
+{
+	size_t bytes = 0, others = 0;
+	if (!slot || slot > checkpoint_slots)
+		return SP_RAISE_INT(&ValueError, "invalid checkpoint slot");
+	for (const BlockStages &block : blocks) {
+		if (block.cached) {
+			if (block.cache.tokens != position)
+				return SP_RAISE_INT(&ValueError, "misaligned full-attention state");
+			bytes += block.full.snapshot_bytes(block.cache);
+		} else {
+			if (block.state.input.tokens != position)
+				return SP_RAISE_INT(&ValueError, "misaligned recurrent state");
+			bytes += sizeof(float) * (block.state.input.history.size() + block.state.delta.size());
+		}
+	}
+	for (uint32_t i = 1; i <= checkpoint_slots; i++)
+		if (i != slot)
+			others += saved_bytes[i];
+	if (bytes > checkpoint_budget - others)
+		return SP_RAISE_INT(&MemoryError, "SNR checkpoint memory budget exceeded");
+	try {
+		/* Release the old allocation first so replacement never exceeds the budget. */
+		std::vector<BlockCheckpoint>().swap(saved[slot]);
+		saved_bytes[slot] = 0;
+		saved[slot].resize(blocks.size());
+		for (size_t i = 0; i < blocks.size(); i++) {
+			const BlockStages &block = blocks[i];
+			BlockCheckpoint &state = saved[slot][i];
+			if (block.cached) {
+				if (block.full.save(block.cache, &state.full) < 0)
+					return -1;
+			} else {
+				state.linear = block.state;
+			}
+		}
+		saved_bytes[slot] = bytes;
+	} catch (const std::bad_alloc &) {
+		return SP_RAISE_INT(&MemoryError, "cannot allocate SNR checkpoint");
+	}
+	return 0;
+}
+
+int BlockWorker::restore(uint32_t slot, uint32_t position)
+{
+	if (slot > checkpoint_slots || (slot && saved[slot].size() != blocks.size()) ||
+	    (!slot && position))
+		return SP_RAISE_INT(&ValueError, "invalid checkpoint restore");
+	for (size_t i = 0; i < blocks.size(); i++) {
+		BlockStages &block = blocks[i];
+		if (block.cached) {
+			const attention::Snapshot empty;
+			const auto &state = slot ? saved[slot][i].full : empty;
+			if (state.tokens != position)
+				return SP_RAISE_INT(&ValueError, "invalid attention checkpoint position");
+			if (block.full.restore(&block.cache, state) < 0)
+				return -1;
+		} else if (slot) {
+			if (saved[slot][i].linear.input.tokens != position)
+				return SP_RAISE_INT(&ValueError, "invalid recurrent checkpoint position");
+			block.state = saved[slot][i].linear;
+		} else {
+			block.mixer.reset(&block.state);
+		}
+	}
+	return 0;
+}
+
 /* Largest value of --memory-limit, in MiB: 16 TiB. */
 
 constexpr unsigned max_memory_limit = 16 * 1024 * 1024;
@@ -201,8 +284,8 @@ static int block_options(int argc, char **argv, Options *opts)
 			if (ffn::FfnProtocol::number(value, 1, max_batch_context, &context) < 0)
 				return -1;
 		} else if (!strcmp(key, "--protocol")) {
-			if (protocol || ffn::FfnProtocol::number(value, batch_version, batch_version, &protocol) < 0)
-				return SP_RAISE_INT(&ValueError, "--protocol explicitly selects SNBK version 4");
+			if (protocol || ffn::FfnProtocol::number(value, batch_version, checkpoint_version, &protocol) < 0)
+				return SP_RAISE_INT(&ValueError, "--protocol explicitly selects SNBK version 4 or 5");
 		} else if (!strcmp(key, "--threads")) {
 			if (ffn::FfnProtocol::number(value, 1, 32, &opts->threads) < 0)
 				return -1;
@@ -221,7 +304,7 @@ static int block_options(int argc, char **argv, Options *opts)
 	if (context && !blocks)
 		return SP_RAISE_INT(&ValueError, "--context needs --blocks");
 	if (protocol && !context)
-		return SP_RAISE_INT(&ValueError, "--protocol 4 needs --blocks and --context");
+		return SP_RAISE_INT(&ValueError, "--protocol 4 or 5 needs --blocks and --context");
 	if (blocks)
 		opts->mode = {protocol ? protocol : (context ? prefix_version : chain_version), blocks, context};
 
@@ -229,8 +312,8 @@ static int block_options(int argc, char **argv, Options *opts)
 		return -1;
 	if (!opts->cuda)
 		return 0;
-	if (opts->mode.version == batch_version)
-		return SP_RAISE_INT(&ValueError, "SNBK version 4 is not yet qualified on CUDA");
+	if (batched_version(opts->mode.version))
+		return SP_RAISE_INT(&ValueError, "SNBK versions 4 and 5 are not yet qualified on CUDA");
 
 	return DevicePreflight::check_options(opts->mode, opts->memory_limit,
 					      getenv("GGML_CUDA_ENABLE_UNIFIED_MEMORY"));
@@ -425,7 +508,7 @@ SP_PROGRAM int main(int argc, char **argv)
 
 	sp_init();
 	if (argc == 2 && !strcmp(argv[1], "--help")) {
-		printf("snr-block-server --shard FILE ... [--blocks N [--context N [--protocol 4]]] [--backend cpu|cuda] "
+		printf("snr-block-server --shard FILE ... [--blocks N [--context N [--protocol 4|5]]] [--backend cpu|cuda] "
 		       "[--device N] [--threads N] [--memory-limit MIB]\n");
 		return 0;
 	}

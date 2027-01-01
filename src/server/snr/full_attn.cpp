@@ -352,6 +352,52 @@ void Sequence::close(void)
 	capacity = 0;
 }
 
+size_t Stage::snapshot_bytes(const Sequence &sequence) const
+{
+	size_t bytes = static_cast<size_t>(sequence.tokens) *
+		(sequence.keys->nb[1] + sequence.values->nb[1]);
+	if (ratio)
+		bytes += static_cast<size_t>(sequence.tokens) * sequence.raw->nb[1] +
+			static_cast<size_t>(sequence.tokens / ratio) * sequence.pooled->nb[1];
+	return bytes;
+}
+
+int Stage::save(const Sequence &sequence, Snapshot *snapshot) const
+{
+	if (sequence.owner != this || sequence.tokens < 0 || sequence.tokens > sequence.capacity)
+		return SP_RAISE_INT(&ValueError, "invalid sequence for checkpoint");
+	const ggml_tensor *tensors[] = {sequence.keys, sequence.values, sequence.raw, sequence.pooled};
+	snapshot->tokens = sequence.tokens;
+	for (size_t i = 0; i < 4; i++) {
+		const int64_t count = i == 3 && ratio ? sequence.tokens / ratio : sequence.tokens;
+		auto &rows = snapshot->rows[i];
+		rows.resize(tensors[i] ? static_cast<size_t>(count) * tensors[i]->nb[1] : 0);
+		if (!rows.empty())
+			ggml_backend_tensor_get(tensors[i], rows.data(), 0, rows.size());
+	}
+	return 0;
+}
+
+int Stage::restore(Sequence *sequence, const Snapshot &snapshot) const
+{
+	if (sequence->owner != this || snapshot.tokens < 0 || snapshot.tokens > sequence->capacity)
+		return SP_RAISE_INT(&ValueError, "invalid checkpoint for sequence");
+	ggml_tensor *tensors[] = {sequence->keys, sequence->values, sequence->raw, sequence->pooled};
+	for (size_t i = 0; i < 4; i++) {
+		const int64_t count = i == 3 && ratio ? snapshot.tokens / ratio : snapshot.tokens;
+		const size_t expected = tensors[i] ? static_cast<size_t>(count) * tensors[i]->nb[1] : 0;
+		if (snapshot.rows[i].size() != expected)
+			return SP_RAISE_INT(&ValueError, "invalid checkpoint cache size");
+	}
+	/* Padding is included in GGML matrix operations, even for masked cells. */
+	ggml_backend_buffer_clear(sequence->buffer, 0);
+	for (size_t i = 0; i < 4; i++)
+		if (!snapshot.rows[i].empty())
+			ggml_backend_tensor_set(tensors[i], snapshot.rows[i].data(), 0, snapshot.rows[i].size());
+	sequence->tokens = snapshot.tokens;
+	return 0;
+}
+
 Stage::Span Stage::span(const Sequence &sequence, int64_t tokens) const
 {
 	const int64_t total = sequence.tokens + tokens;

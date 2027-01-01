@@ -93,7 +93,7 @@ with os.fdopen(control, "rb") as requests, progress.open("wb", buffering=0) as t
   if mode == "partial": reply = b"cut \xc3"
   if mode == "answer": reply = (root/"answer").read_bytes()
   n = min(3, cap)
-  reuse = evaluated
+  reuse = 2 if mode == "branch" and number > 1 else evaluated
   prompt_count = reuse+5
   evaluated = prompt_count+n-1
   ticks.write(b"."*(evaluated-reuse-(mode in ("mismatch","prefill_mismatch"))))
@@ -237,6 +237,7 @@ static void configure(void)
 	sp_env_set("SPEARKA_SNR_SAMPLING", "greedy");
 	sp_env_unset("SPEARKA_SNR_SEED");
 	sp_env_unset("SPEARKA_SNR_PREFILL_BATCH");
+	sp_env_unset("SPEARKA_SNR_CHECKPOINTS");
 	sp_env_unset("SPEARKA_SNR_WORKER_THREADS");
 	sp_env_unset("SPEARKA_TEMP");
 	sp_env_unset("SPEARKA_SNR_BACKEND");
@@ -772,6 +773,33 @@ static bool stop_soon(void *ctx)
 static void count_tick(void *ctx)
 {
 	++*(int *)ctx;
+}
+
+/** @brief Branch restore can evaluate more tokens cumulatively than the context. */
+static void test_checkpoint_progress(void)
+{
+	configure();
+	sp_env_set("SPEARKA_SNR_CHECKPOINTS", "1");
+	set_mode("branch");
+	ModelInference *inference = selected_raw();
+	SP_EXPECT(inference != NULL);
+	if (!inference)
+		return;
+	for (int i = 0; i < 12; i++) {
+		int ticks = 0;
+		sp_val *messages = spv_list_of(1,
+			spv_dict_of("role", spv_str("user"), "content", spv_str(PROMPT), NULL));
+		RawTurn *turn = inference->complete_messages(messages, NULL, 7, count_tick, &ticks,
+							    NULL, NULL);
+		SP_EXPECT_STR(turn ? turn->error : "pending", NULL);
+		SP_EXPECT_INT(ticks, 7);
+		SP_EXPECT_INT(turn ? spv_get_int(turn->metrics, "cached_prompt_tokens", -1) : -1,
+			      i ? 2 : 0);
+	}
+	SP_EXPECT(has_line("client.args", "--checkpoints"));
+	SP_EXPECT(sp_contains(text_of("ssh.args"), "--protocol 5"));
+	inference->close_session();
+	configure();
 }
 
 /** @brief Stops only after a tick is delivered. */
@@ -1639,6 +1667,7 @@ int main(void)
 	SP_RUN(test_failures);
 	SP_RUN(test_unsupported);
 	SP_RUN(test_raw_turn);
+	SP_RUN(test_checkpoint_progress);
 	SP_RUN(test_command);
 	SP_RUN(test_signals);
 

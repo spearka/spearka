@@ -198,6 +198,11 @@ public:
 		      const std::vector<std::vector<float>> &rows,
 		      std::vector<std::vector<float>> *residuals);
 
+	/** @brief Local PLE history, kept entirely on the client. */
+	const ple::SequenceState &sequence() const { return history; }
+	/** @brief Restores a previously saved local PLE history, or the empty state. */
+	void restore(const ple::SequenceState *state);
+
 	/** @brief Prints the durations of the steps. */
 
 	void report(void);

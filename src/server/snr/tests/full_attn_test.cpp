@@ -533,6 +533,29 @@ static void test_model(ggml_backend_t backend, const std::vector<std::string> &p
 	/* The chunks begin and end inside a pool, and one completes several pools. */
 
 	test_chunks(stage, x, {2, 2, 7, 1, count - 12}, want, "uneven chunks");
+
+	/* Checkpoints are tested on each dense and sparse fixture, including an
+	 * incomplete QSA pool and restoring after the cache was filled further. */
+	Sequence seq, cold;
+	snr::attention::Snapshot snapshot;
+	floats part, warm, expected;
+	check(!stage.open(&seq, count) && !stage.open(&cold, count), "checkpoint open");
+	check(!stage.run(slice(x, 0, 3), &seq, &part), "checkpoint prefix");
+	check(!stage.save(seq, &snapshot) && snapshot.tokens == 3, "checkpoint save");
+	check(!stage.run(slice(x, 3, count - 3), &seq, &part), "checkpoint first branch");
+	check(!stage.restore(&seq, snapshot) && seq.tokens == 3, "checkpoint restore");
+	check(!stage.run(slice(x, 0, count - 3), &seq, &warm), "checkpoint second branch");
+	check(!stage.run(slice(x, 0, 3), &cold, &part) &&
+	      !stage.run(slice(x, 0, count - 3), &cold, &expected) && warm == expected,
+	      "checkpoint exact restored branch");
+	check(!stage.restore(&seq, {}) && !seq.tokens, "checkpoint reset");
+	check(!stage.restore(&cold, {}) &&
+	      !stage.run(x, &seq, &warm) && !stage.run(x, &cold, &expected) && warm == expected,
+	      "checkpoint exact empty restore");
+	snapshot.rows[0].pop_back();
+	check_rejected(stage.restore(&seq, snapshot), "checkpoint cache size", "bad checkpoint rejected");
+	seq.close();
+	cold.close();
 	stage.close();
 }
 

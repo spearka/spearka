@@ -226,6 +226,8 @@ def parse_options():
 			    help="block: local PLE weights, from two blocks on; never sent")
 	parser.add_argument("--input-f32", metavar="FILE", help="local native FP32 rows")
 	parser.add_argument("--output-f32", metavar="FILE", help="new local file for the results")
+	parser.add_argument("--checkpoints", action="store_true",
+			    help="generate session: use SNBK v5 prefix checkpoints on CPU")
 	parser.add_argument("--prefill-batch", type=int, metavar="N",
 			    help="generate: explicitly select SNBK v4, 2 to 8 consecutive prompt positions")
 	parser.add_argument("--prompt-file", metavar="FILE",
@@ -264,6 +266,9 @@ def parse_options():
 			    help="generate, with --session: one prompt per line, read in order; "
 				"its end ends the session")
 	options = parser.parse_args()
+	if options.checkpoints and (options.mode != "generate" or options.session is None or options.backend != "cpu"):
+		parser.error("--checkpoints needs a generation session and CPU worker")
+
 	if options.parent_pid is not None and options.parent_pid <= 0:
 		parser.error("invalid local parent PID")
 
@@ -524,8 +529,12 @@ def run_session(options, worker, client):
 		       "--session", options.session))
 	if options.progress_file is not None:
 		client.extend(("--session-progress", options.progress_file))
-	if options.prefill_batch is not None:
+	if options.checkpoints:
+		worker.extend(("--protocol", "5"))
+		client.append("--checkpoints")
+	elif options.prefill_batch is not None:
 		worker.extend(("--protocol", "4"))
+	if options.prefill_batch is not None:
 		client.extend(("--prefill-batch", str(options.prefill_batch)))
 	if options.parse_special:
 		client.append("--parse-special")

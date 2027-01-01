@@ -117,7 +117,7 @@ int BlockPlan::read(const WeightShards &shards, const Mode &mode)
 	for (layer = 0; layer < mode.blocks; layer++) {
 		if (BlockRoster::create(&roster, meta, layer) < 0 || roster.attention(meta, &linear) < 0)
 			return -1;
-		if (!linear && mode.version != prefix_version && mode.version != batch_version)
+		if (!linear && mode.version != prefix_version && !batched_version(mode.version))
 			return SP_RAISE_INT(&ValueError, "block %u is a full-attention block: SNBK version %u "
 					    "has no context for it", layer, mode.version);
 

@@ -47,6 +47,7 @@ struct ClientOptions {
 	const char *head_device = NULL;
 	const char *head_memory_limit = NULL;
 	const char *session = NULL;	/* Private session directory, with --session. */
+	bool checkpoints = false; /* Explicit SNBK v5 negotiation. */
 	bool session_live = false; /* Frames carry a per-request reply cap. */
 	int session_control = -1;	/* The descriptor of the requests, with --session. */
 	const char *session_progress = NULL; /* One liveness byte per selected token. */
@@ -87,6 +88,14 @@ class SplitEngine final : public generation::Engine
 	double prefill_embedding_ms = 0;
 	double prefill_head_ms = 0;
 
+	struct Prefix {
+		std::vector<int32_t> tokens;
+		ple::SequenceState ple = {};
+	};
+	std::array<Prefix, block::checkpoint_slots> prefixes;
+	std::vector<int32_t> observed;
+	int checkpoint_prefill(const std::vector<int32_t> &tokens, uint32_t position);
+
 	int check_model(void) const;
 
 public:
@@ -113,6 +122,9 @@ public:
 	void report(void);
 
 	int tokenize(const std::string &text, bool parse_special, std::vector<int32_t> *tokens) override;
+	/** @brief Chooses the longest exact available prefix and restores both sides. */
+	int prepare(const std::vector<int32_t> &fresh, std::vector<int32_t> *kept);
+
 	int begin(void) override;
 	int step(int32_t token, uint32_t position, floats *logits) override;
 	unsigned prefill_batch(void) const override { return batch; }
@@ -154,7 +166,8 @@ int SplitEngine::check_model(void) const
 int SplitEngine::create(const ClientOptions &opts)
 {
 	batch = opts.batch;
-	mode = {batch > 1 ? block::batch_version : block::prefix_version,
+	mode = {opts.checkpoints ? block::checkpoint_version :
+		(batch > 1 ? block::batch_version : block::prefix_version),
 		static_cast<uint32_t>(opts.packages.hc.size()),
 		opts.run.context};
 	chat = opts.chat;
@@ -223,6 +236,58 @@ int SplitEngine::step(int32_t token, uint32_t position, floats *logits)
 	return output.run(residual, head_threads, NULL, logits);
 }
 
+int SplitEngine::prepare(const std::vector<int32_t> &fresh, std::vector<int32_t> *kept)
+{
+	if (mode.version != block::checkpoint_version)
+		return 0;
+	size_t best = generation::common_prefix(*kept, fresh) == kept->size() &&
+		kept->size() < fresh.size() ? kept->size() : 0;
+	bool reuse_current = best == kept->size() && kept->size() < fresh.size();
+	uint32_t slot = 0;
+	for (size_t i = 0; i < prefixes.size(); i++) {
+		const auto &tokens = prefixes[i].tokens;
+		if (tokens.size() > best && tokens.size() < fresh.size() &&
+		    generation::common_prefix(tokens, fresh) == tokens.size()) {
+			best = tokens.size();
+			slot = static_cast<uint32_t>(i + 1);
+			reuse_current = false;
+		}
+	}
+	if (!reuse_current) {
+		if (client->control(block::restore_op, slot, static_cast<uint32_t>(best)) < 0)
+			return -1;
+		runner.restore(slot ? &prefixes[slot - 1].ple : nullptr);
+		if (slot)
+			*kept = prefixes[slot - 1].tokens;
+		else
+			kept->clear();
+	}
+	observed = *kept;
+	return 0;
+}
+
+/** @brief Save geometric prefix checkpoints after complete prefill batches. */
+int SplitEngine::checkpoint_prefill(const std::vector<int32_t> &tokens, uint32_t position)
+{
+	if (mode.version != block::checkpoint_version)
+		return 0;
+	if (observed.size() != position)
+		return SP_RAISE_INT(&ValueError, "misaligned local checkpoint tokens");
+	observed.insert(observed.end(), tokens.begin(), tokens.end());
+	constexpr size_t thresholds[] = {64, 256, 1024, 4096};
+	for (size_t i = 0; i < prefixes.size(); i++) {
+		if (position >= thresholds[i] || observed.size() < thresholds[i])
+			continue;
+		if (prefixes[i].tokens == observed)
+			continue;
+		if (client->control(block::checkpoint_op, static_cast<uint32_t>(i + 1),
+				    static_cast<uint32_t>(observed.size())) < 0)
+			return -1;
+		prefixes[i] = {observed, runner.sequence()};
+	}
+	return 0;
+}
+
 int SplitEngine::prefill(const std::vector<int32_t> &tokens, uint32_t position, bool all, bool last,
 			 std::vector<floats> *logits)
 {
@@ -241,6 +306,8 @@ int SplitEngine::prefill(const std::vector<int32_t> &tokens, uint32_t position, 
 	} else if (runner.run_batch(&*client, position, tokens, rows, &residuals) < 0) {
 		return -1;
 	}
+	if (checkpoint_prefill(tokens, position) < 0)
+		return -1;
 	start = block::now_ms();
 	logits->assign(n, {});
 	for (size_t i = 0; i < n; i++)
@@ -458,6 +525,10 @@ static int session_request(SplitEngine *engine, const ClientOptions &opts,
 		return -1;
 	generation::Options run = opts.run;
 	run.max_new_tokens = cap;
+	const double prepare_start = block::now_ms();
+	if (engine->prepare(fresh, kept) < 0)
+		return -1;
+	const double prepare_ms = block::now_ms() - prepare_start;
 	if (generation::resume(run, engine, *kept, fresh, &resumed, progress) < 0)
 		return -1;
 	if (!resumed.resumed) {
@@ -479,7 +550,7 @@ static int session_request(SplitEngine *engine, const ClientOptions &opts,
 	result->stop = resumed.stop;
 	result->reused = resumed.shared;
 	result->evaluated = resumed.evaluated;
-	result->prefill_ms = resumed.prefill_ms;
+	result->prefill_ms = resumed.prefill_ms + prepare_ms;
 	result->decode_ms = resumed.decode_ms;
 	result->last_logits.swap(resumed.last_logits);
 	kept->assign(result->tokens.begin(), result->tokens.begin() + resumed.evaluated);
@@ -620,6 +691,11 @@ static int client_options(int argc, char **argv, ClientOptions *opts)
 			continue;
 		}
 
+		if (!strcmp(argv[i], "--checkpoints")) {
+			opts->checkpoints = true;
+			i++;
+			continue;
+		}
 		if (!strcmp(argv[i], "--session-live")) {
 			opts->session_live = true;
 			i++;
@@ -680,6 +756,9 @@ static int client_options(int argc, char **argv, ClientOptions *opts)
 				    "one --hc-package for each block are required");
 	if (opts->chat && opts->run.parse_special)
 		return SP_RAISE_INT(&ValueError, "--chat and --parse-special are incompatible");
+	if (opts->checkpoints && (!opts->session || !opts->worker_backend ||
+	    strcmp(opts->worker_backend, "cpu")))
+		return SP_RAISE_INT(&ValueError, "--checkpoints needs a session and CPU worker");
 	if (opts->session && (opts->run.text || opts->run.tokens || opts->run.logits ||
 	    opts->run.progress || opts->run.prefill_progress))
 		return SP_RAISE_INT(&ValueError, "--session writes its own outputs; give no --output-*");

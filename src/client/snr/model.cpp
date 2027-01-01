@@ -243,6 +243,14 @@ int32_t ModelRunner::ple_eos(void) const
 	return count > ple_layer ? memory.eos_token() : -1;
 }
 
+void ModelRunner::restore(const ple::SequenceState *state)
+{
+	if (state)
+		history = *state;
+	else
+		memory.reset(&history);
+}
+
 int ModelRunner::run(BlockClient *client, uint32_t position, int32_t token, const floats &row,
 		     floats *residual)
 {

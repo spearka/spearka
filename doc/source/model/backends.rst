@@ -44,7 +44,7 @@ the mode allows; ModelInference adds nothing, searches nothing and looks nothing
   after a call fails the turn, and no call of that answer runs. The guards of the
   harness then judge the call as they judge any other.
 - The window is ``SPEARKA_SNR_CONTEXT``: 4096 tokens in v3, or up to 8192 with
-  an explicit CPU v4 prefill (``SPEARKA_SNR_PREFILL_BATCH``); one conversation
+  an explicit CPU batched prefill (``SPEARKA_SNR_PREFILL_BATCH``); one conversation
   is at most 65536 bytes. What does not fit fails with the reason: the backend
   shortens nothing.
 - An incomplete configuration refuses the session with status 1.
@@ -68,8 +68,16 @@ State persistence
 A live ModelInference instance retains its native worker, local packages,
 KV caches and recurrent linear-attention state. Each request is tokenized
 locally; a verified prefix reuses evaluated positions and the client computes
-only the suffix. An incompatible prefix or transport loss invalidates the
-retained state rather than reusing incorrect tensors.
+only the suffix. SNBK v5 (``SPEARKA_SNR_CHECKPOINTS=1``, CPU only)
+also saves bounded, connection-local checkpoints at approximately 64, 256,
+1024 and 4096 evaluated positions. The client compares exact local token
+prefixes; it restores the longest available matching checkpoint, or resets
+to the empty state without reloading the weights. The remote worker stores
+the exact recurrent state and valid FP16 key, value and QSA rows; the client
+stores its PLE history. Discarded suffix rows are cleared. Four slots share
+a 1 GiB host-memory budget, with no on-disk persistence and no text or token
+IDs in the checkpoint frames. Transport loss invalidates all retained state.
+Version 4 supports only append-only reuse and still resets on divergence.
 
 The full 40-block Qwen4 reference contains 30 linear-attention blocks and 10
 full-attention blocks. The controlled CPU reference measurement with 91
@@ -77,12 +85,18 @@ prompt tokens reused 80; only 11 required prefill. Prefill decreased from
 26,450.3 ms to 3,515.69 ms (7.52x, 86.7 percent less time). This is a native
 runtime measurement, not a full harness end-to-end speedup.
 
+A second, branch-aware CPU qualification (SNBK v5, all 40 blocks) ran a
+prompt, an unrelated five-token prompt, then a new prompt sharing the first
+64 tokens. The new 89-token prompt required only 25 new prefill tokens.
+All 248,320 final logits, selected tokens and output text were bit-for-bit
+identical to an independent cold request. Prefill, including checkpoint
+restore, decreased from 30,504.6 ms to 8,110.8 ms (3.76x). Both timings exclude
+loading the worker weights.
+
 The first two-turn real harness trial (40 blocks, CPU v4) did not establish
-that speedup: its two completed coding-core calls had 4977 and 3023 prompt
-tokens respectively, with zero cached tokens, and its second turn ended in
-a transport error. The native state is exact for an extending prefix; the
-harness also issues independent requests and can recompose context. Partial
-prefix or branch-aware reuse across those requests remains to be qualified.
+an end-to-end speedup: its completed coding-core calls had zero cached
+tokens. Branch-aware reuse in the complete harness remains to be qualified.
+
 
 The text-only chat
 ==================
@@ -171,6 +185,10 @@ any connection.
      - optional 2 to 8, CPU worker only; explicitly selects SNBK v4 on both peers,
        grouping consecutive prompt positions without changing FP32 values. Unset uses v3.
        Requires a v4 worker; no implicit downgrade or fallback.
+   * - ``SPEARKA_SNR_CHECKPOINTS``
+     - optional ``1`` selects SNBK v5 for a persistent CPU session; both peers
+       must support it. Enables exact-prefix checkpoint restoration on
+       divergent prompts. Unset or ``0`` retains the previous protocol.
    * - ``SPEARKA_SNR_WORKER_THREADS``
      - optional 1 to 8 CPU worker threads; unset retains the worker default (2).
        Refused for CUDA, and never sent to the local client. Set only within available CPU capacity.

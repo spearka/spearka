@@ -13,6 +13,7 @@
 #include <gguf.h>
 
 #include <string>
+#include <array>
 #include <vector>
 
 namespace snr::attention {
@@ -90,6 +91,12 @@ public:
 	/** @brief Releases the cache. Stage::open() can then start another sequence. */
 
 	void close(void);
+};
+
+/** @brief Exact FP16 rows of a full-attention sequence at a token boundary. */
+struct Snapshot {
+	int64_t tokens = 0;
+	std::array<std::vector<uint8_t>, 4> rows;
 };
 
 /**
@@ -235,6 +242,13 @@ public:
 	 */
 
 	int open(Sequence *sequence, int64_t capacity) const;
+
+	/** @brief Number of bytes needed to save the valid rows of an open sequence. */
+	size_t snapshot_bytes(const Sequence &sequence) const;
+	/** @brief Copies only valid rows, including completed QSA pools. */
+	int save(const Sequence &sequence, Snapshot *snapshot) const;
+	/** @brief Restores exact rows and clears all padding and discarded suffix rows. */
+	int restore(Sequence *sequence, const Snapshot &snapshot) const;
 
 	/**
 	 * @brief Runs the token mixer on the next text tokens and advances the sequence.

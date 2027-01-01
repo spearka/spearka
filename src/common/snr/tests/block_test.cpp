@@ -77,12 +77,24 @@ static void check_rejected(int rc, const struct sp_exc_type *type, const char *w
 class FakeStages final : public snr::block::Stages
 {
 	int tokens[snr::block::main_blocks] = {};
+	int saved[snr::block::checkpoint_slots + 1][snr::block::main_blocks] = {};
 
 public:
 	int attention_calls = 0;
 	int moe_calls = 0;
 	bool bad_value = false;
 	bool bad_shape = false;
+
+	int checkpoint(uint32_t slot, uint32_t) override
+	{
+		memcpy(saved[slot], tokens, sizeof(tokens));
+		return 0;
+	}
+	int restore(uint32_t slot, uint32_t) override
+	{
+		memcpy(tokens, saved[slot], sizeof(tokens));
+		return 0;
+	}
 
 	int attention(uint32_t layer, const floats &row, floats *result) override
 	{
@@ -761,7 +773,7 @@ static void test_prefix_limits(void)
 	for (Mode bad : {Mode{prefix_version, 0, 16}, Mode{prefix_version, 41, 16},
 			 Mode{prefix_version, 40, 0}, Mode{prefix_version, 40, max_context + 1},
 			 Mode{prefix_version, 4, 0}, Mode{prefix_version, 4, max_context + 1},
-			 Mode{chain_version, 2, 16}, Mode{1, 1, 16}, Mode{5, 4, 16}})
+			 Mode{chain_version, 2, 16}, Mode{1, 1, 16}, Mode{6, 4, 16}})
 		check_rejected(BlockProtocol::check_mode(bad), &ValueError,
 			       "an invalid mode with a context is accepted");
 
@@ -1074,6 +1086,72 @@ static void test_batch(void)
 	check_refused_worker(four_blocks, mode, "version 4 accepts version 3");
 }
 
+/** @brief Checkpoint order, wire replies, state restoration, and implicit empty state. */
+static void test_checkpoints(void)
+{
+	using namespace snr::block;
+	const Mode mode = {checkpoint_version, 1, 4};
+	const bytes row = row_body(1);
+	bytes requests, replies, caps(prefix_caps_size), got;
+	FfnProtocol::put32(caps.data(), checkpoint_graph_id);
+	FfnProtocol::put32(caps.data() + 4, 1);
+	FfnProtocol::put32(caps.data() + 8, hidden);
+	FfnProtocol::put32(caps.data() + 12, max_batch_rows);
+	FfnProtocol::put32(caps.data() + 16, backend_cpu);
+	FfnProtocol::put32(caps.data() + 20, mode.context);
+	uint64_t id = 1;
+	auto frame = [&](uint32_t op, uint32_t slot, uint32_t position,
+			 const bytes &body, const bytes &answer) {
+		add_header(&requests, {op, 0, id, checkpoint_version, slot, position}, body);
+		add_header(&replies, {op | response_bit, 0, id++, checkpoint_version, slot, position}, answer);
+	};
+	auto token = [&](uint32_t pos) {
+		frame(attention_op, 0, pos, row, row_body(2 + pos));
+		frame(moe_op, 0, pos, row, row_body(2));
+	};
+	frame(hello_op, 0, 0, {}, caps);
+	token(0);
+	frame(checkpoint_op, 1, 1, {}, {});
+	token(1);
+	frame(restore_op, 1, 1, {}, {});
+	token(1);
+	frame(restore_op, 0, 0, {}, {});
+	token(0);
+	FakeStages stages;
+	check(!serve(requests, &stages, &got, mode) && got == replies, "v5 restores exact state");
+	RecordedWorker worker;
+	uint32_t backend = 0;
+	floats result, input(hidden, 1);
+	check(worker.create(replies), "v5 recorded worker");
+	BlockClient client(worker.input(), worker.output(), mode);
+	check(!client.hello(1, &backend), "v5 hello");
+	auto exchange = [&](uint32_t pos) {
+		check(!client.exchange(attention_op, 0, pos, input, &result) &&
+		      result == floats(hidden, 2 + pos), "v5 attention");
+		check(!client.exchange(moe_op, 0, pos, input, &result), "v5 MoE");
+	};
+	exchange(0);
+	check(!client.control(checkpoint_op, 1, 1), "v5 save slot");
+	exchange(1);
+	check(!client.control(restore_op, 1, 1), "v5 restore slot");
+	exchange(1);
+	check(!client.control(restore_op, 0, 0), "v5 reset");
+	exchange(0);
+	check(worker.requests() == requests, "v5 exact client frames");
+	check(!client.finish(), "v5 complete");
+	worker.close();
+
+	Session missing(mode);
+	check(!missing.accept({hello_op, 0, 1, checkpoint_version}), "v5 initial hello");
+	check_rejected(missing.accept({restore_op, 0, 2, checkpoint_version, 1, 1}),
+		       &ValueError, "v5 missing slot");
+	Session partial(mode);
+	check(!partial.accept({hello_op, 0, 1, checkpoint_version}), "v5 partial hello");
+	check(!partial.accept({attention_op, row_size, 2, checkpoint_version}), "v5 first stage");
+	check_rejected(partial.accept({restore_op, 0, 3, checkpoint_version}), &ValueError,
+		       "v5 cannot restore inside token");
+}
+
 SP_PROGRAM int main(void)
 {
 	sp_init();
@@ -1095,6 +1173,7 @@ SP_PROGRAM int main(void)
 	test_prefix_client(all_blocks);
 	test_prefix_workers();
 	test_batch();
+	test_checkpoints();
 
 	fprintf(stderr, "SNR block protocol: %d failure(s)\n", failures);
 

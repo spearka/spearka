@@ -461,6 +461,17 @@ ModelInference *ModelInference::create()
 		    &seconds) < 0)
 		return NULL;
 
+	const char *checkpoints = sp_env_get("SPEARKA_SNR_CHECKPOINTS", "");
+	if (!sp_empty(checkpoints) && !sp_streq(checkpoints, "0")) {
+		const char *worker;
+		if (backend_setting("SPEARKA_SNR_BACKEND", &worker) < 0)
+			return NULL;
+		if (!sp_streq(checkpoints, "1") || !sp_streq(worker, "cpu"))
+			return static_cast<ModelInference*>(sp_raise(&ModelInferenceConfigurationError,
+				"SPEARKA_SNR_CHECKPOINTS=1 needs a CPU worker with SNBK version 5"));
+		backend->command->push("--checkpoints");
+	}
+
 	backend->command->extend(Strv::of("--context",
 					  sp_fmt("%lld", (long long)backend->context), NULL));
 	backend->timeout = (double)seconds;
@@ -712,6 +723,9 @@ static int generate_in(ModelInference *model, const struct snr_request *request,
 	if (!model->session_process && start_session(model) < 0)
 		return -1;
 
+	const int64_t baseline = model->session_progress;
+	if (baseline > INT64_MAX - model->context)
+		return SP_RAISE_INT(&ValueError, "SNR session progress overflow");
 	const char *requests = sp_path_join(model->session_directory, "requests", NULL);
 	const char *name = sp_fmt("request-%u", ++model->session_request);
 	const char *dir = sp_path_join(requests, name, NULL);
@@ -734,7 +748,7 @@ static int generate_in(ModelInference *model, const struct snr_request *request,
 		if (sp_fs_exists(reset))
 			return 1;
 		const bool complete = sp_fs_exists(marker);
-		if (read_progress(progress, request, model->context, &model->session_progress,
+		if (read_progress(progress, request, baseline + model->context, &model->session_progress,
 				   complete) < 0)
 			return -1;
 		if (complete)
@@ -769,8 +783,8 @@ static int generate_in(ModelInference *model, const struct snr_request *request,
 		result->error = "SNR session published an invalid report";
 		return 0;
 	}
-	if (model->session_progress != result->evaluated) {
-		result->error = "SNR session progress does not match evaluated positions";
+	if (model->session_progress - baseline != result->evaluated - result->reused) {
+		result->error = "SNR session progress does not match newly evaluated positions";
 		return 0;
 	}
 	if (read_text(sp_path_join(dir, "text", NULL), result) < 0)

@@ -7,6 +7,7 @@
 
 #include <common/sp_core.h>
 
+#include <array>
 #include <cstddef>
 #include <cstdint>
 #include <vector>
@@ -44,6 +45,15 @@ constexpr uint32_t batch_version = 4;
 constexpr uint32_t batch_graph_id = 0x51424c33;
 constexpr uint32_t max_batch_rows = 8;
 constexpr uint32_t max_batch_context = 8192;
+/* Version 5 adds bounded, connection-local transformer checkpoints. Slot zero
+ * is the implicit empty state; slots 1..4 can be overwritten. */
+constexpr uint32_t checkpoint_version = 5;
+constexpr uint32_t checkpoint_graph_id = 0x51424c34;
+constexpr uint32_t checkpoint_slots = 4;
+constexpr bool batched_version(uint32_t version)
+{
+	return version == batch_version || version == checkpoint_version;
+}
 
 /* The reference model has 40 main blocks. The MTP blocks, after them, have no place here. */
 
@@ -57,6 +67,8 @@ constexpr uint32_t frame_tokens = 1;
 constexpr uint32_t hello_op = 1;
 constexpr uint32_t attention_op = 2;
 constexpr uint32_t moe_op = 3;
+constexpr uint32_t checkpoint_op = 4;
+constexpr uint32_t restore_op = 5;
 constexpr uint32_t response_bit = 0x80000000;
 
 constexpr uint32_t backend_cpu = 1;
@@ -116,6 +128,7 @@ class Session
 	uint32_t layer = 0;
 	uint32_t position = 0;
 	uint32_t batch_rows = 1;
+	std::array<uint32_t, checkpoint_slots + 1> saved = {};
 
 public:
 	/** @brief Starts a connection. The mode must be a valid one. */
@@ -165,6 +178,10 @@ public:
 
 	virtual int experts(uint32_t layer, const std::vector<float> &row,
 			    std::vector<float> *result) = 0;
+	/** @brief Saves/restores the entire sequence at a token boundary (v5 only). */
+	virtual int checkpoint(uint32_t slot, uint32_t position);
+	virtual int restore(uint32_t slot, uint32_t position);
+
 };
 
 /** @brief SNBK frames over a pair of byte streams. */
@@ -320,6 +337,9 @@ public:
 
 	int exchange(uint32_t op, uint32_t layer, uint32_t position, const std::vector<float> &row,
 		     std::vector<float> *result);
+
+	/** @brief Saves or restores a connection-local sequence checkpoint. */
+	int control(uint32_t op, uint32_t slot, uint32_t position);
 
 	/** @brief Exchanges a bounded batch of consecutive rows (version 4 only). */
 
