@@ -210,14 +210,23 @@ int TextModel::piece(int32_t token, std::string *text) const
 	if (token < 0 || token >= vocabulary())
 		return SP_RAISE_INT(&ValueError, "token out of vocabulary");
 
+	/*
+	 * Qwen marks the XML call delimiters as control tokens. Preserve only
+	 * these two: the harness must see the complete, strictly parsed call.
+	 * Other control tokens (role delimiters, for example) stay hidden.
+	 */
+	const char *name = llama_vocab_get_text(vocab, token);
+	const bool tool_marker = name && (!strcmp(name, "<tool_call>") ||
+					  !strcmp(name, "</tool_call>"));
+
 	/* A negative result is the size that the buffer needs. */
 
 	size = llama_token_to_piece(vocab, token, bytes.data(), static_cast<int32_t>(bytes.size()), 0,
-				    false);
+				    tool_marker);
 	if (size < 0) {
 		bytes.resize(static_cast<size_t>(-size));
 		size = llama_token_to_piece(vocab, token, bytes.data(),
-					    static_cast<int32_t>(bytes.size()), 0, false);
+					    static_cast<int32_t>(bytes.size()), 0, tool_marker);
 	}
 	if (size < 0)
 		return SP_RAISE_INT(&ValueError, "the tokenizer cannot render a token");

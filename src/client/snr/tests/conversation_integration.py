@@ -21,8 +21,10 @@ from block_integration import HOST, SHARD, TIMEOUT, WORKER, require
 
 CONTROL, USER_DEFINED, NORMAL = 3, 4, 1
 SPECIAL = {"<|endoftext|>": CONTROL, "<|im_start|>": CONTROL, "<|im_end|>": CONTROL,
-	   "<think>": USER_DEFINED, "</think>": USER_DEFINED}
+	   "<think>": USER_DEFINED, "</think>": USER_DEFINED,
+	   "<tool_call>": CONTROL, "</tool_call>": CONTROL, "<unused_control>": CONTROL}
 START, END, THINK, UNTHINK = 257, 258, 259, 260
+CALL_START, CALL_END, UNUSED = 261, 262, 263
 CONTEXT = 1024
 ANSWER = "ok\u00e9".encode("utf-8")
 
@@ -139,6 +141,21 @@ class Checker:
 				f"{name}: a message is in the log")
 		with open(self.outputs["text"], "rb") as file:
 			require(file.read() == ANSWER, f"{name}: wrong text")
+		for path in self.outputs.values():
+			os.unlink(path)
+
+	def check_control_output(self):
+		"""Preserve generated tool delimiters, but not other control tokens."""
+		messages = [message("user", "hi")]
+		expected = [*OPENING, *turn("user", "hi"), *CLOSING]
+		chosen = [CALL_START, ord("x"), UNUSED, CALL_END, END]
+		plan = [[0]] * (len(expected) - 1) + [[token] for token in chosen]
+		worker = generate.Worker(plan, CONTEXT, vocabulary=len(VOCABULARY))
+		status, errors = self.run(worker, self.options(conversation(*messages)))
+		require(status == 0, f"tool markers: {status}: {errors}")
+		require(worker.tokens == [*expected, *chosen[:-1]], "tool markers: wrong token sequence")
+		with open(self.outputs["text"], "rb") as file:
+			require(file.read() == b"<tool_call>x</tool_call>", "tool delimiter lost or unrelated control exposed")
 		for path in self.outputs.values():
 			os.unlink(path)
 
@@ -276,7 +293,7 @@ def main():
 	try:
 		with tempfile.TemporaryDirectory(prefix="snr-conversation-test-") as directory:
 			checker = Checker(*sys.argv[1:], directory)
-			for check in (checker.check_template, checker.check_injection,
+			for check in (checker.check_control_output, checker.check_template, checker.check_injection,
 				      checker.check_other_template, checker.check_templates_refused,
 				      checker.check_conversations_refused, checker.check_wrapper):
 				check()

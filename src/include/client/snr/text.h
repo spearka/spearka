@@ -99,7 +99,7 @@ public:
 	bool is_eog(int32_t token) const;
 
 	/**
-	 * @brief Appends the bytes of a token: none for a control token, and maybe a part of a character.
+	 * @brief Appends a token piece, including the two tool-call delimiters but no other control tokens.
 	 * @return 0, or -1 with pending error.
 	 * @exception ValueError if the token is out of the vocabulary.
 	 */
