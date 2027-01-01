@@ -1,4 +1,4 @@
-# SNR — Secure & eNergy-aware Reasoning
+# SNR — SPEARKA Neural Runtime
 
 ## Native worker in SPEARKA 0.8.0
 

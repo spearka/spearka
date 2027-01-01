@@ -12,7 +12,7 @@ Glossary
       systems development, with controlled execution and verifiable evidence.
 
    SNR
-      Secure & eNergy-aware Reasoning. SPEARKA's native distributed inference
+      SPEARKA Neural Runtime. SPEARKA's native distributed inference
       mechanism: the client retains text, tokenization, embeddings and the
       output head; a remote worker computes attention and feed-forward stages
       over an authenticated SSH channel. Only activations and protocol control

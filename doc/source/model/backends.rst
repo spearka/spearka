@@ -3,7 +3,7 @@
 Native SPEARKA inference
 ########################
 
-:term:`SNR` (Secure & eNergy-aware Reasoning) is the only text-generation mechanism
+:term:`SNR` (SPEARKA Neural Runtime) is the only text-generation mechanism
 of SPEARKA. The harness uses ModelInference directly: there is no selectable
 chat provider and no HTTP inference endpoint. Claude Code is a separate
 executable in the container.
