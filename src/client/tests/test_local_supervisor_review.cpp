@@ -6,6 +6,7 @@
 #include <common/sp_hash.h>
 #include <common/sp_test.h>
 #include <client/supervisor/local_supervisor_review.h>
+#include <client/models/model_inference.h>
 
 /**
  * @brief Builds the evidence and the item the prompt tests share.
@@ -154,115 +155,58 @@ static void test_parsers(void)
 		      "ReviewUnavailable action 'go' is not one of ('retry', 'stop')");
 }
 
-/**
- * @brief Endpoints off this machine and blank models are refused at wiring.
- */
-
-static void test_endpoints(void)
-{
-	SP_EXPECT(!local_supervisor_review_validate_endpoint("", NULL));
-	SP_EXPECT_STR(sp_err_msg(), "no review endpoint: set SPEARKA_API_BASE or --api-base to the "
-		      "local OpenAI-compatible endpoint");
-	sp_err_clear();
-	SP_EXPECT(!local_supervisor_review_validate_endpoint("ftp://localhost", NULL));
-	SP_EXPECT_STR(sp_err_msg(), "the review endpoint must be http(s), not 'ftp'");
-	sp_err_clear();
-	SP_EXPECT(!local_supervisor_review_validate_endpoint("http://example.com/v1", NULL));
-	SP_EXPECT_STR(sp_err_msg(), "the review endpoint 'example.com' is not this machine: the "
-		      "local reviewer never falls back to a remote endpoint");
-	sp_err_clear();
-	SP_EXPECT_STR(local_supervisor_review_validate_endpoint(" http://127.0.0.1:8080/v1/ ", NULL),
-		      "http://127.0.0.1:8080/v1");
-	SP_EXPECT(!local_supervisor_review_validate_endpoint("http://[::1]:8080", "  "));
-	SP_EXPECT(sp_err_is(&ReviewConfigError));
-	sp_err_clear();
-}
-
-/**
- * @brief What the fake transport saw.
- */
-
-struct sent {
-	const char *url;
-	const char *body;
-	double timeout;
+/** @brief A deterministic inference fixture, with no remote calls. */
+class FixtureInference final : public ModelInference {
+public:
+	int requests = 0;
+	const char *answer = R"({"verdict":"pass","citations":["bash"],"rationale":"ok"})";
+	const char *failure = NULL;
+	const char *finish = "stop";
+	RawTurn *complete_messages(const sp_val *messages, const sp_val *tools,
+		int64_t max_tokens, model_inference_token_fn, void *,
+		model_inference_stop_fn, void *) override
+	{
+		requests++;
+		SP_EXPECT_INT(spv_len(messages), 1);
+		SP_EXPECT_STR(spv_get_str(spv_at(messages, 0), "role"), "user");
+		SP_EXPECT(!tools);
+		SP_EXPECT_INT(max_tokens, 1024);
+		return RawTurn::create(answer, NULL, finish, NULL, NULL, failure, NULL);
+	}
 };
-
-/**
- * @brief A transport that records the request and answers one completion.
- *
- * @param ctx      The struct sent.
- * @param request  The request.
- * @param timeout  Seconds allowed.
- * @param status   Receives 200.
- * @param body     Receives the completion.
- * @return 0.
- */
-
-static int fake_opener(void *ctx, const struct local_supervisor_review_request *request,
-		       double timeout, int64_t *status, struct sp_bytes *body)
-{
-	static const char answer[] = "{\"choices\": [{\"message\": {\"content\": "
-		"\"{\\\"verdict\\\":\\\"pass\\\",\\\"citations\\\":[\\\"bash\\\"],"
-		"\\\"rationale\\\":\\\"ok\\\"}\"}}]}";
-	struct sent *sent = static_cast<struct sent*>(ctx);
-
-	sent->url = request->url;
-	sent->body = request->body;
-	sent->timeout = timeout;
-	*status = 200;
-	body->data = (const uint8_t *)answer;
-	body->len = strlen(answer);
-
-	return 0;
-}
-
-/**
- * @brief The local reviewer sends the reference request and validates the answer.
- */
 
 static void test_model_reviewer(void)
 {
-	struct local_supervisor_review_model_reviewer_opts opts =
-		LOCAL_SUPERVISOR_REVIEW_MODEL_REVIEWER_OPTS_DEFAULTS;
+	FixtureInference inference;
 	local_supervisor_review_evaluate_fn evaluate;
-	struct sent sent = { 0 };
-	sp_val *evidence, *verdict, *body;
-	void *ctx;
-
-	opts.api_base = "http://localhost:9/v1/";
-	opts.model = "m\xc3\xa9";
-	opts.timeout = spv_int(7);
-	opts.opener = fake_opener;
-	opts.opener_ctx = &sent;
-	SP_EXPECT_INT(local_supervisor_review_model_reviewer(&opts, &evaluate, &ctx), 0);
-
-	evidence = sp_json_loads("{\"console\": \"c\", \"complete\": true, \"tool_calls\": "
-				 "[{\"index\": 0, \"tool\": \"bash\", \"status\": \"ok\", "
-				 "\"result\": \"r\"}]}");
-	verdict = evaluate(ctx, spv_dict(),
-			   sp_json_loads("{\"message\": \"x\", \"accepts\": {\"kind\": \"manual\"}}"),
-			   evidence);
-	SP_EXPECT_STR(sp_json_dumps_ex(verdict, SP_JSON_SORT_KEYS, -1),
-		      "{\"citations\": [\"bash\"], \"rationale\": \"ok\", \"reviewer\": \"model\", "
-		      "\"verdict\": \"pass\"}");
-	SP_EXPECT_STR(sent.url, "http://localhost:9/v1/chat/completions");
-	SP_EXPECT(sent.timeout == 7.0);
-	SP_EXPECT(sp_startswith(sent.body, "{\"model\": \"m\\u00e9\", \"stream\": false, "
-				"\"max_tokens\": 1024, \"temperature\": 0.0, \"messages\": "
-				"[{\"role\": \"user\", \"content\": \""));
-
-	body = sp_json_loads(sent.body);
-	spv_set_str(spv_at(spv_get(body, "messages"), 0), "content", "P");
-	SP_EXPECT_STR(sp_json_dumps(body),
-		      "{\"model\": \"m\\u00e9\", \"stream\": false, \"max_tokens\": 1024, "
-		      "\"temperature\": 0.0, \"messages\": [{\"role\": \"user\", \"content\": \"P\"}], "
-		      "\"chat_template_kwargs\": {\"enable_thinking\": false}, \"top_k\": 20, "
-		      "\"repeat_penalty\": 1.05, \"repetition_penalty\": 1.05}");
-
+	local_supervisor_review_repair_fn repair;
+	SP_EXPECT_INT(local_supervisor_review_native_judges(NULL, &evaluate, &repair), -1);
+	SP_EXPECT(sp_err_is(&ReviewConfigError));
+	sp_err_clear();
+	SP_EXPECT_INT(local_supervisor_review_native_judges(&inference, &evaluate, &repair), 0);
+	sp_val *item, *evidence = sample(&item);
+	spv_set_bool(evidence, "complete", true);
+	sp_val *verdict = evaluate(&inference, spv_dict(), item, evidence);
+	SP_EXPECT_STR(spv_get_str(verdict, "verdict"), "pass");
+	SP_EXPECT_INT(inference.requests, 1);
+	inference.answer = R"({"action":"retry","instruction":"Fix the test","reason":"failure"})";
+	SP_EXPECT_STR(repair(&inference, spv_dict(), item, evidence, 2), "Fix the test");
+	SP_EXPECT_INT(inference.requests, 2);
 	spv_set_bool(evidence, "complete", false);
-	verdict = evaluate(ctx, spv_dict(), spv_dict(), evidence);
+	verdict = evaluate(&inference, spv_dict(), item, evidence);
 	SP_EXPECT_STR(spv_get_str(verdict, "reason"), "the evidence is incomplete");
+	SP_EXPECT(!repair(&inference, spv_dict(), item, evidence, 2));
+	SP_EXPECT_INT(inference.requests, 2);
+	spv_set_bool(evidence, "complete", true);
+	inference.finish = "length";
+	SP_EXPECT(!evaluate(&inference, spv_dict(), item, evidence));
+	SP_EXPECT(sp_err_is(&ReviewUnavailable));
+	sp_err_clear();
+	inference.finish = "stop";
+	inference.failure = "transport failure";
+	SP_EXPECT(!repair(&inference, spv_dict(), item, evidence, 2));
+	SP_EXPECT(sp_err_is(&ReviewUnavailable));
+	sp_err_clear();
 }
 
 /**
@@ -276,7 +220,6 @@ int main(void)
 	sp_init();
 	SP_RUN(test_prompts);
 	SP_RUN(test_parsers);
-	SP_RUN(test_endpoints);
 	SP_RUN(test_model_reviewer);
 
 	return sp_test_report();

@@ -5,15 +5,15 @@
 drives a finite, operator-authored plan of work items over one SPEARKA
 session the bridge drives. It is independent of the ChatGPT tunnel: it
 talks only to the authenticated local bridge (`spearka-connect`'s endpoint
-on the loopback), needs no external API key, and transmits no project
-data off the machine.
+on the loopback), needs no external inference API key. Native SNR keeps text local and
+exchanges model-stage activations with the configured SNR worker.
 
 It is not a second coding harness and not an autonomous reviewer. The
 worker session does the work; the supervisor dispatches, waits, collects
 evidence through the bridge's read-only tools, and judges each finished
 turn against the plan's own explicit acceptance predicate -- or waits
-for the operator. By explicit operator choice (`--reviewer local`) a
-model at the local endpoint may review (below); the default stays the
+for the operator. By explicit operator choice (`--reviewer snr`) a
+native SNR model may review (below); the default stays the
 predicates and the operator's own.
 
 ## Running it
@@ -78,7 +78,7 @@ is idle; `start` archives a finished run of another plan under
 ```
 spearka-connect start --auto
 spearka-supervisorctl worker                # prints the session id for the plan
-spearka-supervisorctl start --plan /state/supervisor/plans/PLAN.json --reviewer local
+spearka-supervisorctl start --plan /state/supervisor/plans/PLAN.json --reviewer snr
 spearka-supervisorctl status | logs -f | stop
 ```
 
@@ -89,17 +89,13 @@ operator can start an explicitly provided plan and read its state
 without a terminal. `supervisor_status` reads the durable state (pid,
 controller state, stop reason, item ids and states — never the plan's
 text). `supervisor_start` takes `plan_path` and an explicit `reviewer`
-(`predicate`, `local` or `openai`), validates the plan with the
+(`predicate` or `snr`), validates the plan with the
 supervisor's own `validate_plan`, and launches it through the same
 `spearka-supervisorctl start` an operator's terminal uses.
 
-The credential stays controller-side: a key is never a tool argument
-(the schema forbids extra arguments), the reviewer is never defaulted
-and never silently switched, and an `openai` reviewer or repair
-architect is refused unless the bridge's own environment holds
-`SPEARKA_SUPERVISOR_OPENAI_MODEL` (and, for the key,
-`SPEARKA_SUPERVISOR_OPENAI_API_KEY`, which then travels only through the
-launcher's process environment). A start is refused while a supervisor
+The reviewer is never defaulted or silently switched by the bridge.
+Native SNR inherits the controller's configured SNR transport and packages;
+no external text-generation API or model name can be selected. A start is refused while a supervisor
 runs (the recorded pid, checked against `/proc/<pid>/cmdline`), on top
 of the launcher's own check and the supervisor's locks. The bridge's
 own `SPEARKA_BRIDGE_TOKEN` is not put into the supervisor's environment;
@@ -107,15 +103,14 @@ the supervisor reads the token from the state file, as at a terminal.
 
 ## The local model reviewer (SUP-02)
 
-`--reviewer local` (default: the plan's own predicate, no model call)
-wires a model reviewer into the `Reviewer` interface. It sends ONE
-OpenAI-compatible completion to the operator-configured LOCAL endpoint
--- `SPEARKA_API_BASE` (the same variable the rest of SPEARKA reads), or
-`--api-base`; the served model comes from `SPEARKA_MODEL_NAME` or
-`--model`. There is no external API, no credential, no automatic remote
-fallback: an endpoint that is down, times out (`SPEARKA_REVIEW_TIMEOUT`,
-default 120 s) or answers unusably yields NO verdict, and the item
-parks in `waiting` for the operator's `--review`.
+`--reviewer snr` (default: the plan's own predicate, no model call)
+wires a model reviewer into the `Reviewer` interface using the same
+native `ModelInference` component as the chat. There is no HTTP inference
+endpoint or alternative provider. An unavailable or unusable response
+yields no verdict, and the item parks in `waiting` for the operator's
+`--review`. `--repair snr` separately enables bounded corrective
+instructions for items with `max_attempts > 1`; the same native
+inference instance handles both. Incomplete evidence never triggers inference.
 
 What the model sees is bounded and attributed to this turn only: the
 operator's item objective and acceptance criteria, the turn's console
@@ -134,38 +129,6 @@ Incomplete evidence never reaches the model at all.
 
 The journal records a verdict's decision, reviewer and short reason --
 never its rationale body, which may quote evidence.
-
-## The OpenAI API reviewer (SUP-GPT-01)
-
-`--reviewer openai` is a SEPARATE, explicitly selected provider -- it is
-not a relaxation of the local reviewer, which stays loopback-only. It
-sends ONE request to the official HTTPS endpoint
-`https://api.openai.com/v1/responses` (fixed; redirects are refused)
-with the SAME bounded evidence projection described above -- the item
-objective, this turn's console slice, tool calls and worker text,
-labelled untrusted data -- and nothing else: no environment, no
-configuration, no transcripts. **This transmits the selected task and
-evidence to OpenAI and incurs separate API usage**; nothing leaves the
-machine unless the operator selects this reviewer.
-
-Setup (the operator's own, credential-free in the checkout):
-
-```
-export SPEARKA_SUPERVISOR_OPENAI_API_KEY=...   # only the controller's environment
-spearka-supervisorctl start --plan PLAN.json --reviewer openai --model gpt-...
-```
-
-The model comes from `--model` or `SPEARKA_SUPERVISOR_OPENAI_MODEL` --
-there is no default. The key is read from
-`SPEARKA_SUPERVISOR_OPENAI_API_KEY` by the controller process only: it is
-never read from disk, printed, logged, written to the plan or journal,
-never passed to the bridge or the worker, and never follows a redirect.
-The request is bounded (`store: false`, `max_output_tokens`,
-`SPEARKA_REVIEW_TIMEOUT`), uses strict JSON output, and has no hidden
-retry and no fallback. Incomplete, refused, malformed, timed-out or
-errored answers are the same as for the local reviewer: NO verdict, the
-item parks for the operator's `--review`. A missing key or model is
-refused at wiring, before the run starts.
 
 ## Evidence attribution (SUP-01R)
 

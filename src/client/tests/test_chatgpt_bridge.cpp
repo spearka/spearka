@@ -353,6 +353,14 @@ int main(void)
 	SP_RUN(test_turn_recording);
 	SP_RUN(test_respond);
 	SP_RUN(test_calls_and_groups);
+	SP_EXPECT_INT(chatgpt_bridge_reviewers()->len, 2);
+	SP_EXPECT(chatgpt_bridge_reviewers()->contains("predicate"));
+	SP_EXPECT(chatgpt_bridge_reviewers()->contains("snr"));
+	SP_EXPECT(!chatgpt_bridge_reviewers()->contains("openai"));
+	SP_EXPECT(!chatgpt_bridge_reviewers()->contains("local"));
+	SP_EXPECT_INT(chatgpt_bridge_repairs()->len, 2);
+	SP_EXPECT(chatgpt_bridge_repairs()->contains("snr"));
+	SP_EXPECT(!chatgpt_bridge_repairs()->contains("openai"));
 	SP_RUN(test_deployment);
 
 	return sp_test_report();

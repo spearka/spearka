@@ -211,7 +211,7 @@ const char *chatgpt_bridge_supervisor_launcher(void);
 /**
  * @brief Lists the reviewers a supervisor may be started with.
  *
- * @return "predicate", "local", "openai"; shared, never modified.
+ * @return "predicate", "snr"; shared, never modified.
  */
 
 const Strv *chatgpt_bridge_reviewers(void);
@@ -219,7 +219,7 @@ const Strv *chatgpt_bridge_reviewers(void);
 /**
  * @brief Lists the repair architects a supervisor may be started with.
  *
- * @return "" (none), "local", "openai"; shared, never modified.
+ * @return "" (none), "snr"; shared, never modified.
  */
 
 const Strv *chatgpt_bridge_repairs(void);
@@ -800,9 +800,8 @@ public:
 	 * @brief Tool supervisor_start: starts the local supervisor over a plan.
 	 *
 	 * The plan is the operator's, read and validated; the reviewer and the
-	 * repair architect are explicit choices checked against the bridge's own
-	 * environment. A key, when a configuration names one, reaches the
-	 * supervisor only through the launcher's environment. Refused while another
+	 * repair architect are explicit choices. SNR inherits the configured native
+	 * inference environment. Refused while another
 	 * supervisor runs.
 	 *
 	 * @param self       The bridge.

@@ -197,7 +197,7 @@ const char *chatgpt_bridge_supervisor_launcher(void)
 /**
  * @brief Lists the reviewers a supervisor may be started with.
  *
- * @return "predicate", "local", "openai"; shared, never modified.
+ * @return "predicate", "snr"; shared, never modified.
  */
 
 const Strv *chatgpt_bridge_reviewers(void)
@@ -205,7 +205,7 @@ const Strv *chatgpt_bridge_reviewers(void)
 	static const Strv *reviewers;
 
 	if (!reviewers)
-		reviewers = Strv::of("predicate", "local", "openai", NULL);
+		reviewers = Strv::of("predicate", "snr", NULL);
 
 	return reviewers;
 }
@@ -221,7 +221,7 @@ const Strv *chatgpt_bridge_repairs(void)
 	static const Strv *repairs;
 
 	if (!repairs)
-		repairs = Strv::of("", "local", "openai", NULL);
+		repairs = Strv::of("", "snr", NULL);
 
 	return repairs;
 }
@@ -1913,10 +1913,7 @@ static sp_val *bare_tools(void)
 		     "start). The plan names the worker session; it must exist on this machine "
 		     "and pass the supervisor's own plan validation. The reviewer is an "
 		     "explicit choice -- 'predicate' (the plan's own acceptance predicates), "
-		     "'local' (the operator's loopback endpoint) or 'openai' (the separate API "
-		     "provider) -- and is checked against this machine's configuration, never "
-		     "defaulted. No credential may be given here: an 'openai' reviewer needs "
-		     "the key in the bridge's own environment. Refused while another "
+		     "'snr' (native inference), never defaulted. Refused while another "
 		     "supervisor runs. The answer carries the worker session, the plan's "
 		     "fingerprint and the item count -- never the plan's text.",
 		     object_schema(
@@ -1934,7 +1931,7 @@ static sp_val *bare_tools(void)
 						 NULL),
 				     "repair",
 				     spv_dict_of("enum",
-						 spv_list_of(2, spv_str("local"), spv_str("openai")),
+						 spv_list_of(1, spv_str("snr")),
 						 "description",
 						 spv_str("The bounded-recovery repair architect, a "
 							 "separate explicit choice; absent means no "
@@ -2935,164 +2932,26 @@ static sp_val *plan_of(const sp_val *arguments, char **path)
 	return plan;
 }
 
-/**
- * @brief Reads a setting of the bridge's environment, stripped.
- *
- * @param env    The bridge's environment.
- * @param first  The variable read first.
- * @param other  The one read when the first is empty; NULL for none.
- * @return The value; "" when neither holds one.
- */
-
-static char *setting(const sp_val *env, const char *first, const char *other)
-{
-	const sp_val *value = spv_get(env, first);
-
-	if (!spv_truthy(value) && other)
-		value = spv_get(env, other);
-
-	return sp_strip(spv_truthy(value) ? text_of(value) : "");
-}
-
-/**
- * @brief Checks the explicit reviewer choice against the bridge's own
- *        configuration.
- *
- * The caller may only select: a configuration the environment does not hold
- * is refused here, never filled in, never silently switched. The OpenAI key
- * is read from the bridge's environment when the choice names it, and
- * reaches the supervisor only through the launcher's environment.
- *
- * @param self       The bridge.
- * @param arguments  reviewer.
- * @param env        Set to the variables the launcher is given for it.
- * @return The reviewer; NULL with a pending ToolError.
- */
-
+/** @brief Requires an explicit supported reviewer; the launcher inherits SNR configuration. */
 static const char *reviewer_of(Bridge *self, const sp_val *arguments, sp_val **env)
 {
-	sp_val *given = spv_get(arguments, "reviewer");
-	const char *reviewer = spv_as_str(given);
-	char *api_base = setting(self->env, "SPEARKA_API_BASE", NULL);
-	char *model = setting(self->env, "SPEARKA_MODEL_NAME", "SPEARKA_SUPERVISOR_OPENAI_MODEL");
-	char *key = setting(self->env, "SPEARKA_SUPERVISOR_OPENAI_API_KEY", NULL);
-
+	const char *reviewer = spv_as_str(spv_get(arguments, "reviewer"));
 	if (!reviewer || !chatgpt_bridge_reviewers()->contains(reviewer))
 		return static_cast<const char*>(sp_raise(&chatgpt_bridge_ToolError,
-				"reviewer must be one of ('predicate', 'local', 'openai'), "
-				"explicitly named; there is no default"));
-
+			"reviewer must be predicate or snr, explicitly named"));
 	*env = spv_dict();
-
-	if (sp_streq(reviewer, "local")) {
-		/*
-		 * The operator's own loopback endpoint: never a default, never a
-		 * remote host, checked before anything launches.
-		 */
-
-		if (sp_empty(api_base) || sp_empty(model))
-			return static_cast<const char*>(sp_raise(&chatgpt_bridge_ToolError,
-					"the reviewer 'local' needs the bridge's own configuration: "
-					"SPEARKA_API_BASE and SPEARKA_MODEL_NAME are not both set"));
-
-		if (!local_supervisor_review_validate_endpoint(api_base, model)) {
-			char *reason;
-
-			if (!sp_err_is(&ReviewConfigError))
-				return NULL;
-
-			reason = sp_strdup(sp_err_msg());
-			sp_err_clear();
-
-			return static_cast<const char*>(sp_raise(&chatgpt_bridge_ToolError,
-					"the reviewer 'local' is not configurable: %s", reason));
-		}
-
-		*env = spv_dict_of("SPEARKA_API_BASE", spv_str(api_base),
-				   "SPEARKA_MODEL_NAME", spv_str(model), NULL);
-
-		return reviewer;
-	}
-
-	if (sp_streq(reviewer, "openai")) {
-		/*
-		 * A separate, explicitly selected provider: the model must be
-		 * named and the key in the bridge's environment, never a tool
-		 * argument, never echoed.
-		 */
-
-		if (sp_empty(model))
-			return static_cast<const char*>(sp_raise(&chatgpt_bridge_ToolError,
-					"the reviewer 'openai' needs SPEARKA_SUPERVISOR_OPENAI_MODEL in "
-					"the bridge's environment: there is no default model"));
-
-		if (sp_empty(key))
-			return static_cast<const char*>(sp_raise(&chatgpt_bridge_ToolError,
-					"the reviewer 'openai' needs SPEARKA_SUPERVISOR_OPENAI_API_KEY "
-					"in the bridge's environment: the key is the operator's, set "
-					"where the bridge runs; it is never accepted in a tool "
-					"argument"));
-
-		*env = spv_dict_of("SPEARKA_SUPERVISOR_OPENAI_MODEL", spv_str(model), NULL);
-	}
-
 	return reviewer;
 }
 
-/**
- * @brief Checks the bounded-recovery repair architect, a separate explicit
- *        choice never implied by the reviewer's, by the same rules.
- *
- * @param self       The bridge.
- * @param arguments  repair.
- * @param env        Set to the variables the launcher is given for it.
- * @return The repair architect, "" for none; NULL with a pending ToolError.
- */
-
+/** @brief Repair is a separate explicit opt-in to native SNR. */
 static const char *repair_of(Bridge *self, const sp_val *arguments, sp_val **env)
 {
 	sp_val *given = spv_get(arguments, "repair");
 	const char *repair = spv_truthy(given) ? spv_as_str(given) : "";
-	char *api_base = setting(self->env, "SPEARKA_API_BASE", NULL);
-	char *model = setting(self->env, "SPEARKA_MODEL_NAME", "SPEARKA_SUPERVISOR_OPENAI_MODEL");
-	char *key = setting(self->env, "SPEARKA_SUPERVISOR_OPENAI_API_KEY", NULL);
-
 	if (!repair || !chatgpt_bridge_repairs()->contains(repair))
 		return static_cast<const char*>(sp_raise(&chatgpt_bridge_ToolError,
-				"repair must be one of ('', 'local', 'openai') (absent or 'local' "
-				"or 'openai'); there is no default"));
-
+			"repair must be absent or snr"));
 	*env = spv_dict();
-
-	if (!*repair)
-		return repair;
-
-	if (sp_streq(repair, "local")) {
-		if (sp_empty(api_base) || sp_empty(model))
-			return static_cast<const char*>(sp_raise(&chatgpt_bridge_ToolError,
-					"the repair architect 'local' needs the bridge's own "
-					"configuration: SPEARKA_API_BASE and SPEARKA_MODEL_NAME are not "
-					"both set"));
-
-		*env = spv_dict_of("SPEARKA_API_BASE", spv_str(api_base),
-				   "SPEARKA_MODEL_NAME", spv_str(model), NULL);
-
-		return repair;
-	}
-
-	if (sp_empty(model))
-		return static_cast<const char*>(sp_raise(&chatgpt_bridge_ToolError,
-				"the repair architect 'openai' needs SPEARKA_SUPERVISOR_OPENAI_MODEL "
-				"in the bridge's environment: there is no default model"));
-
-	if (sp_empty(key))
-		return static_cast<const char*>(sp_raise(&chatgpt_bridge_ToolError,
-				"the repair architect 'openai' needs "
-				"SPEARKA_SUPERVISOR_OPENAI_API_KEY in the bridge's environment: it is "
-				"never accepted in a tool argument"));
-
-	*env = spv_dict_of("SPEARKA_SUPERVISOR_OPENAI_MODEL", spv_str(model), NULL);
-
 	return repair;
 }
 

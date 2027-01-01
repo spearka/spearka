@@ -306,7 +306,7 @@ Running it
 
    $ spearka-connect start --auto
    $ spearka-supervisorctl worker              # prints the session id for the plan
-   $ spearka-supervisorctl start --plan /state/supervisor/plans/PLAN.json [--reviewer local]
+   $ spearka-supervisorctl start --plan /state/supervisor/plans/PLAN.json [--reviewer snr]
    $ spearka-supervisorctl status | logs -f | stop
 
 ``spearka-supervisorctl`` (``docker/spearka-supervisorctl``) runs the supervisor
@@ -329,17 +329,12 @@ By explicit operator choice the supervisor can use a model reviewer instead of p
 
 * ``--reviewer predicate`` (the default) — the plan's acceptance predicates
   only, no model call;
-* ``--reviewer local`` — one OpenAI-compatible completion to the
-  operator-configured local endpoint (``SPEARKA_API_BASE`` / ``SPEARKA_MODEL_NAME``
-  or ``--model``).  No external API, no credential, no automatic remote
-  fallback: an endpoint that is down, times out or answers unusably yields NO
-  verdict, and the item parks for the operator's ``--review``;
-* ``--reviewer openai`` — a SEPARATE, explicitly selected provider: one request
-  to the official OpenAI endpoint with the same bounded evidence projection.
-  This transmits the selected task and evidence to OpenAI and incurs separate
-  API usage; nothing leaves the machine unless the operator selects it.  The
-  key stays in the controller's environment, is never read from disk, printed,
-  logged or written to the plan, and never follows a redirect.
+* ``--reviewer snr`` — native SNR through the same ``ModelInference``
+  component as the chat. Unavailable or unusable answers yield no verdict;
+  the item parks for the operator's ``--review``.
+* ``--repair snr`` — separately enables bounded recovery for items that
+  explicitly allow more than one attempt. No alternative inference provider
+  or external text generation endpoint is used.
 
 What the model sees is bounded and attributed to this turn only: the item
 objective and acceptance criteria, the turn's console slice, the recorded tool

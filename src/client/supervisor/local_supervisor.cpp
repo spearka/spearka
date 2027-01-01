@@ -28,6 +28,7 @@
 #include <client/agent/integration/agent_context.h>
 #include <client/bridge/bridge_watch.h>
 #include <client/supervisor/local_supervisor.h>
+#include <client/models/model_inference.h>
 #include <client/supervisor/local_supervisor_store.h>
 
 SP_EXC_DEFINE(PlanError, Exception);
@@ -3636,78 +3637,30 @@ static int print_journal(Journal *journal)
 	return 0;
 }
 
-/**
- * @brief Wires the reviewer and the repair architect the operator selected.
- *
- * The OpenAI key is read here from the operator's environment and passed to
- * the one callable that uses it: never to the plan, the journal or the worker.
- *
- * @param args      The parsed command line.
- * @param reviewer  Receives the reviewer, or NULL for the plan's predicate.
- * @param opts      Receives the repair callback.
- * @return 0, or -1 with a pending error.
- * @exception ReviewConfigError when the selected configuration is not runnable.
- */
-
+/** @brief Selects deterministic predicates or native SNR judges. */
 static int wire_judges(const sp_val *args, Reviewer **reviewer,
 		       struct supervisor_new_opts *opts)
 {
-	const char *choice = Args::get_str(args, "reviewer");
-	const char *repair = Args::get_str(args, "repair");
-	const char *api_base = Args::get_str(args, "api_base");
-	const char *model = Args::get_str(args, "model");
-	const char *key = sp_env_get("SPEARKA_SUPERVISOR_OPENAI_API_KEY", "");
-	local_supervisor_review_evaluate_fn evaluate;
-	void *ctx;
-
+	bool review = sp_streq(Args::get_str(args, "reviewer"), "snr");
+	bool repair = sp_streq(Args::get_str(args, "repair"), "snr");
+	local_supervisor_review_evaluate_fn evaluate = NULL;
 	*reviewer = NULL;
-
-	if (sp_streq(choice, "local")) {
-		struct local_supervisor_review_model_reviewer_opts local =
-			LOCAL_SUPERVISOR_REVIEW_MODEL_REVIEWER_OPTS_DEFAULTS;
-
-		local.api_base = api_base;
-		local.model = model;
-
-		if (local_supervisor_review_model_reviewer(&local, &evaluate, &ctx) < 0)
-			return -1;
-
-		*reviewer = Reviewer::create(evaluate, ctx);
+	if (!review && !repair)
+		return 0;
+	ModelInference *inference = ModelInference::create();
+	if (!inference) {
+		const char *reason = sp_strdup(sp_err_msg());
+		sp_err_clear();
+		return SP_RAISE_INT(&ReviewConfigError, "native SNR: %s", reason);
 	}
-
-	if (sp_streq(choice, "openai")) {
-		struct local_supervisor_review_openai_reviewer_opts remote = {
-			.model = model, .api_key = key,
-		};
-
-		if (local_supervisor_review_openai_reviewer(&remote, &evaluate, &ctx) < 0)
-			return -1;
-
-		*reviewer = Reviewer::create(evaluate, ctx);
-	}
-
-	if (sp_streq(repair, "local")) {
-		struct local_supervisor_review_local_repairer_opts local =
-			LOCAL_SUPERVISOR_REVIEW_LOCAL_REPAIRER_OPTS_DEFAULTS;
-
-		local.api_base = api_base;
-		local.model = model;
-
-		if (local_supervisor_review_local_repairer(&local, &opts->repair,
-							   &opts->repair_ctx) < 0)
-			return -1;
-	}
-
-	if (sp_streq(repair, "openai")) {
-		struct local_supervisor_review_openai_repairer_opts remote = {
-			.model = model, .api_key = key,
-		};
-
-		if (local_supervisor_review_openai_repairer(&remote, &opts->repair,
-							    &opts->repair_ctx) < 0)
-			return -1;
-	}
-
+	inference->chat = true;
+	if (local_supervisor_review_native_judges(inference, review ? &evaluate : NULL,
+						 repair ? &opts->repair : NULL) < 0)
+		return -1;
+	if (review)
+		*reviewer = Reviewer::create(evaluate, inference);
+	if (repair)
+		opts->repair_ctx = inference;
 	return 0;
 }
 
@@ -3848,15 +3801,7 @@ static int run_action(Args *parser, const sp_val *args, Journal *journal,
 
 static Args *build_parser(void)
 {
-	const char *model = sp_env_get("SPEARKA_MODEL_NAME", NULL);
 	Args *parser;
-
-	if (!model || !*model) {
-		const char *fallback = sp_env_get("SPEARKA_SUPERVISOR_OPENAI_MODEL", NULL);
-
-		model = fallback;
-	}
-
 	parser = Args::create(SP_TEMP(struct sp_args_parser_opt, {
 		.prog = sp_app_prog(),
 		.description = "Drive an operator-authored plan over a bridge-driven SPEARKA "
@@ -3885,34 +3830,13 @@ static Args *build_parser(void)
 		.help = "the operator's verdict on the item awaiting review" }));
 	parser->add("--reviewer", SP_TEMP(struct sp_args_opt, {
 		.dflt = spv_str("predicate"),
-		.choices = Args::choices("predicate", "local", "openai", NULL),
-		.help = "who judges a finished turn: the plan's own predicate (default), the "
-			"local model at --api-base (SPEARKA_API_BASE), or the OpenAI API with an "
-			"operator-configured key (SPEARKA_SUPERVISOR_OPENAI_API_KEY -- transmits "
-			"the selected evidence to OpenAI, separate API usage); an unavailable "
+		.choices = Args::choices("predicate", "snr", NULL),
+		.help = "the plan's predicate (default) or native SNR; an unavailable "
 			"review parks the item for the operator" }));
-	parser->add("--api-base", SP_TEMP(struct sp_args_opt, {
-		.dflt = spv_str(sp_env_get("SPEARKA_API_BASE", NULL)), .dflt_set = true,
-		.help = "the local OpenAI-compatible endpoint for --reviewer local (default "
-			"SPEARKA_API_BASE)" }));
 	parser->add("--repair", SP_TEMP(struct sp_args_opt, {
-		.choices = Args::choices("local", "openai", NULL),
-		.help = "the bounded-recovery repair architect for opt-in items "
-			"(max_attempts > 1): 'local' asks the operator's own loopback endpoint "
-			"(--api-base / SPEARKA_API_BASE, --model) for one scoped corrective "
-			"instruction per eligible failure -- no credential, no cloud, same "
-			"explicit-model rules as --reviewer local. 'openai' asks the explicitly "
-			"selected API provider (SPEARKA_SUPERVISOR_OPENAI_API_KEY in the "
-			"controller's environment, model via --model or "
-			"SPEARKA_SUPERVISOR_OPENAI_MODEL; a minimal redacted projection of the "
-			"failed turn's evidence is transmitted off the machine, with separate "
-			"API usage). Without it, or for any item that did not opt in, no retry "
-			"is ever requested." }));
-	parser->add("--model", SP_TEMP(struct sp_args_opt, {
-		.dflt = spv_str(model), .dflt_set = true,
-		.help = "the model the endpoint serves (--reviewer local) or the model called "
-			"against the API (--reviewer openai: SPEARKA_SUPERVISOR_OPENAI_MODEL when "
-			"not given)" }));
+		.choices = Args::choices("snr", NULL),
+		.help = "native SNR bounded recovery for opt-in items (max_attempts > 1); "
+			"without it no retry is requested" }));
 	parser->add("--stop", SP_TEMP(struct sp_args_opt, {
 		.action = SP_ARGS_STORE_TRUE, .help = "record an explicit operator stop" }));
 
