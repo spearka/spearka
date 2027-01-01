@@ -107,7 +107,7 @@ PROVIDER=
 export SPEARKA_SNR_HOST=user@synthetic
 export SPEARKA_SNR_WORKER=/remote/snr-worker
 export SPEARKA_SNR_SHARDS=/remote/a.gguf:/remote/b.gguf
-export SPEARKA_SNR_CONTEXT=8192 SPEARKA_SNR_PREFILL_BATCH=8 SPEARKA_SNR_WORKER_THREADS=8
+export SPEARKA_SNR_CONTEXT=8192 SPEARKA_SNR_PREFILL_BATCH=8 SPEARKA_SNR_CHECKPOINTS=1 SPEARKA_SNR_WORKER_THREADS=8
 export SPEARKA_SNR_SAMPLING=harness SPEARKA_SNR_SEED=42 SPEARKA_TEMP=0.5
 export SPEARKA_SNR_HC_DIR="$STATE/hc packages"
 touch "$SOURCE/head.gguf"
@@ -116,7 +116,7 @@ snr_args || fail "native Docker config"
 for setting in "SPEARKA_SNR_HOST=user@synthetic" \
                "SPEARKA_SNR_WORKER=/remote/snr-worker" \
                "SPEARKA_SNR_SHARDS=/remote/a.gguf:/remote/b.gguf" \
-               "SPEARKA_SNR_CONTEXT=8192" "SPEARKA_SNR_PREFILL_BATCH=8" "SPEARKA_SNR_WORKER_THREADS=8" \
+               "SPEARKA_SNR_CONTEXT=8192" "SPEARKA_SNR_PREFILL_BATCH=8" "SPEARKA_SNR_CHECKPOINTS=1" "SPEARKA_SNR_WORKER_THREADS=8" \
                "SPEARKA_SNR_SAMPLING=harness" "SPEARKA_SNR_SEED=42" "SPEARKA_TEMP=0.5" \
                "SPEARKA_SNR_HC_DIR=/state/hc packages" \
                "SPEARKA_SNR_HEAD_PACKAGE=/opt/llm/spearka/head.gguf"; do

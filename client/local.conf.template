@@ -72,6 +72,9 @@ export SPEARKA_STATE_DIR="${XDG_STATE_HOME:-$HOME/.local/state}/spearka"
 # projection of this machine. There is no fallback from cuda to cpu.
 #export SPEARKA_SNR_BACKEND=cpu
 #export SPEARKA_SNR_HEAD_BACKEND=cpu
+# SNBK v5 exact-prefix checkpoints (both peers, CPU only).
+#export SPEARKA_SNR_PREFILL_BATCH=8
+#export SPEARKA_SNR_CHECKPOINTS=1
 # With cuda only: the device of each one (default 0), and MiB on the local one.
 #export SPEARKA_SNR_DEVICE=0
 #export SPEARKA_SNR_HEAD_DEVICE=0
