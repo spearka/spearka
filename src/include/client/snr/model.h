@@ -149,6 +149,12 @@ public:
 	void batch_totals(double totals[STEP_COUNT]) const;
 };
 
+/** @brief Local block and PLE state at a speculative rollback boundary. */
+struct TrialState {
+	linear::RecurrentState local;
+	ple::SequenceState history;
+};
+
 /**
  * @brief The local work of one sequence: block 0, then the PLE and the next blocks.
  *
@@ -156,11 +162,6 @@ public:
  * through all the blocks. The worker has no such rollback: after an error, the connection and the
  * sequence cannot go on.
  */
-
-struct TrialState {
-	linear::RecurrentState local;
-	ple::SequenceState history;
-};
 
 class ModelRunner
 {

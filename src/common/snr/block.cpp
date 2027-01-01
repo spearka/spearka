@@ -43,7 +43,8 @@ int Session::accept(const Header &header)
 		const uint32_t slot = header.layer;
 		/* Control frames occur only between complete tokens and have no body. */
 		if (phase != Phase::ATTENTION || layer || header.version != mode.version ||
-		    header.id != last + 1 || header.size || slot > trial_slot ||
+		    header.id != last + 1 || header.size || slot > rolling_slot ||
+		    (slot == rolling_slot && (mode.context <= max_batch_context || header.position < max_batch_context)) ||
 		    (slot == trial_slot && (mode.version != speculative_version || header.op != restore_op)) ||
 		    header.position > mode.context ||
 		    (header.op == checkpoint_op ? (!slot || !position || header.position != position) :
@@ -53,8 +54,12 @@ int Session::accept(const Header &header)
 		}
 		if (header.op == checkpoint_op)
 			saved[slot] = position;
-		else
+		else {
 			position = header.position;
+			/* An independent snapshot replaces the live KV prefix. */
+			if (slot != trial_slot && slot != rolling_slot)
+				saved[rolling_slot] = 0;
+		}
 		saved[trial_slot] = 0;
 		last = header.id;
 		return 0;
@@ -167,7 +172,7 @@ int BlockProtocol::body_size(uint32_t op, uint32_t version)
 	case restore_op | response_bit:
 		if (checkpointed_version(version))
 			return 0;
-		return SP_RAISE_INT(&ValueError, "SNBK checkpoint requires version 5, 6 or 7");
+		return SP_RAISE_INT(&ValueError, "SNBK checkpoint requires version 5 or later");
 	case trial_op:
 	case trial_op | response_bit:
 		if (version == speculative_version)
@@ -199,7 +204,7 @@ int BlockProtocol::check_mode(const Mode &mode)
 	if ((mode.version == prefix_version || batched_version(mode.version)) &&
 	    mode.blocks && mode.blocks <= main_blocks &&
 	    (!grouped_version(mode.version) || mode.blocks == main_blocks) &&
-	    mode.context && mode.context <= (batched_version(mode.version) ? max_batch_context : max_context))
+	    mode.context && mode.context <= context_capacity(mode.version))
 		return 0;
 
 	return SP_RAISE_INT(&ValueError, "SNBK version %u cannot run %u blocks with a context of %u",
@@ -242,9 +247,10 @@ static int block_check(const Header &header)
 	    header.size > batch_capacity(header.version) * width) : header.size != static_cast<uint32_t>(size)))
 		return SP_RAISE_INT(&ValueError, "invalid SNBK id or body size");
 	if (control) {
-		if (header.layer > trial_slot ||
+		if (header.layer > rolling_slot ||
+		    (header.layer == rolling_slot && header.position < max_batch_context) ||
 		    (header.layer == trial_slot && (header.version != speculative_version || op != restore_op)) ||
-		    header.position > max_batch_context ||
+		    header.position > context_capacity(header.version) ||
 		    (op == checkpoint_op && (!header.layer || !header.position)) ||
 		    (op == restore_op && !header.layer && header.position))
 			return SP_RAISE_INT(&ValueError, "invalid SNBK checkpoint frame");
@@ -253,8 +259,7 @@ static int block_check(const Header &header)
 	if ((hello || !block_located(header.version)) && (header.layer || header.position))
 		return SP_RAISE_INT(&ValueError, "SNBK block or position in a frame that has none");
 	if (header.layer >= main_blocks ||
-	    header.position > (prefix ? (batched_version(header.version) ? max_batch_context :
-				max_context) - 1 : max_position))
+	    header.position > (prefix ? context_capacity(header.version) - 1 : max_position))
 		return SP_RAISE_INT(&ValueError, "SNBK block %u or position %u out of range",
 				    header.layer, header.position);
 

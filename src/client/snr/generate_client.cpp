@@ -51,7 +51,7 @@ struct ClientOptions {
 	const char *session = NULL;	/* Private session directory, with --session. */
 	bool hc_cuda = false;
 	bool speculative = false;
-	bool checkpoints = false; /* Explicit SNBK v5 negotiation. */
+	bool checkpoints = false; /* Explicit persistent session negotiation. */
 	bool session_live = false; /* Frames carry a per-request reply cap. */
 	int session_control = -1;	/* The descriptor of the requests, with --session. */
 	const char *session_progress = NULL; /* One liveness byte per selected token. */
@@ -99,6 +99,7 @@ class SplitEngine final : public generation::Engine
 		linear::RecurrentState local = {};
 	};
 	std::array<Prefix, block::checkpoint_slots> prefixes;
+	Prefix rolling;
 	std::vector<int32_t> observed;
 	int checkpoint_prefill(const std::vector<int32_t> &tokens, uint32_t position);
 
@@ -327,12 +328,22 @@ int SplitEngine::prepare(const std::vector<int32_t> &fresh, std::vector<int32_t>
 			reuse_current = false;
 		}
 	}
+	if (rolling.tokens.size() > best && rolling.tokens.size() < fresh.size() &&
+	    generation::common_prefix(rolling.tokens, fresh) == rolling.tokens.size()) {
+		best = rolling.tokens.size();
+		slot = block::rolling_slot;
+		reuse_current = false;
+	}
 	if (!reuse_current) {
 		if (client->control(block::restore_op, slot, static_cast<uint32_t>(best)) < 0)
 			return -1;
-		runner.restore(slot ? &prefixes[slot - 1].ple : nullptr, slot ? &prefixes[slot - 1].local : nullptr);
-		if (slot)
-			*kept = prefixes[slot - 1].tokens;
+		const Prefix *chosen = slot == block::rolling_slot ? &rolling :
+			(slot ? &prefixes[slot - 1] : nullptr);
+		if (chosen != &rolling)
+			rolling.tokens.clear();
+		runner.restore(chosen ? &chosen->ple : nullptr, chosen ? &chosen->local : nullptr);
+		if (chosen)
+			*kept = chosen->tokens;
 		else
 			kept->clear();
 	}
@@ -375,6 +386,16 @@ int SplitEngine::prefill(const std::vector<int32_t> &tokens, uint32_t position, 
 		if (vocabulary.embed(tokens[i], &rows[i]) < 0)
 			return -1;
 	prefill_embedding_ms += block::now_ms() - start;
+	/* Keep one complete batch boundary before the changing tail. A restore to
+	 * a different branch invalidates this slot on both peers. */
+	if (last && block::checkpointed_version(mode.version) && position >= block::max_batch_context &&
+	    observed.size() == position && rolling.tokens != observed) {
+		if (client->control(block::checkpoint_op, block::rolling_slot, position) < 0)
+			return -1;
+		rolling = {observed, runner.sequence(), {}};
+		if (runner.save_local(&rolling.local) < 0)
+			return -1;
+	}
 	if (n == 1) {
 		residuals.resize(1);
 		if (runner.run(&*client, position, tokens[0], rows[0], &residuals[0]) < 0)
@@ -577,10 +598,8 @@ out:
 /**
  * @brief Runs one request of a session on the kept state, and appends it to the history.
  *
- * The worker keeps its state between the requests: only the positions that the kept history
- * does not cover are evaluated, at their exact positions. A prompt that does not extend the
- * kept history with a suffix cannot run, and ends the session: the worker state is
- * append-only, and a new session must start.
+ * A persistent session restores the longest matching prefix and evaluates
+ * the rest at the original positions. Append-only sessions reject divergence.
  *
  * @param engine   The engine, already connected, with the state of the session.
  * @param opts     The options whose sampling and context apply.

@@ -19,7 +19,7 @@
 namespace snr::generation {
 
 const char *const usage =
-	"--prompt-file FILE --sampling greedy|harness [--temperature 0..2] [--seed N] --max-new-tokens 1..4096 --context 1..8192\n"
+	"--prompt-file FILE --sampling greedy|harness [--temperature 0..2] [--seed N] --max-new-tokens 1..4096 --context 1..1048576\n"
 	"    [--parse-special] [--output-text FILE] [--output-tokens FILE] [--output-logits FILE]\n"
 	"    [--progress-file FILE] [--prefill-progress-file FILE]";
 

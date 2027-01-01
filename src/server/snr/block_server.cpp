@@ -30,7 +30,7 @@
 
 namespace snr::block {
 
-static_assert(max_batch_context <= attention::max_positions);
+static_assert(max_persistent_context <= attention::max_positions);
 
 /**
  * @brief The two stages of one block and its own state.
@@ -66,8 +66,8 @@ class BlockWorker final : public Stages
 	/* A cache points to its stage, so the blocks must not move. */
 
 	std::deque<BlockStages> blocks;
-	std::array<std::vector<BlockCheckpoint>, trial_slot + 1> saved;
-	std::array<size_t, trial_slot + 1> saved_bytes = {};
+	std::array<std::vector<BlockCheckpoint>, rolling_slot + 1> saved;
+	std::array<size_t, rolling_slot + 1> saved_bytes = {};
 	moe::Result scratch;
 	bool device_graphs = false;
 	bool vector_prefill = false;
@@ -292,14 +292,15 @@ int BlockWorker::grouped(const std::vector<std::vector<float>> &rows,
 int BlockWorker::checkpoint(uint32_t slot, uint32_t position)
 {
 	size_t bytes = 0, others = 0;
-	if (!slot || slot > trial_slot)
+	if (!slot || slot > rolling_slot)
 		return SP_RAISE_INT(&ValueError, "invalid checkpoint slot");
 	for (size_t index = first_layer; index < blocks.size(); index++) {
 		const BlockStages &block = blocks[index];
 		if (block.cached) {
 			if (block.cache.tokens != position)
 				return SP_RAISE_INT(&ValueError, "misaligned full-attention state");
-			bytes += block.full.snapshot_bytes(block.cache);
+			if (slot <= checkpoint_slots)
+				bytes += block.full.snapshot_bytes(block.cache);
 		} else {
 			if (block.state.input.tokens != position)
 				return SP_RAISE_INT(&ValueError, "misaligned recurrent state");
@@ -315,7 +316,7 @@ int BlockWorker::checkpoint(uint32_t slot, uint32_t position)
 		trial_position = position;
 		return 0;
 	}
-	for (uint32_t i = 1; i <= trial_slot; i++)
+	for (uint32_t i = 1; i <= rolling_slot; i++)
 		if (i != slot)
 			others += saved_bytes[i];
 	if (bytes > checkpoint_budget - others)
@@ -329,7 +330,10 @@ int BlockWorker::checkpoint(uint32_t slot, uint32_t position)
 			const BlockStages &block = blocks[i];
 			BlockCheckpoint &state = saved[slot][i];
 			if (block.cached) {
-				if (block.full.save(block.cache, &state.full) < 0)
+				/* Trial and rolling slots are valid only on this live branch. */
+				if (slot > checkpoint_slots)
+					state.full.tokens = position;
+				else if (block.full.save(block.cache, &state.full) < 0)
 					return -1;
 			} else {
 				if (block.mixer.save(block.state, &state.linear) < 0)
@@ -362,7 +366,7 @@ int BlockWorker::restore(uint32_t slot, uint32_t position)
 		trial_position = 0;
 		return 0;
 	}
-	if (slot > trial_slot || (slot && saved[slot].size() != blocks.size()) ||
+	if (slot > rolling_slot || (slot && saved[slot].size() != blocks.size()) ||
 	    (!slot && position))
 		return SP_RAISE_INT(&ValueError, "invalid checkpoint restore");
 	for (size_t i = first_layer; i < blocks.size(); i++) {
@@ -372,7 +376,8 @@ int BlockWorker::restore(uint32_t slot, uint32_t position)
 			const auto &state = slot ? saved[slot][i].full : empty;
 			if (state.tokens != position)
 				return SP_RAISE_INT(&ValueError, "invalid attention checkpoint position");
-			if (block.full.restore(&block.cache, state) < 0)
+			if ((slot > checkpoint_slots ? block.full.truncate(&block.cache, position) :
+			     block.full.restore(&block.cache, state)) < 0)
 				return -1;
 		} else if (slot) {
 			if (saved[slot][i].linear.input.tokens != position)
@@ -431,7 +436,7 @@ static int block_options(int argc, char **argv, Options *opts)
 			if (ffn::FfnProtocol::number(value, 1, main_blocks, &blocks) < 0)
 				return -1;
 		} else if (!strcmp(key, "--context")) {
-			if (ffn::FfnProtocol::number(value, 1, max_batch_context, &context) < 0)
+			if (ffn::FfnProtocol::number(value, 1, max_persistent_context, &context) < 0)
 				return -1;
 		} else if (!strcmp(key, "--protocol")) {
 			if (protocol || ffn::FfnProtocol::number(value, batch_version, speculative_version, &protocol) < 0)

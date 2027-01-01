@@ -22,14 +22,14 @@ constexpr int64_t max_streams = 4;
 constexpr int64_t max_rank = 256;
 constexpr int64_t max_tokens = 512;
 
-/** @brief Result of the pre-mixer: the block input and the raw scatter weights. */
-
 /** @brief Device graph nodes borrowed until the HC is unplaced. */
 struct DeviceMix {
 	ggml_tensor *input;
 	ggml_tensor *mixed;
 	ggml_tensor *scatter;
 };
+
+/** @brief Result of the pre-mixer: the block input and the raw scatter weights. */
 
 struct Mix {
 	ggml_tensor *mixed;

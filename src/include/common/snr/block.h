@@ -44,7 +44,8 @@ constexpr uint32_t max_context = 4096;
 constexpr uint32_t batch_version = 4;
 constexpr uint32_t batch_graph_id = 0x51424c33;
 constexpr uint32_t max_batch_rows = 8;
-constexpr uint32_t max_batch_context = 8192;
+constexpr uint32_t max_batch_context = 8192; /* v4 */
+constexpr uint32_t max_persistent_context = 1048576;
 /* Version 5 adds bounded, connection-local transformer checkpoints. Slot zero
  * is the implicit empty state; slots 1..4 can be overwritten. */
 constexpr uint32_t checkpoint_version = 5;
@@ -70,6 +71,8 @@ constexpr uint32_t local_first_graph_id = 0x51424c38;
 constexpr uint32_t speculative_version = 10;
 constexpr uint32_t speculative_graph_id = 0x51424c39;
 constexpr uint32_t trial_slot = checkpoint_slots + 1;
+/* Long sessions can roll back the current branch without duplicating the KV cache. */
+constexpr uint32_t rolling_slot = trial_slot + 1;
 constexpr uint32_t max_trial_rows = 5;
 constexpr bool local_first(uint32_t version)
 {
@@ -83,6 +86,11 @@ constexpr bool checkpointed_version(uint32_t version)
 {
 	return version == checkpoint_version || version == wide_checkpoint_version ||
 	       version == large_checkpoint_version || grouped_version(version);
+}
+constexpr uint32_t context_capacity(uint32_t version)
+{
+	return checkpointed_version(version) ? max_persistent_context :
+	       (version == batch_version ? max_batch_context : max_context);
 }
 constexpr bool batched_version(uint32_t version)
 {
@@ -173,7 +181,7 @@ class Session
 	uint32_t layer = 0;
 	uint32_t position = 0;
 	uint32_t batch_rows = 1;
-	std::array<uint32_t, trial_slot + 1> saved = {};
+	std::array<uint32_t, rolling_slot + 1> saved = {};
 
 public:
 	/** @brief Starts a connection. The mode must be a valid one. */
@@ -223,7 +231,7 @@ public:
 
 	virtual int experts(uint32_t layer, const std::vector<float> &row,
 			    std::vector<float> *result) = 0;
-	/** @brief Saves/restores the entire sequence at a token boundary (v5 only). */
+	/** @brief Saves/restores the entire sequence at a token boundary (v5 and later). */
 	virtual int checkpoint(uint32_t slot, uint32_t position);
 	virtual int restore(uint32_t slot, uint32_t position);
 	/** @brief Runs the remaining blocks on four residual streams (v8 only). */

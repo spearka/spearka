@@ -534,7 +534,7 @@ class Checker:
 				("not UTF-8", model, prompt(b"ab\xff"), None, ""),
 				("long prompt", model, prompt(PROMPT, 3), None, "the prompt has 4 tokens"),
 				("v3 context", model, prompt(PROMPT, 4097), None, "SNBK version 3 cannot run"),
-				("excess context", model, prompt(PROMPT, 8193), None, "outside permitted range"),
+				("excess context", model, prompt(PROMPT, 1048577), None, "outside permitted range"),
 				("no sampling", model, prompt(PROMPT), (), "are required"),
 				("random sampling", model, prompt(PROMPT), ("--sampling", "random"),
 				 "sampling must be greedy or harness"),

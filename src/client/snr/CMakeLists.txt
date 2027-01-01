@@ -209,6 +209,7 @@ if(SNR_TOKENIZER_ROOT)
     set_tests_properties(snr_block_client PROPERTIES TIMEOUT 300)
     add_test(NAME snr_generation COMMAND snr-generation-test)
     add_test(NAME snr_speculative COMMAND snr-speculative-test)
+    add_test(NAME snr_long_context COMMAND snr-long-context-test)
     add_test(NAME snr_grouped_transport COMMAND "${Python3_EXECUTABLE}"
       "${CMAKE_CURRENT_SOURCE_DIR}/tests/grouped_transport_test.py")
     set_tests_properties(snr_generation PROPERTIES TIMEOUT 30)

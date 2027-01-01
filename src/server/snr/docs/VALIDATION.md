@@ -252,3 +252,33 @@ For v10, deliberately selecting absent CUDA device 63 on both endpoints
 resulted in a CPU/CPU session and a completed two-token response.
 Evidence is under build/qualification-20270101-gpu/grouped, including
 chat-fused-fixed, cpu-trial, fusion-long, spec-device and the holdout runs.
+
+### Persistent long context on REDS (2027-01-01, develop)
+
+The Qwen4 GGUF advertises 1,048,576 positions. The native client and a
+Release CUDA worker negotiated SNBK v9 at that capacity with 128-row
+prefill, greedy decoding and automatic placement on both machines. Block
+0, PLE and the output head were local. REDS ran blocks 1 through 39.
+The conservative worker plan included 36,914,450,944 bytes of weights
+and 26,910,392,320 bytes of state. The 65,536 MiB operator limit covered
+that plan. Available memory and the model's own limit still apply.
+
+Three checks cover different properties of the extended window.
+
+- The protocol test advances through all 1,048,576 positions with 128-row
+  frames. It rejects overrun, a batch crossing the end and a rolling restore
+  after an independent branch restore. This test uses no model weights.
+- An isolated CUDA probe used the real full-attention weights of each of
+  blocks 3, 7, 11, 15, 19, 23, 27, 31, 35 and 39. Starting with a zero-filled
+  cache it computed the final two positions, checked finite output and
+  confirmed refusal of the next position. This checks addressing at the
+  upper bound. It cannot establish recall after a million real input tokens.
+- On a controlled 8,522-token input (including repeated text), the native
+  client used 173,761.468 ms of cold prefill. After a different prompt with
+  a shared prefix it restored 8,448 positions and evaluated 74 in 1,665.913 ms,
+  including the restore. The 104.3x ratio is specific to this prefix. The
+  token files, output text and last FP32 logits matched byte for byte.
+  A subsequent independent four-token prompt reused zero positions.
+
+Evidence is under `build/qualification-20270101-gpu/grouped/ctx` in
+`long`, `reuse` and `boundary.log`. Local qualification files remain outside Git.

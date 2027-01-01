@@ -414,7 +414,7 @@ class Checker:
 				(self.model, 0, 16, "outside permitted range"),
 				(self.model, 4, 0, "outside permitted range"),
 				(self.model, 4, 4097, "SNBK version 3 cannot run"),
-				(self.model, 4, 8193, "outside permitted range"),
+				(self.model, 4, 1048577, "outside permitted range"),
 				(self.model, None, 16, "--context needs --blocks"),
 				(self.model, 4, MODEL_CONTEXT + 1, "unsupported sequence capacity"),
 				(self.model, 4, None, "block 3 is a full-attention block"),

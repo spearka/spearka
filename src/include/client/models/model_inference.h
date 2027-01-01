@@ -343,7 +343,8 @@ public:
 
 #define SNR_BACKEND_MAX_CONTEXT 4096
 #define SNR_BACKEND_MAX_BATCH_CONTEXT 8192
-#define SNR_BACKEND_MAX_PROMPT 65536
+#define SNR_BACKEND_MAX_PERSISTENT_CONTEXT 1048576
+#define SNR_BACKEND_MAX_PROMPT 8388608
 
 /** @brief Share of the worker's context the coding core reserves for one reply. */
 

@@ -68,14 +68,20 @@ export SPEARKA_STATE_DIR="${XDG_STATE_HOME:-$HOME/.local/state}/spearka"
 #export SPEARKA_SNR_CONTEXT=4096
 #export SPEARKA_SNR_MAX_NEW_TOKENS=512
 #export SPEARKA_SNR_SAMPLING=greedy
-# Optional: cpu (the default) or cuda, for the worker and for the output
-# projection of this machine. There is no fallback from cuda to cpu.
+# Choose cpu, strict cuda, or auto independently on each machine.
+# Auto uses CPU if the CUDA device is missing or cannot fit the session.
 #export SPEARKA_SNR_BACKEND=cpu
 #export SPEARKA_SNR_HEAD_BACKEND=cpu
-# SNBK v5 exact-prefix checkpoints (both peers, CPU only).
+# Exact prefix checkpoints require matching client and worker versions.
+# Long window example for the 40-block Q8 model. Replace the smaller context
+# and memory settings above. The memory limit is in MiB. Check available
+# memory and the per-request timeout before using a large window.
+#export SPEARKA_SNR_CONTEXT=1048576
+#export SPEARKA_SNR_MEMORY_LIMIT=65536
+#export SPEARKA_SNR_TIMEOUT=86400
 #export SPEARKA_SNR_PREFILL_BATCH=8
 #export SPEARKA_SNR_CHECKPOINTS=1
-# With cuda only: the device of each one (default 0), and MiB on the local one.
+# With cuda or auto, the device of each one (default 0), and MiB on the local one.
 #export SPEARKA_SNR_DEVICE=0
 #export SPEARKA_SNR_HEAD_DEVICE=0
 #export SPEARKA_SNR_HEAD_MEMORY_LIMIT=1024

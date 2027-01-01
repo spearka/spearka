@@ -47,6 +47,21 @@ class GroupedTransport(TestCase):
             self.assertNotIn(self.local, worker)
             self.assertEqual("--speculative" in client, version == "10")
 
+    def test_long_session_limits(self):
+        pos = self.args.index("--context") + 1
+        self.args[pos] = "1048576"
+        self.assertEqual(self.parse("--local-block", self.local).context, 1048576)
+        with contextlib.redirect_stderr(io.StringIO()):
+            self.args[pos] = "1048577"
+            with self.assertRaises(SystemExit):
+                self.parse()
+            self.args[pos] = "8193"
+            del self.args[self.args.index("--remote-hc-dir"):]
+            self.args.remove("--checkpoints")
+            self.args[self.args.index("--prefill-batch") + 1] = "8"
+            with self.assertRaises(SystemExit):
+                self.parse()
+
     def test_incompatible_requests(self):
         with contextlib.redirect_stderr(io.StringIO()):
             with self.assertRaises(SystemExit):

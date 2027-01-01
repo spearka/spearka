@@ -44,22 +44,18 @@ the mode allows; ModelInference adds nothing, searches nothing and looks nothing
   ended the answer itself. A malformed call, a tool that was not offered, or text
   after a call fails the turn, and no call of that answer runs. The guards of the
   harness then judge the call as they judge any other.
-- The window is ``SPEARKA_SNR_CONTEXT``: 4096 tokens in v3, or up to 8192 with
-  an explicit CPU batched prefill (``SPEARKA_SNR_PREFILL_BATCH``); one conversation
-  is at most 65536 bytes. What does not fit fails with the reason: the backend
-  shortens nothing.
+- The persistent window includes both input and output. With batched prefill
+  and checkpoints, matching peers can use up to **1,048,576 tokens** if the
+  model and the worker memory budget permit it. The original v3 and v4
+  modes retain their limits of 4,096 and 8,192 tokens respectively.
+  A serialized local request can hold up to 8 MiB of UTF-8.
 - An incomplete configuration refuses the session with status 1.
 
 .. warning::
 
-   8192 tokens are little for an agent. The coding core reserves an output
-   budget of its own and, against a window that small, derives its summary
-   threshold from the worker's real cap rather than from that reservation: the
-   backend states ``context - context / 8`` (7168 at the v4 cap), and the core
-   honours it only up to what its own reservation leaves, so the guard can
-   never be widened past the derived threshold. A prompt that fits is answered,
-   its tool calls included, instead of being dropped for a summary before they
-   run. Replays keep the historical rule, half of
+   The harness starts considering compression at seven eighths of the
+   configured window (917,504 tokens at 1,048,576). Its output reservation
+   can lower this threshold. Replays keep the historical rule, half of
    what the reservation leaves. Mock tests exercise the malformed-call cases. The real 0.8.0 CPU
    qualification additionally checks an executed read_file call and its final
    answer in the project image; it is not a claim about all possible tools.
@@ -189,15 +185,23 @@ State persistence
 A live ModelInference instance retains its native worker, local packages,
 KV caches and recurrent linear-attention state. Each request is tokenized
 locally; a verified prefix reuses evaluated positions and the client computes
-only the suffix. SNBK v5 (``SPEARKA_SNR_CHECKPOINTS=1``, CPU only)
-also saves bounded, connection-local checkpoints at approximately 64, 256,
-1024 and 4096 evaluated positions. The client compares exact local token
-prefixes; it restores the longest available matching checkpoint, or resets
-to the empty state without reloading the weights. The remote worker stores
-the exact recurrent state and valid FP16 key, value and QSA rows; the client
-stores its PLE history. Discarded suffix rows are cleared. Four slots share
-a 1 GiB host-memory budget, with no on-disk persistence and no text or token
-IDs in the checkpoint frames. Transport loss invalidates all retained state.
+only the suffix. With checkpoints enabled on CPU or CUDA, four independent
+snapshots cover roughly 64, 256, 1024 and 4096 positions. For long prompts
+a rolling checkpoint is taken before the final prefill batch, starting at
+position 8192. The client keeps the exact tokens, PLE history and any local
+recurrent state. The worker saves the recurrent states and records how much
+of the current attention cache is valid. A restore clears discarded rows
+without copying the entire long KV cache. Restoring an independent snapshot
+or resetting the session invalidates the rolling checkpoint. A divergent
+request can still require a longer replay if it changes an earlier prefix.
+
+The checkpoint snapshots share a 1 GiB host budget separate from model
+weights and active caches. No token IDs or text cross the wire. State is
+lost when the worker connection closes.
+The template includes the active tool definitions at the beginning of the
+system message. Removing tools at the configured round limit can invalidate
+the entire prefix, even after a successful tool call. Check the recorded
+``cached_prompt_tokens`` to see how much of a request was actually restored.
 Version 4 supports only append-only reuse and still resets on divergence.
 
 The full 40-block Qwen4 reference contains 30 linear-attention blocks and 10
@@ -302,17 +306,22 @@ any connection.
    * - ``SPEARKA_SNR_BLOCKS``
      - number of main blocks of the model, 2 to 40
    * - ``SPEARKA_SNR_CONTEXT``
-     - tokens the worker can hold, prompt included: 1 to 4096 in v3, or 1 to 8192
-       with explicit CPU v4 prefill; ``SPEARKA_CTX`` does not apply
+     - total positions including the reply. Up to 1048576 with checkpoints and
+       batched prefill, 8192 in v4 or 4096 in v3. Set both peers to the same
+       capacity. The SNR session ignores ``SPEARKA_CTX``.
    * - ``SPEARKA_SNR_PREFILL_BATCH``
-     - optional 2 to 8; without checkpoints this selects SNBK v4 (CPU only).
-       With checkpoints, 2 to 8 uses v5 and 9 to 32 uses v6 on CPU or CUDA.
-       Grouping changes transport only; each row retains the same execution order.
-       Both peers must support the selected protocol; no implicit downgrade.
+     - 2 to 8 for v4. With checkpoints, 2 to 8 selects v5, 9 to 32 selects v6
+       and 33 to 128 selects v7. Grouped protocols also support up to 128.
    * - ``SPEARKA_SNR_CHECKPOINTS``
-     - optional ``1`` selects SNBK v5/v6 for a persistent CPU or CUDA session; both peers
-       must support it. Enables exact-prefix checkpoint restoration on
-       divergent prompts. Unset or ``0`` retains the previous protocol.
+     - set to ``1`` for exact prefix restoration on CPU or CUDA.
+   * - ``SPEARKA_SNR_REMOTE_HC_DIR``
+     - opt in to grouped execution (v8) with all 40 blocks.
+   * - ``SPEARKA_SNR_LOCAL_BLOCK``
+     - path to the local block 0 package for grouped execution (v9).
+   * - ``SPEARKA_SNR_SPECULATIVE``
+     - experimental v10 lookup trials with local block 0. Disabled by default.
+   * - ``SPEARKA_SNR_VECTORIZED_PREFILL``
+     - experimental CUDA batching. Incompatible with speculative decoding.
    * - ``SPEARKA_SNR_WORKER_THREADS``
      - optional 1 to 8 CPU worker threads; unset retains the worker default (2).
        Refused for CUDA, and never sent to the local client. Set only within available CPU capacity.

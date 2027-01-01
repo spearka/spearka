@@ -22,7 +22,8 @@ MAX_ROWS = 4096
 MAX_BLOCKS = 40
 MAX_CONTEXT = 4096
 MAX_BATCH_CONTEXT = 8192
-MAX_PROMPT_BYTES = 65536
+MAX_PERSISTENT_CONTEXT = 1048576
+MAX_PROMPT_BYTES = 8 * 1024 * 1024
 MAX_DEVICE = 63
 
 
@@ -55,7 +56,9 @@ def check_blocks(parser, options):
 		blocks = 1 if options.ple_package is None else 2
 	else:
 		blocks = options.blocks
-		limit = MAX_BATCH_CONTEXT if options.mode == "generate" and options.prefill_batch is not None else MAX_CONTEXT
+		limit = MAX_CONTEXT
+		if options.mode == "generate" and options.prefill_batch is not None:
+			limit = MAX_PERSISTENT_CONTEXT if options.checkpoints else MAX_BATCH_CONTEXT
 		if not 1 <= blocks <= MAX_BLOCKS or not 1 <= options.context <= limit:
 			parser.error(f"the limits are {MAX_BLOCKS} blocks and a context of {limit}")
 
@@ -594,7 +597,7 @@ def run_session(options, worker, client):
 		return 2
 
 	for prompt in prompts:
-		if len(prompt) > 65536 or b"\0" in prompt:
+		if len(prompt) > MAX_PROMPT_BYTES or b"\0" in prompt:
 			print("SNR: invalid session request length or NUL", file=sys.stderr)
 			return 2
 		try:

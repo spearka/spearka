@@ -301,7 +301,7 @@ static void test_failures(void)
 	check_failed("a prompt longer than the context", "abcdefg", engine, 0);
 	check_failed("a NUL byte", std::string("a\0b", 3), engine, 0);
 	check_failed("invalid UTF-8", "a\xff", engine, 0);
-	check_failed("a prompt that is too large", std::string(65537, 'a'), engine, 0);
+	check_failed("a prompt that is too large", std::string(snr::generation::max_prompt_bytes + 1, 'a'), engine, 0);
 
 	engine.failing = 1;
 	check_failed("a failed prompt token", "abc", engine, 1);
@@ -367,7 +367,7 @@ static void test_options(void)
 		{"--prompt-file", "p", "--sampling", "greedy", "--max-new-tokens", "1", "--context", "1"},
 		{"--max-new-tokens", "0"},
 		{"--max-new-tokens"},
-		{"--context", "8193"},
+		{"--context", "1048577"},
 		{"--max-new-tokens", "4097"},
 		{"--context", "4", "--context", "4"},
 		{"--prompt-file"},
@@ -380,7 +380,7 @@ static void test_options(void)
 		      "--seed", "4294967295", "--max-new-tokens", "1", "--context", "1",
 		      "--output-text", out}), "valid harness sampling");
 	check(!parse({"--prompt-file", "p", "--sampling", "greedy", "--max-new-tokens", "4096",
-		      "--context", "8192", "--parse-special", "--output-text", out}), "valid options");
+		      "--context", "1048576", "--parse-special", "--output-text", out}), "valid options");
 	for (i = 0; i < refused.size(); i++) {
 		check(parse(refused[i]) == -1 && sp_err_is(&ValueError),
 		      "refused options " + std::to_string(i));

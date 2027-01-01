@@ -17,8 +17,8 @@
 namespace snr::text {
 
 constexpr int64_t hidden = 2048;
-constexpr size_t max_bytes = 65536;
-constexpr int32_t max_tokens = 8192;
+constexpr size_t max_bytes = 8 * 1024 * 1024;
+constexpr int32_t max_tokens = 1048576;
 
 /** @brief Tokenizer of the original library, and reader of single quantized embedding rows. */
 

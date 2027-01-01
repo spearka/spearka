@@ -31,7 +31,7 @@ constexpr int64_t max_ratio = 16;
 /* Limits of this implementation, not of the model. */
 
 constexpr int64_t max_tokens = 512;
-constexpr int64_t max_positions = 32768;
+constexpr int64_t max_positions = 1048576;
 
 /** @brief The weights of the block. The index ones are required even without QSA. */
 

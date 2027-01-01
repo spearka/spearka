@@ -16,9 +16,9 @@ namespace snr::generation {
 
 /* The largest supported generation context and independent output cap. */
 
-constexpr unsigned max_context = 8192;
+constexpr unsigned max_context = 1048576;
 constexpr unsigned max_generated_tokens = 4096;
-constexpr size_t max_prompt_bytes = 65536;
+constexpr size_t max_prompt_bytes = 8 * 1024 * 1024;
 
 /** @brief Why a generation ended. */
 

@@ -63,7 +63,7 @@ snr-token-client CLIENT_GGUF < local_text > local_embeddings
 - `CLIENT_GGUF` is the package written by `snr-client-model-export` (server build): GGUF v3,
   architecture `qwen4exp`, `snr.client_package.version` 1, and the single tensor
   `token_embd.weight`, Q8_0, 2048 × 248320. Anything else is refused.
-- Input is 1 to 65536 bytes and at most 8192 tokens. No special token is added, and special-token
+- Input is 1 byte to 8 MiB and at most 1,048,576 tokens. No special token is added, and special-token
   text is not interpreted. A trailing newline is part of the text.
 - libllama loads the vocabulary only, without GPU layers. Each embedding row is read from the file
   and dequantized locally.
@@ -731,9 +731,9 @@ The exact results are those of fixed tokens.
 cmake -S src/client/snr -B build-snr-generate -DCMAKE_BUILD_TYPE=Release \
   -DSNR_TOKENIZER_ROOT=/path/to/compatible/llama.cpp
 cmake --build build-snr-generate --target snr-generate-client snr-generation-test \
-  snr-block-client snr-token-client
+  snr-speculative-test snr-long-context-test snr-block-client snr-token-client
 ctest --test-dir build-snr-generate \
-  -R '^snr_(generation|generate_client|conversation|block_client|check_generation)$' \
+  -R '^snr_(generation|speculative|long_context|grouped_transport|generate_client|conversation|block_client|check_generation)$' \
   --output-on-failure --no-tests=error
 ```
 
@@ -777,7 +777,7 @@ python3 src/server/snr/reference/compare_generation.py reference.tokens client.t
     --max-abs 0 --reason 'same GGML revision, kernels, threads and row shape'
 ```
 
-- **Prompt**: 1 to 65536 bytes of UTF-8 without a NUL. No chat template is applied, unless
+- **Prompt**: 1 byte to 8 MiB of UTF-8 without a NUL. No chat template is applied, unless
   [`--chat`](#conversations---chat) is given. The model metadata
   decide whether BOS or EOS is added. The text of a control token is plain text, unless
   `--parse-special` is given.
@@ -841,15 +841,23 @@ Without this option, v3 remains compatible. The local head now projects only nee
 unless the caller explicitly requests every logit, and SSH opens only after local validation and
 an initial protocol byte. See the [real measurements](../../server/snr/docs/QWEN4_FFN.md#observed-batched-prefill-2026-12-30).
 
-### Persistent branch-aware generation (SNBK v5)
+### Persistent branch-aware generation (SNBK v5 and later)
 
-`--checkpoints` selects the CPU v5 session protocol (harness:
+`--checkpoints` enables persistent CPU or CUDA sessions (harness:
 `SPEARKA_SNR_CHECKPOINTS=1`). At complete prefill boundaries the client saves
 geometric prefixes (about 64, 256, 1024 and 4096 positions) and local PLE
 history. On each request it compares exact locally tokenized prefixes, restores
 the longest available match and computes only the suffix. The worker keeps
 per-block recurrent and full-attention state; no token IDs cross the wire.
-Four connection-local slots share a 1 GiB worker-memory budget. No checkpoints
+With batched prefill the persistent window can reach 1,048,576 positions,
+including the reply. Both peers must support the requested capacity. Long
+inputs save a rolling checkpoint at the last batch boundary before the tail,
+starting at 8192 positions. Restoring this point truncates the active attention
+cache and restores the recurrent state and local PLE. Returning to an independent
+snapshot invalidates this point. All snapshots share a 1 GiB host budget.
+The worker plans active caches separately from snapshot memory. For the tested
+40-block Q8 model at maximum capacity, the plan required 64,093,278,720 bytes.
+See [qualification results](../../server/snr/docs/VALIDATION.md). No checkpoints
 survive worker loss. v4 only reuses append-only prefixes. The released 40-block
 CPU session restored 4096 of 4982 positions and completed a second task in
 340.65 s versus 1701.84 s for the first. See the [complete data path and

@@ -22,7 +22,7 @@ import re
 import sys
 
 VOCABULARY = 248320
-MAX_TOKENS = 8192
+MAX_TOKENS = 1048576
 MAX_LINE = 32
 STOPS = ("eog", "max_tokens", "context")
 LINE = re.compile(r"(prompt|generated) (0|[1-9][0-9]{0,9})")

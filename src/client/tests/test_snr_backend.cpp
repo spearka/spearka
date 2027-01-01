@@ -513,6 +513,13 @@ static void test_configuration(void)
 	SP_EXPECT(selected() == NULL);
 	SP_EXPECT(sp_contains(sp_err_msg(), "SPEARKA_SNR_CONTEXT"));
 	sp_err_clear();
+	sp_env_set("SPEARKA_SNR_CHECKPOINTS", "1");
+	sp_env_set("SPEARKA_SNR_CONTEXT", "1048576");
+	SP_EXPECT(selected() != NULL);
+	sp_env_set("SPEARKA_SNR_CONTEXT", "1048577");
+	SP_EXPECT(selected() == NULL);
+	SP_EXPECT(sp_contains(sp_err_msg(), "SPEARKA_SNR_CONTEXT"));
+	sp_err_clear();
 	configure();
 	sp_env_set("SPEARKA_SNR_BACKEND", "cuda");
 	sp_env_set("SPEARKA_SNR_PREFILL_BATCH", "8");
@@ -792,7 +799,7 @@ static void test_unsupported(void)
 	expect_error(backend->complete("Be brief.", conversation, NULL, false, NULL, NULL),
 		     "system text");
 	expect_error(backend->complete("", conversation, tools, true, NULL, NULL), "tools");
-	expect_error(turn_on(""), "1 to 65536 bytes");
+	expect_error(turn_on(""), "1 to 8388608 bytes");
 	expect_error(turn_on("\xff"), "UTF-8");
 	conversation->push(user);
 	expect_error(backend->complete("", conversation, NULL, false, NULL, NULL), "history");
