@@ -277,7 +277,11 @@ def parse_options():
 	parser.add_argument("--session-requests", metavar="FILE",
 			    help="generate, with --session: one prompt per line, read in order; "
 				"its end ends the session")
+	parser.add_argument("--prewarm-file", metavar="FILE", help="local pair of startup chat prefix candidates")
 	options = parser.parse_args()
+	if options.prewarm_file and (not options.checkpoints or not options.chat or
+	                             options.session_requests != "-"):
+		parser.error("--prewarm-file requires live checkpointed chat")
 	if options.speculative and (not options.local_block or options.vectorized_prefill):
 		parser.error("--speculative needs --local-block and scalar prefill")
 	if (options.local_block or options.vectorized_prefill) and not options.remote_hc_dir:
@@ -555,6 +559,8 @@ def run_session(options, worker, client):
 		       "--session", options.session))
 	if options.progress_file is not None:
 		client.extend(("--session-progress", options.progress_file))
+	if options.prewarm_file:
+		client.extend(("--prewarm-file", options.prewarm_file))
 	if options.remote_hc_dir is not None:
 		worker.extend(("--protocol", "11" if options.vectorized_prefill and options.local_block else "10" if options.speculative else "9" if options.local_block else "8", "--hc-dir", options.remote_hc_dir))
 		if options.speculative:

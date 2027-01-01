@@ -963,6 +963,11 @@ const char *RecordingBackend::discover_model_name()
  *            backend's own errors are propagated.
  */
 
+bool RecordingBackend::prewarm(const char *system, const Vec *tools)
+{
+	return inner && inner->prewarm(system, tools);
+}
+
 void RecordingBackend::close_session()
 {
 	if (inner)

@@ -225,6 +225,7 @@ public:
 
 	/** @brief Reap the live inference transport when the recording session ends. */
 	void close_session() override;
+	bool prewarm(const char *system, const Vec *tools) override;
 	const char *path;              /**< The recording. */
 	sp_val *expected;              /**< A list; kept empty. */
 	sp_val *divergences;           /**< A list; kept empty. */

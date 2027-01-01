@@ -34,6 +34,8 @@
 #include <client/cli/terminal_ui.h>
 #include <client/cli/tool_handlers.h>
 #include <client/cli/tool_routing.h>
+#include <client/agent/prompt.h>
+#include <client/harness/tool_exposure.h>
 #include <client/cli/turn_context.h>
 #include <client/context/context_engine.h>
 #include <client/context/context_selection.h>
@@ -2876,7 +2878,7 @@ static int model_turn(struct session *s, const char *user_input, sp_val *turn_bu
 
 	/* One short call per turn, and only when the verb list is silent. */
 
-	agent_context->judge_intent = true;
+	agent_context->judge_intent = !browser_navigation;
 	agent_context->working_state = working_state;
 	agent_context->backend = s->backend;
 	agent_context->context_engine = chat_settings_context_engine();
@@ -3420,6 +3422,39 @@ static void print_window(void)
  *         reason already reported, -1 with a pending error.
  */
 
+/** @brief Start the usual coding view while the operator composes a first request. */
+static void prewarm_chat(struct session *s)
+{
+	const char *setting = sp_env_get("SPEARKA_SNR_BACKGROUND_PREFILL", "");
+	if (sp_streq(setting, "0") || (!s->local_shell && !sp_streq(setting, "1")) ||
+	    *sp_strip(sp_env_get(SESSION_REPLAY_REPLAY_ENV, "")) ||
+	    sp_streq(sp_lower(sp_strip(sp_env_get("SPEARKA_EXECUTION_CORE", "coding"))), "legacy") ||
+	    !benchmark_toggle("role_aware_tools", true))
+		return;
+
+	struct tool_exposure_policy_select_opts opts = {};
+	opts.objective = "Inspect the current project and show the result";
+	opts.toolset = "coding";
+	opts.web_enabled = tool_handlers_network_enabled();
+	opts.browser_enabled = tool_handlers_browser_enabled();
+	opts.editor_enabled = event_stream_has_editor();
+	opts.retrieval_unavailable = corpus_search_collection == NULL;
+	ToolView *view = ToolExposurePolicy::create()->select(tool_routing_tool_registry(),
+							     AGENT_ROLE_MAIN, NULL, &opts);
+	if (!view) {
+		sp_err_clear();
+		return;
+	}
+	struct prompt_build_opts prompt_opts = {};
+	prompt_opts.stable_prefix = true;
+	const char *system = prompt_build(session_workspace_project_root(), view->names,
+					  sp_or(s->model_name, ""), &prompt_opts);
+	if (system && s->backend->prewarm(system, view->definitions))
+		sp_print("%s  SNR: background prefill started%s", C_DIM, C_RST);
+	else
+		sp_err_clear();
+}
+
 static int open_session(struct session *s)
 {
 	sp_val *spec, *thinking;
@@ -3514,6 +3549,7 @@ static int open_session(struct session *s)
 	if (!sp_empty(legacy))
 		sp_print("%s  %s%s", C_DIM, legacy, C_RST);
 
+	prewarm_chat(s);
 	return 1;
 }
 

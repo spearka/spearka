@@ -372,9 +372,13 @@ public:
 	unsigned session_request = 0;
 	int64_t session_progress = 0;
 	bool session_chat = false;
+	bool session_prewarm = false; /**< Startup candidate, until the first real report. */
 
 	/** @brief Invalidates the persistent native inference state and reaps the transport. */
 	virtual void close_session();
+
+	/** @brief Starts native weights and a candidate system prefix without waiting for inference. */
+	virtual bool prewarm(const char *system, const Vec *tools);
 
 	/** @brief Creates the native SNR inference component from its configuration. */
 	static ModelInference *create();

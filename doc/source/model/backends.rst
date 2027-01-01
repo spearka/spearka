@@ -370,6 +370,10 @@ any connection.
        v11 additionally supports up to 512, with 128 recommended.
    * - ``SPEARKA_SNR_CHECKPOINTS``
      - set to ``1`` for exact prefix restoration on CPU or CUDA.
+   * - ``SPEARKA_SNR_BACKGROUND_PREFILL``
+     - interactive checkpointed coding chat starts a background prefill by
+       default. Set to ``0`` to disable it or ``1`` to enable it also for
+       non-interactive input. Replay never starts the worker.
    * - ``SPEARKA_SNR_REMOTE_HC_DIR``
      - opt in to grouped execution (v8) with all 40 blocks.
    * - ``SPEARKA_SNR_LOCAL_BLOCK``
@@ -440,6 +444,38 @@ call and its final answer passed in the isolated project image. The CUDA candida
 matched pair of external clients and an updated chat executable, the local
 project image also generated tokens on both GPUs and with either side on
 CPU. These measurements describe the local installation.
+
+Background prefill at chat startup
+==================================
+
+Once the interactive session has opened, the native inference process starts
+without waiting for the first question. It loads the local and remote weights
+using their independently selected CUDA/CPU placements. While the operator
+types, it tokenizes two local candidates for the usual coding tool view and the
+invariant system prefix. Only their common token prefix is eligible, with
+a ceiling of 8192 positions and a complete prefill batch at each boundary.
+No answer is generated and no speculative tool can execute.
+
+The first real request stops background work at the next batch boundary.
+The native session checks exact token identity against the actual rendered
+conversation, retains the longest valid available state and restores both
+peers on divergence. Checkpoints include all 40 blocks, including local block
+0 where configured; unshared positions are recomputed normally. Project
+retrieval, the actual objective, history and turn-specific permissions still
+come from the real request. A different tool view or a preliminary classifier
+can reduce or eliminate prefix reuse; loading the model in advance still
+avoids initial placement and weight loading on the request path.
+The candidate file is private to the client. The SNBK worker sees the same
+activation protocol, not the candidate text or token IDs.
+
+In the matched real Chrome navigation experiment (13848 input tokens,
+CUDA on both peers), 4608 tokens were prefilled during the typing interval
+in 25.84 s. Prefill after submission was 57.90 s versus 97.95 s without
+background prefill: 40.05 s saved (40.9%, 1.69x). The first response made
+the same two structured tool calls as the cold run. The benefit depends on
+the available typing time, exact matching prefix and placement. A separate
+live test forcing unavailable CUDA devices on both peers selected CPU
+automatically, prefilled and restored 64 positions across the same 40 blocks.
 
 CUDA
 ====

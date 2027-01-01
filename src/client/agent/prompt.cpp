@@ -242,6 +242,9 @@ char *prompt_build(const char *cwd, const Strv *tool_names, const char *model,
 	if (*probe)
 		parts->push(probe);
 
+	if (opts && opts->stable_prefix)
+		goto join_parts;
+
 	if (*sp_strip(project_rules))
 		parts->push(sp_cat("# Project Context\n\nThe following project context "
 					   "files have been loaded and should be followed:\n\n",
@@ -273,6 +276,7 @@ char *prompt_build(const char *cwd, const Strv *tool_names, const char *model,
 	parts->push(sp_fmt("Conversation started: %s\nModel: %s",
 				   now.strftime("%A, %B %d, %Y"), model));
 
+join_parts:
 	for (i = 0; i < parts->len; i++) {
 		char *part = sp_strip(parts->items[i]);
 

@@ -1635,6 +1635,37 @@ static void test_chat_backend(void)
 	expect_clean();
 }
 
+/** @brief The candidate stays on the client and never becomes a real request. */
+static void test_background_prefill(void)
+{
+	configure();
+	sp_env_set("SPEARKA_SNR_CHECKPOINTS", "1");
+	ModelInference *backend = selected();
+	SP_EXPECT(backend && backend->prewarm("stable system", NULL));
+	if (!backend)
+		return;
+	SP_EXPECT(backend->session_process != NULL);
+	SP_EXPECT_INT(backend->session_request, 0);
+	if (backend->session_directory) {
+		const char *file = sp_path_join(backend->session_directory, "prewarm", NULL);
+		struct stat st = {};
+		SP_EXPECT(stat(file, &st) == 0 && (st.st_mode & 0777) == 0600);
+		const char *candidate = sp_fs_read_text(file);
+		SP_EXPECT(candidate && sp_contains(candidate, "stable system"));
+	}
+	sp_val *user = spv_dict_of("role", spv_str("user"), "content", spv_str("real question"), NULL);
+	RawTurn *turn = backend->complete_messages(spv_list_of(1, user), NULL, 7,
+						  NULL, NULL, NULL, NULL);
+	SP_EXPECT_STR(turn ? turn->text : NULL, "mock text");
+	SP_EXPECT(has_line("client.args", "--prewarm-file"));
+	SP_EXPECT(!has_line("ssh.args", "--prewarm-file"));
+	SP_EXPECT(sp_contains(text_of("prompt.seen"), "real question"));
+	SP_EXPECT(!sp_contains(text_of("prompt.seen"), "Startup prefix candidate"));
+	SP_EXPECT_INT(backend->session_request, 1);
+	backend->close_session();
+	expect_clean();
+}
+
 /**
  * @brief Creates the mock programs, and puts them first in the PATH.
  *
@@ -1708,6 +1739,7 @@ int main(void)
 	SP_RUN(test_chat_signals);
 	SP_RUN(test_chat_refusals);
 	SP_RUN(test_chat_backend);
+	SP_RUN(test_background_prefill);
 	SP_RUN(test_composed_context);
 	SP_RUN(test_tool_calls);
 	SP_RUN(test_selection);

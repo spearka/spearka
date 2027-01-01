@@ -48,6 +48,7 @@ struct ClientOptions {
 	const char *head_backend = NULL;
 	const char *head_device = NULL;
 	const char *head_memory_limit = NULL;
+	const char *prewarm = NULL; /* Local prefix candidates. */
 	const char *session = NULL;	/* Private session directory, with --session. */
 	bool hc_cuda = false;
 	bool speculative = false;
@@ -653,6 +654,48 @@ static int session_request(SplitEngine *engine, const ClientOptions &opts,
 	return 0;
 }
 
+/** @brief Evaluate only complete batches of an unambiguous candidate prefix.
+ *
+ * The first real request interrupts startup at the next batch boundary.
+ * prepare() subsequently verifies exact tokens and restores both peers.
+ */
+static int session_prewarm(const ClientOptions &opts, SplitEngine *engine, int control,
+                           std::vector<int32_t> *kept)
+{
+	const double start = block::now_ms();
+	const char *file = sp_fs_read_text(opts.prewarm);
+	if (!file)
+		return -1;
+	const std::string pair(file);
+	const size_t split = pair.find('\n');
+	std::vector<int32_t> left, right;
+
+	if (split == std::string::npos ||
+	    engine->tokenize(pair.substr(0, split), false, &left) < 0 ||
+	    engine->tokenize(pair.substr(split + 1), false, &right) < 0)
+		return SP_RAISE_INT(&ValueError, "invalid background prefill candidate");
+
+	const size_t limit = std::min<size_t>(generation::common_prefix(left, right),
+					     std::min<size_t>(8192, opts.run.context - 1));
+	while (kept->size() < limit) {
+		struct pollfd pending = {control, POLLIN, 0};
+		if (poll(&pending, 1, 0) != 0)
+			break;
+		const uint32_t position = static_cast<uint32_t>(kept->size());
+		const unsigned count = engine->prefill_limit(position);
+		if (position + count > limit)
+			break;
+		std::vector<int32_t> tokens(left.begin() + position, left.begin() + position + count);
+		std::vector<floats> logits;
+		if (engine->prefill(tokens, position, false, false, &logits) < 0)
+			return -1;
+		kept->insert(kept->end(), tokens.begin(), tokens.end());
+	}
+	fprintf(stderr, "SNR background prefill tokens=%zu candidate=%zu ms=%.6g\n",
+		kept->size(), limit, block::now_ms() - start);
+	return 0;
+}
+
 /**
  * @brief Serves one session: the first prompt, then the control pipe, until its end.
  *
@@ -687,6 +730,8 @@ static int client_session(const ClientOptions &opts, SplitEngine *engine, int co
 	if (engine->begin() < 0)
 		return -1;
 	if (sp_fs_makedirs(opts.session, 0700, false) < 0)
+		goto out;
+	if (opts.prewarm && session_prewarm(opts, engine, control, &kept) < 0)
 		goto out;
 	if (session_prompt(opts, control, &prompt, &max_tokens) < 0)
 		goto out;
@@ -824,6 +869,14 @@ static int client_options(int argc, char **argv, ClientOptions *opts)
 			continue;
 		}
 
+		if (!strcmp(argv[i], "--prewarm-file")) {
+			if (opts->prewarm || i + 1 >= argc)
+				return SP_RAISE_INT(&ValueError, "--prewarm-file takes one file");
+			opts->prewarm = argv[i + 1];
+			i += 2;
+			continue;
+		}
+
 		if (!strcmp(argv[i], "--session-progress")) {
 			if (opts->session_progress || i + 1 >= argc)
 				return SP_RAISE_INT(&ValueError,
@@ -895,6 +948,8 @@ static int client_options(int argc, char **argv, ClientOptions *opts)
 	if (opts->session && (opts->run.text || opts->run.tokens || opts->run.logits ||
 	    opts->run.progress || opts->run.prefill_progress))
 		return SP_RAISE_INT(&ValueError, "--session writes its own outputs; give no --output-*");
+	if (opts->prewarm && (!opts->session_live || !opts->checkpoints || !opts->chat))
+		return SP_RAISE_INT(&ValueError, "--prewarm-file requires live checkpointed chat");
 	if (opts->session_live && (!opts->session || opts->run.prompt))
 		return SP_RAISE_INT(&ValueError, "--session-live requires session control, no prompt file");
 	if (opts->session_control >= 0 && !opts->session)
@@ -980,7 +1035,8 @@ SP_PROGRAM int main(int argc, char **argv)
 		       "    of each request, as request-N/text and request-N/tokens\n"
 		       "--session-control 3: the requests of the session come from fd 3, one length\n"
 		       "    prefixed text per request; its end ends the session\n"
-		       "--session-progress FILE: one liveness byte per selected token of the session\n",
+		       "--session-progress FILE: one liveness byte per selected token of the session\n"
+		       "--prewarm-file FILE: local prefix candidates before a live chat request\n",
 		       snr::generation::usage);
 		return 0;
 	}

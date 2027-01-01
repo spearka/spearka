@@ -32,6 +32,7 @@ struct prompt_build_opts {
 	const char *retrieved_context;  /**< Search results given as leads; NULL = none. */
 	const char *reasoning_guidance; /**< Experimental guidance; NULL = none. */
 	const char *remote_hosts;       /**< Hosts ssh may reach, and how; NULL = none. */
+	bool stable_prefix; /**< Only the invariant initial system sections. */
 	const Datetime *now;  /**< Start of the conversation; NULL = now, local. */
 };
 

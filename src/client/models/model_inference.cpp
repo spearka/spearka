@@ -574,11 +574,12 @@ void ModelInference::close_session()
 	}
 	session_request = 0;
 	session_progress = 0;
+	session_prewarm = false;
 	sp_err_restore(saved);
 }
 
 /** @brief Launch a single private SNR session for the lifetime of this component. */
-static int start_session(ModelInference *model)
+static int start_session(ModelInference *model, const char *candidate = NULL)
 {
 	struct sp_proc_opts opts = {};
 	Strv *argv = model->command->copy();
@@ -607,7 +608,17 @@ static int start_session(ModelInference *model)
 			      "--parent-pid", sp_fmt("%lld", (long long)getpid()), NULL));
 	if (model->chat)
 		argv->push("--chat");
+	if (candidate) {
+		const char *file = sp_path_join(model->session_directory, "prewarm", NULL);
+		if (sp_fs_write_file(file, candidate, strlen(candidate),
+				     O_WRONLY | O_CREAT | O_EXCL, 0600) < 0) {
+			close(fd);
+			return -1;
+		}
+		argv->extend(Strv::of("--prewarm-file", file, NULL));
+	}
 	model->session_chat = model->chat;
+	model->session_prewarm = candidate != NULL;
 	model->session_process = Popen::create(argv, &opts);
 	close(fd);
 	if (!model->session_process)
@@ -782,12 +793,22 @@ static int generate_in(ModelInference *model, const struct snr_request *request,
 	if (send_bytes(model, reinterpret_cast<const char *>(frame), sizeof(frame),
 		       request, deadline, result) < 0)
 		return -1;
-	if (result->error)
+	if (result->error) {
+		if (model->session_prewarm && sp_startswith(result->error, "SNR session control write failed")) {
+			result->error = NULL;
+			return 1;
+		}
 		return 0;
+	}
 	if (send_bytes(model, request->prompt, strlen(request->prompt), request, deadline, result) < 0)
 		return -1;
-	if (result->error)
+	if (result->error) {
+		if (model->session_prewarm && sp_startswith(result->error, "SNR session control write failed")) {
+			result->error = NULL;
+			return 1;
+		}
 		return 0;
+	}
 
 	for (;;) {
 		if (request_stopped(model, request, deadline, result))
@@ -801,7 +822,8 @@ static int generate_in(ModelInference *model, const struct snr_request *request,
 		if (complete)
 			break;
 		if (Popen::poll(model->session_process)) {
-			if (sp_fs_exists(reset))
+			if (sp_fs_exists(reset) ||
+			    (model->session_prewarm && model->session_progress == baseline))
 				return 1;
 			int status = model->session_process->get_returncode();
 			const char *log = sp_fs_read_text(sp_path_join(model->session_directory,
@@ -834,6 +856,7 @@ static int generate_in(ModelInference *model, const struct snr_request *request,
 		result->error = "SNR session progress does not match newly evaluated positions";
 		return 0;
 	}
+	model->session_prewarm = false;
 	if (read_text(sp_path_join(dir, "text", NULL), result) < 0)
 		return -1;
 	return sp_fs_rmtree(dir, false);
@@ -950,6 +973,32 @@ static sp_val *tool_declarations(const Vec *tools)
 		spv_append(list, spv_dict_of("type", spv_str("function"), "function", function, NULL));
 	}
 	return list;
+}
+
+/** @brief Best-effort, local-only prefill; normal inference remains authoritative. */
+bool ModelInference::prewarm(const char *system, const Vec *tools)
+{
+	if (!chat || !command || !command->contains("--checkpoints") || session_process)
+		return false;
+	const char *candidates[2] = {};
+	sp_val *declared = tools ? tool_declarations(tools) : NULL;
+	for (unsigned i = 0; i < 2; i++) {
+		sp_val *messages = spv_list();
+		spv_append(messages, spv_dict_of("role", spv_str("system"), "content",
+				spv_str(sp_cat(system, i ? "\n\n0" : "\n\nX", NULL)), NULL));
+		spv_append(messages, spv_dict_of("role", spv_str("user"), "content",
+				spv_str("Startup prefix candidate"), NULL));
+		if (serialize_chat(messages, declared, &candidates[i])) {
+			sp_err_clear();
+			return false;
+		}
+	}
+	if (start_session(this, sp_cat(candidates[0], "\n", candidates[1], NULL)) < 0) {
+		sp_err_clear();
+		close_session();
+		return false;
+	}
+	return true;
 }
 
 /**

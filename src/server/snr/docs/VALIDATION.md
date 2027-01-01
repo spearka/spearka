@@ -441,3 +441,39 @@ new positions; further prompt and snapshot reduction remains useful.
 The click is qualified, and existing cursor code is enabled with its
 default 2-second pause, but no screen recording was made to independently
 certify visual cursor visibility.
+
+### Interactive startup background prefill (2027-01-01)
+
+Real Docker project chat, same Chrome navigation request and 50-message
+history as the cold experiment above, v11, 40 blocks, 1,048,576 context,
+batch 128, CUDA on both peers. A 60-second typing interval was simulated
+after the prompt was ready. Native transport reported 4,608 complete prefix
+positions from a candidate of 4,678 in 25.8396 s. The first main request
+contained exactly 13,848 positions in both runs. The warm request restored
+4,608 and evaluated 9,240 new prefill positions in 57.8996 s (cold:
+97.9533 s), saving 40.0537 s on the request path (40.9%, 1.69x).
+Both generated 55 tokens and returned identical terminal and browser_list
+calls. The next request restored 13,902 of 15,668 positions and evaluated
+1,766 in 10.1381 s. This is elapsed prefill, not a claim of faster GPU
+kernels; model loading and the candidate work occur before submission.
+The background candidate has no generation or tool dispatch and is local-only.
+The new client-side transport test passed, including private candidates
+and live control framing (client_test_snr_backend).
+
+Artifacts: build/qualification-20270101-gpu/grouped/bg-prefill-v1/real
+and bg-prefill-v1/test.log. The previous cold recording is retained.
+
+The real project chat reached the commit-detail page and returned the correct
+commit SHA. Its final request restored 22,324 of 22,681 positions and
+prefilled 357 in 2.0137 s. The prompt was ready 6.02 s after launcher start;
+the complete run exited 0 in 203.34 s including the 60-second idle period.
+These end-to-end timings are not directly comparable with the earlier
+run because live browser results and post-turn work vary.
+
+A separate native live chat test forced unavailable device 63 with auto
+placement independently on both peers, batch 128 and a 2048-position test
+context. Both selected CPU, with the same 40-block architecture. Background
+prefill evaluated 64 positions in 4.926 s; the real 141-position prompt
+reused all 64, evaluated 77 in 5.810 s, and answered 4 to the arithmetic
+question. Exit 0. The context and default production placement are unchanged.
+Artifact: bg-prefill-v1/cpu.
