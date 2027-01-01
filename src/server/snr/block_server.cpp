@@ -21,6 +21,7 @@
 #include <fcntl.h>
 #include <sys/stat.h>
 #include <unistd.h>
+#include <chrono>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -71,6 +72,8 @@ class BlockWorker final : public Stages
 	moe::Result scratch;
 	bool device_graphs = false;
 	bool vector_prefill = false;
+	std::array<double, 5> prefill_ms = {};
+	size_t prefill_batches = 0;
 	uint32_t first_layer = 0;
 	uint32_t trial_position = 0;
 
@@ -190,6 +193,9 @@ int BlockWorker::create(ggml_backend_t backend, const std::vector<std::string> &
 
 void BlockWorker::close(void)
 {
+	if (prefill_batches)
+		fprintf(stderr, "SNBK vector_batches=%zu attn_hc_ms=%.6g attention_ms=%.6g ffn_hc_ms=%.6g moe_ms=%.6g residual_ms=%.6g\n",
+			prefill_batches, prefill_ms[0], prefill_ms[1], prefill_ms[2], prefill_ms[3], prefill_ms[4]);
 	for (BlockStages &block : blocks) {
 		block.mixer.close();
 		block.attn_hc.close();
@@ -228,46 +234,60 @@ int BlockWorker::grouped(const std::vector<std::vector<float>> &rows,
 	if (blocks.size() != main_blocks || rows.empty())
 		return SP_RAISE_INT(&ValueError, "invalid grouped worker state");
 	*results = rows;
+	if (vector_prefill && rows.size() > 1)
+		prefill_batches++;
 	for (uint32_t layer = 1; layer < blocks.size(); layer++) {
 		BlockStages &block = blocks[layer];
 		if (vector_prefill && results->size() > 1) {
+			/* All stages consume token-major rows. Only full attention needs
+			 * to limit its span further as the causal mask grows. */
+			auto mark = std::chrono::steady_clock::now();
+			auto lap = [&](size_t phase) {
+				const auto now = std::chrono::steady_clock::now();
+				prefill_ms[phase] += std::chrono::duration<double, std::milli>(now - mark).count();
+				mark = now;
+			};
 			const size_t count = results->size();
-			std::vector<float> batch, attended, mixtures, projected;
-			std::vector<std::vector<float>> injects(count), middles(count), ffn_injects(count);
-			batch.reserve(count * hidden);
-			mixtures.reserve(count * hidden);
-			/* The causal recurrent graph consumes the whole ordered span at once. */
-			for (size_t i = 0; i < count; i++) {
-				std::vector<float> mixed;
-				if (block.attn_hc.pre((*results)[i], &mixed, &injects[i]) < 0)
-					return -1;
-				batch.insert(batch.end(), mixed.begin(), mixed.end());
-			}
-			if (!block.cached && attention(layer, batch, &attended) < 0)
+			const size_t grouped_values = static_cast<size_t>(hidden) * grouped_streams;
+			std::vector<float> residual, mixed, inject, attended, middle, projected, final;
+			residual.reserve(count * grouped_values);
+			for (const auto &row : *results)
+				residual.insert(residual.end(), row.begin(), row.end());
+			if (block.attn_hc.pre(residual, &mixed, &inject) < 0)
 				return -1;
-			for (size_t i = 0; i < count; i++) {
-				std::vector<float> result, mixed;
-				if (block.cached) {
-					const std::vector<float> row(batch.begin() + i * hidden, batch.begin() + (i + 1) * hidden);
-					if (attention(layer, row, &result) < 0)
+			lap(0);
+			if (block.cached) {
+				/* Bound the size of a mask to ~16M cells regardless of context.
+				 * A single row retains the already qualified decode path. */
+				const size_t limit = 16 * 1024 * 1024 / (static_cast<size_t>(block.cache.tokens) + count + 256);
+				const size_t chunk = std::max<size_t>(1, std::min(count, limit));
+				attended.reserve(count * hidden);
+				for (size_t i = 0; i < count; i += chunk) {
+					const size_t end = std::min(count, i + chunk);
+					const std::vector<float> span(mixed.begin() + i * hidden, mixed.begin() + end * hidden);
+					std::vector<float> output;
+					if (attention(layer, span, &output) < 0)
 						return -1;
-				} else {
-					result.assign(attended.begin() + i * hidden, attended.begin() + (i + 1) * hidden);
+					attended.insert(attended.end(), output.begin(), output.end());
 				}
-				if (block.attn_hc.post((*results)[i], result, injects[i], &middles[i]) < 0 ||
-				    block.ffn_hc.pre(middles[i], &mixed, &ffn_injects[i]) < 0)
-					return -1;
-				mixtures.insert(mixtures.end(), mixed.begin(), mixed.end());
-			}
-			if (experts(layer, mixtures, &projected) < 0)
+			} else if (attention(layer, mixed, &attended) < 0) {
 				return -1;
-			if (projected.size() != count * hidden)
-				return SP_RAISE_INT(&RuntimeError, "invalid batched MoE output");
-			for (size_t i = 0; i < count; i++) {
-				const std::vector<float> result(projected.begin() + i * hidden, projected.begin() + (i + 1) * hidden);
-				if (block.ffn_hc.post(middles[i], result, ffn_injects[i], &(*results)[i]) < 0)
-					return -1;
 			}
+			lap(1);
+			if (block.attn_hc.post(residual, attended, inject, &middle) < 0 ||
+			    block.ffn_hc.pre(middle, &mixed, &inject) < 0)
+				return -1;
+			lap(2);
+			if (experts(layer, mixed, &projected) < 0)
+				return -1;
+			lap(3);
+			if (block.ffn_hc.post(middle, projected, inject, &final) < 0)
+				return -1;
+			if (final.size() != count * grouped_values)
+				return SP_RAISE_INT(&RuntimeError, "invalid batched residual output");
+			for (size_t i = 0; i < count; i++)
+				(*results)[i].assign(final.begin() + i * grouped_values, final.begin() + (i + 1) * grouped_values);
+			lap(4);
 			continue;
 		}
 		for (auto &row : *results) {
@@ -439,7 +459,7 @@ static int block_options(int argc, char **argv, Options *opts)
 			if (ffn::FfnProtocol::number(value, 1, max_persistent_context, &context) < 0)
 				return -1;
 		} else if (!strcmp(key, "--protocol")) {
-			if (protocol || ffn::FfnProtocol::number(value, batch_version, speculative_version, &protocol) < 0)
+			if (protocol || ffn::FfnProtocol::number(value, batch_version, vector_prefill_version, &protocol) < 0)
 				return SP_RAISE_INT(&ValueError, "--protocol explicitly selects SNBK version 4 through 10");
 		} else if (!strcmp(key, "--threads")) {
 			if (ffn::FfnProtocol::number(value, 1, 32, &opts->threads) < 0)
@@ -467,8 +487,10 @@ static int block_options(int argc, char **argv, Options *opts)
 		return -1;
 	if ((grouped_version(opts->mode.version)) != !opts->hc_dir.empty())
 		return SP_RAISE_INT(&ValueError, "SNBK v8..10 requires --hc-dir; other versions refuse it");
+	if (opts->mode.version == vector_prefill_version && !opts->vectorized)
+		return SP_RAISE_INT(&ValueError, "SNBK v11 requires vectorized prefill");
 	if (opts->vectorized && (!grouped_version(opts->mode.version) || opts->mode.version == speculative_version))
-		return SP_RAISE_INT(&ValueError, "vectorized prefill needs SNBK v8 or v9");
+		return SP_RAISE_INT(&ValueError, "vectorized prefill needs SNBK v8, v9 or v11");
 	if (!opts->cuda)
 		return 0;
 	if (opts->mode.version == batch_version)

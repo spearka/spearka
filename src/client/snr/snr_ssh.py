@@ -131,8 +131,9 @@ def check_generation(parser, options):
 		parser.error("--input-f32, --output-f32, --rounds and --verify do not exist in generate mode")
 	if options.chat and options.parse_special:
 		parser.error("--chat and --parse-special are incompatible")
-	if options.prefill_batch is not None and not 2 <= options.prefill_batch <= (128 if options.checkpoints else 8):
-		parser.error("--prefill-batch is 2 to 8, or 2 to 128 with --checkpoints")
+	max_batch = (512 if options.vectorized_prefill and options.local_block else 128) if options.checkpoints else 8
+	if options.prefill_batch is not None and not 2 <= options.prefill_batch <= max_batch:
+		parser.error(f"--prefill-batch is 2 to {max_batch} for the configured split")
 	if options.prefill_batch is not None and options.backend == "cuda" and not options.checkpoints:
 		parser.error("CUDA batched prefill needs --checkpoints (SNBK v5/v6/v7)")
 	if options.sampling == "greedy" and (options.temperature is not None or options.seed is not None):
@@ -555,13 +556,14 @@ def run_session(options, worker, client):
 	if options.progress_file is not None:
 		client.extend(("--session-progress", options.progress_file))
 	if options.remote_hc_dir is not None:
-		worker.extend(("--protocol", "10" if options.speculative else "9" if options.local_block else "8", "--hc-dir", options.remote_hc_dir))
+		worker.extend(("--protocol", "11" if options.vectorized_prefill and options.local_block else "10" if options.speculative else "9" if options.local_block else "8", "--hc-dir", options.remote_hc_dir))
 		if options.speculative:
 			client.append("--speculative")
 		if options.local_block:
 			client.extend(("--local-block", options.local_block))
 		if options.vectorized_prefill:
 			worker.extend(("--vectorized-prefill", "1"))
+			client.append("--vectorized-prefill")
 		client.extend(("--checkpoints", "--grouped"))
 	elif options.checkpoints:
 		worker.extend(("--protocol", "7" if (options.prefill_batch or 1) > 32 else ("6" if (options.prefill_batch or 1) > 8 else "5")))

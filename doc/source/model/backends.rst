@@ -36,10 +36,14 @@ the mode allows; ModelInference adds nothing, searches nothing and looks nothing
 
 - The conversation goes to the local client through a private request pipe. The worker
   receives no text, no token ID and no name: activations and protocol control metadata.
-- The local client takes texts only. ``src/client/models/snr_tools.cpp`` therefore
-  writes the tools offered at the top of the system text, and the earlier calls
-  and results in the messages, in the XML form of the Qwen models. The local
-  client then applies the chat template of its package, with thinking off.
+- The local request uses structured chat messages and a separate list of offered
+  tools. ``src/client/models/snr_tools.cpp`` preserves the system, user, assistant
+  and tool roles, the assistant's function calls, their result identifiers and
+  JSON parameter schemas. The client's model-provided chat template renders the
+  native Qwen tool declarations, calls and results, with thinking off. In particular,
+  a tool result is not a user message, and a recalled answer is not a new tool
+  observation. This restores the representation used by the former chat-completion
+  interface without restoring a server-side inference provider.
 - A tool call is read from the answer only when tools were offered and the model
   ended the answer itself. A malformed call, a tool that was not offered, or text
   after a call fails the turn, and no call of that answer runs. The guards of the
@@ -167,10 +171,21 @@ remote 39-block state together. Automatic local placement uses the same
 CUDA/CPU policy; inadequate GPU memory is handled before the first activation.
 The worker's preflight still conservatively budgets all 40 blocks.
 
-``SPEARKA_SNR_VECTORIZED_PREFILL=1`` additionally enables experimental
-batched recurrent and MoE execution on CUDA workers. It is disabled by
-default: the initial benchmark showed different logits and generated tokens
-from the scalar implementation.
+**Vectorized prefill (experimental v11):** With local block 0 and
+``SPEARKA_SNR_VECTORIZED_PREFILL=1``, both peers negotiate SNBK v11.
+Hyper-connections and the recurrent, full-attention and MoE operations
+can process batches on CUDA; the client still computes PLE locally.
+A compact prefill operation sends the entire batch of four-stream
+residuals but returns only the final row required for next-token
+selection. Every position is evaluated and all 40 blocks are still
+checkpointed. Single-token decode retains the same distributed split.
+This option requires matching client and worker versions, is
+incompatible with speculative decoding, and is disabled by default.
+The supported batch limit is 512; 128 is recommended for the tested
+hardware because 512 was slower and required more suffix replay.
+Floating-point batching changes logits and can change generated tokens
+relative to scalar execution. Fixed-batch vectorized compact prefill
+was verified against the equivalent full-return vectorized path.
 
 **Privacy trade-off:** grouped placement discloses the full four-stream
 intermediate residual and executes downstream hyper-connections on the
@@ -183,7 +198,11 @@ State persistence
 =================
 
 A live ModelInference instance retains its native worker, local packages,
-KV caches and recurrent linear-attention state. Each request is tokenized
+KV caches and recurrent linear-attention state.
+Between requests the checkpoint-capable worker waits for a new frame without
+a fixed idle timeout. A partial frame still has a 30-second transfer deadline.
+An agent tool may run longer than 30 seconds without discarding the live
+model state. Closing the authenticated connection ends the worker. Each request is tokenized
 locally; a verified prefix reuses evaluated positions and the client computes
 only the suffix. With checkpoints enabled on CPU or CUDA, four independent
 snapshots cover roughly 64, 256, 1024 and 4096 positions. For long prompts
@@ -347,7 +366,8 @@ any connection.
        capacity. The SNR session ignores ``SPEARKA_CTX``.
    * - ``SPEARKA_SNR_PREFILL_BATCH``
      - 2 to 8 for v4. With checkpoints, 2 to 8 selects v5, 9 to 32 selects v6
-       and 33 to 128 selects v7. Grouped protocols also support up to 128.
+       and 33 to 128 selects v7. Grouped protocols also support up to 128;
+       v11 additionally supports up to 512, with 128 recommended.
    * - ``SPEARKA_SNR_CHECKPOINTS``
      - set to ``1`` for exact prefix restoration on CPU or CUDA.
    * - ``SPEARKA_SNR_REMOTE_HC_DIR``
@@ -357,7 +377,8 @@ any connection.
    * - ``SPEARKA_SNR_SPECULATIVE``
      - experimental v10 lookup trials with local block 0. Disabled by default.
    * - ``SPEARKA_SNR_VECTORIZED_PREFILL``
-     - experimental CUDA batching. Incompatible with speculative decoding.
+     - experimental CUDA batching; local block 0 selects compact SNBK v11.
+       Incompatible with speculative decoding.
    * - ``SPEARKA_SNR_WORKER_THREADS``
      - optional 1 to 8 CPU worker threads; unset retains the worker default (2).
        Refused for CUDA, and never sent to the local client. Set only within available CPU capacity.

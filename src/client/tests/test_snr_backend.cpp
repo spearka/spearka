@@ -1156,7 +1156,7 @@ static void expect_messages(size_t index, const char *expected)
 
 	if (index < prompts->len)
 		SP_EXPECT_STR(prompts->items[index],
-			      sp_fmt("{\"version\": 1, \"messages\": [%s]}", expected));
+			      sp_fmt("{\"version\": 2, \"messages\": [%s], \"tools\": []}", expected));
 }
 
 /**
@@ -1367,7 +1367,7 @@ static void test_session(void)
 
 	seen = text_of("prompts.all");
 	SP_EXPECT(sp_contains(seen, "You are SPEARKA, a coding agent."));
-	SP_EXPECT(sp_contains(seen, "<tools>"));
+	SP_EXPECT(sp_contains(seen, "\"tools\": ["));
 	SP_EXPECT(sp_contains(seen, "What does this project do?"));
 	SP_EXPECT(sp_contains(text_of("out"), "mock text"));
 	SP_EXPECT(!sp_contains(text_of("ssh.args"), "project do"));
@@ -1455,8 +1455,8 @@ static void test_composed_context(void)
 			    spv_str("call_7"), "content", spv_str("RESULT"), NULL));
 	static const char *const parts[] = {
 		"INSTRUCTIONS\\n## Rule: RULE\\n# Skill: SKILL\\n## Retrieved Context\\nPASSAGE",
-		"QUESTION", "EARLIER", "<parameter=path>\\na.c\\n</parameter>",
-		"<tool_response>\\nRESULT\\n</tool_response>", "read_file",
+		"QUESTION", "EARLIER", "\"arguments\": {\"path\": \"a.c\"}",
+		"\"role\": \"tool\"", "RESULT", "read_file",
 	};
 	const char *seen;
 	RawTurn *turn;
@@ -1475,9 +1475,10 @@ static void test_composed_context(void)
 		SP_EXPECT(!sp_contains(text_of("client.args"), parts[i]));
 	}
 
-	/* The identifier pairs a result with its call in the harness only. */
+	/* Native template needs the identifier, but it remains on the client. */
 
-	SP_EXPECT(!sp_contains(seen, "call_7"));
+	SP_EXPECT(sp_contains(seen, "\"tool_call_id\": \"call_7\""));
+	SP_EXPECT(!sp_contains(text_of("ssh.args"), "call_7"));
 	expect_clean();
 }
 
@@ -1569,9 +1570,9 @@ static void test_tool_calls(void)
 	SP_EXPECT_INT(canonical ? (int)canonical->tool_calls->len : -1, 1);
 
 	const sp_val *prompt = sp_json_loads(text_of("prompt.seen"));
-	const char *system = spv_get_str(spv_at(spv_get(prompt, "messages"), 0), "content");
-	SP_EXPECT(sp_contains(system, compact));
-	SP_EXPECT(!sp_contains(system, spaced));
+	const sp_val *native_tools = spv_get(prompt, "tools");
+	SP_EXPECT_INT(spv_len(native_tools), 1);
+	SP_EXPECT(spv_eq(spv_at(native_tools, 0), declaration));
 	SP_EXPECT(!sp_contains(text_of("ssh.args"), description));
 	SP_EXPECT(!sp_contains(text_of("client.args"), description));
 
@@ -1610,7 +1611,7 @@ static void test_chat_backend(void)
 	SP_EXPECT(backend->chat);
 	conversation->push(ConversationMessage::of("user", NULL, TextBlock::create("question"), NULL));
 	expect_error(backend->complete("\xff", conversation, NULL, false, NULL, NULL), "UTF-8");
-	expect_error(backend->complete("system", Vec::create(), NULL, false, NULL, NULL), "end with a user");
+	expect_error(backend->complete("system", Vec::create(), NULL, false, NULL, NULL), "end with a user or tool");
 
 	turn = backend->complete_messages(spv_list_of(1, parts), NULL, 7, NULL, NULL, NULL, NULL);
 	SP_EXPECT(turn && sp_contains(turn->error ? turn->error : "", "one text in each message"));

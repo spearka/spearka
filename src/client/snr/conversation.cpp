@@ -76,6 +76,53 @@ static int read_messages(const std::string &json, std::vector<Message> *messages
 	return 0;
 }
 
+/**
+ * @brief Reads the structured local chat envelope, without lowering tool roles.
+ */
+static int read_native(const common_json &root, common_json *messages, common_json *tools)
+{
+	if (root.size() != 3 || !root.contains("messages") || !root.at("messages").is_array() ||
+	    !root.contains("tools") || !root.at("tools").is_array())
+		return SP_RAISE_INT(&ValueError, "invalid version 2 SNR conversation");
+
+	*messages = root.at("messages");
+	*tools = root.at("tools");
+	if (messages->empty())
+		return SP_RAISE_INT(&ValueError, "empty SNR conversation");
+
+	for (const auto &item : *messages) {
+		if (!item.is_object() || !item.contains("role") || !item.at("role").is_string() ||
+		    !item.contains("content") || !item.at("content").is_string() ||
+		    item.at("content").get<std::string>().find('\0') != std::string::npos)
+			return SP_RAISE_INT(&ValueError, "invalid native SNR message");
+		const auto role = item.at("role").get<std::string>();
+
+		if (role != "system" && role != "developer" && role != "user" &&
+		    role != "assistant" && role != "tool")
+			return SP_RAISE_INT(&ValueError, "invalid native SNR role");
+		if (item.contains("tool_calls") && !item.at("tool_calls").empty()) {
+			if (role != "assistant" || !item.at("tool_calls").is_array())
+				return SP_RAISE_INT(&ValueError, "invalid native SNR tool calls");
+			for (const auto &call : item.at("tool_calls")) {
+				if (!call.is_object() || !call.contains("function") ||
+				    !call.at("function").is_object())
+					return SP_RAISE_INT(&ValueError, "invalid native SNR function");
+				const auto &function = call.at("function");
+
+				if (!function.contains("name") || !function.at("name").is_string() ||
+				    !function.contains("arguments") || !function.at("arguments").is_object())
+					return SP_RAISE_INT(&ValueError, "invalid native SNR function arguments");
+			}
+		}
+	}
+
+	const auto last = messages->back().at("role").get<std::string>();
+	if (last != "user" && last != "tool")
+		return SP_RAISE_INT(&ValueError, "the conversation must end with a user or tool message");
+
+	return 0;
+}
+
 /** @brief Gives the text of a token, empty if the vocabulary has no such token. */
 
 static std::string token_text(const llama_vocab *vocab, llama_token token)
@@ -89,8 +136,8 @@ static std::string token_text(const llama_vocab *vocab, llama_token token)
  * @exception ValueError if the template cannot render them. The library throws on its own errors.
  */
 
-static int render(const text::TextModel &model, const std::vector<Message> &messages,
-		  common_chat_prompt *prompt)
+static int render(const text::TextModel &model, const common_json &messages,
+		  const common_json &tools, common_chat_prompt *prompt)
 {
 	const llama_vocab *vocab = model.vocab();
 	autoparser::generation_params params;
@@ -102,12 +149,14 @@ static int render(const text::TextModel &model, const std::vector<Message> &mess
 	const common_chat_template chat_template(source, token_text(vocab, llama_vocab_bos(vocab)),
 						 token_text(vocab, llama_vocab_eos(vocab)));
 
-	if (messages.front().role == "system" && !chat_template.original_caps().supports_system_role)
+	if (messages.front().at("role") == "system" && !chat_template.original_caps().supports_system_role)
 		return SP_RAISE_INT(&ValueError, "the chat template of the model takes no system message");
 
-	params.messages = common_json::array();
-	for (const Message &message : messages)
-		params.messages.push_back({{"role", message.role}, {"content", message.content}});
+	if (!tools.empty() && !chat_template.original_caps().supports_tools)
+		return SP_RAISE_INT(&ValueError, "the chat template of the model takes no tools");
+
+	params.messages = messages;
+	params.tools = tools;
 	params.add_generation_prompt = true;
 	params.enable_thinking = false;
 	*prompt = common_chat_template_direct_apply(chat_template, params);
@@ -234,6 +283,7 @@ static int tokenize_prompt(const text::TextModel &model, const common_chat_promp
 int tokenize(const text::TextModel &model, const std::string &json, std::vector<int32_t> *tokens)
 {
 	std::vector<Message> messages;
+	common_json native = common_json::array(), tools = common_json::array();
 	common_chat_prompt prompt;
 
 	tokens->clear();
@@ -241,7 +291,18 @@ int tokenize(const text::TextModel &model, const std::string &json, std::vector<
 	/* The message of an exception may quote the template or the conversation: it is dropped. */
 
 	try {
-		if (read_messages(json, &messages) < 0 || render(model, messages, &prompt) < 0)
+		const common_json root = common_json::parse_no_throw(json);
+
+		if (root.is_object() && root.contains("version") && root.at("version") == 2) {
+			if (read_native(root, &native, &tools) < 0)
+				return -1;
+		} else {
+			if (read_messages(json, &messages) < 0)
+				return -1;
+			for (const Message &message : messages)
+				native.push_back({{"role", message.role}, {"content", message.content}});
+		}
+		if (render(model, native, tools, &prompt) < 0)
 			return -1;
 	} catch (const std::exception &) {
 		return SP_RAISE_INT(&ValueError, "the chat template of the model cannot render this "

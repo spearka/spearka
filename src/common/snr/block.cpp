@@ -75,6 +75,8 @@ int Session::accept(const Header &header)
 		expected = local_first(mode.version) ? grouped_op : attention_op;
 		if (mode.version == speculative_version && header.op == trial_op)
 			expected = trial_op;
+		if (mode.version == vector_prefill_version && header.op == prefill_op)
+			expected = prefill_op;
 		break;
 
 	case Phase::MOE:
@@ -179,6 +181,12 @@ int BlockProtocol::body_size(uint32_t op, uint32_t version)
 			return static_cast<int>(grouped_row_size);
 		return SP_RAISE_INT(&ValueError, "trial frame requires SNBK v10");
 
+	case prefill_op:
+	case prefill_op | response_bit:
+		if (version == vector_prefill_version)
+			return static_cast<int>(grouped_row_size);
+		return SP_RAISE_INT(&ValueError, "compact prefill requires SNBK v11");
+
 	case grouped_op:
 	case grouped_op | response_bit:
 		if (grouped_version(version))
@@ -238,7 +246,8 @@ static int block_check(const Header &header)
 	const bool prefix = header.version == prefix_version || batched_version(header.version);
 	const uint32_t op = header.op & ~response_bit;
 	const bool control = op == checkpoint_op || op == restore_op;
-	const bool batched = batched_version(header.version) && !hello && !control;
+	const bool batched = batched_version(header.version) && !hello && !control &&
+		header.op != (prefill_op | response_bit);
 
 	if (size < 0)
 		return -1;
@@ -298,13 +307,13 @@ int BlockProtocol::parse(const uint8_t *in, Header *header, uint32_t version)
 	return block_check(*header);
 }
 
-int BlockProtocol::receive(int fd, Header *header, uint32_t version)
+int BlockProtocol::receive(int fd, Header *header, uint32_t version, bool wait_idle)
 {
 	const size_t rest = header_length(version) - header_size;
 	uint8_t bytes[chain_header_size];
 	int rc;
 
-	rc = FfnProtocol::transfer(fd, bytes, header_size, false, true);
+	rc = FfnProtocol::transfer(fd, bytes, header_size, false, true, wait_idle);
 	if (rc <= 0)
 		return rc;
 
@@ -331,7 +340,7 @@ int BlockProtocol::receive_row(int fd, std::vector<float> *row)
 int BlockProtocol::receive_rows(int fd, uint32_t count, std::vector<std::vector<float>> *rows,
                                 uint32_t streams)
 {
-	if (!count || count > max_large_batch_rows || (streams != 1 && streams != grouped_streams))
+	if (!count || count > max_vector_batch_rows || (streams != 1 && streams != grouped_streams))
 		return SP_RAISE_INT(&ValueError, "invalid SNBK row count or stream count");
 	rows->assign(count, {});
 	std::vector<float> part;
@@ -351,7 +360,7 @@ static int block_encode_rows(const std::vector<std::vector<float>> &rows, std::v
                              uint32_t streams = 1)
 {
 	std::vector<uint8_t> bytes;
-	if (rows.empty() || rows.size() > max_large_batch_rows || (streams != 1 && streams != grouped_streams))
+	if (rows.empty() || rows.size() > max_vector_batch_rows || (streams != 1 && streams != grouped_streams))
 		return SP_RAISE_INT(&ValueError, "invalid SNBK row count or stream count");
 	body->clear();
 	body->reserve(rows.size() * row_size * streams);
@@ -407,7 +416,8 @@ static std::vector<uint8_t> block_caps(const Mode &mode, uint32_t backend)
 	uint32_t graph = graph_id;
 
 	if (block_located(mode.version))
-		graph = mode.version == speculative_version ? speculative_graph_id :
+		graph = mode.version == vector_prefill_version ? vector_prefill_graph_id :
+			mode.version == speculative_version ? speculative_graph_id :
 			mode.version == local_first_version ? local_first_graph_id :
 			(mode.version == grouped_checkpoint_version ? grouped_checkpoint_graph_id :
 			(mode.version == large_checkpoint_version ? large_checkpoint_graph_id :
@@ -454,7 +464,7 @@ int BlockProtocol::serve(int in, int out, uint32_t backend, Stages *stages, cons
 		return -1;
 
 	for (;;) {
-		rc = receive(in, &header, mode.version);
+		rc = receive(in, &header, mode.version, checkpointed_version(mode.version));
 		if (rc < 0)
 			return -1;
 		if (!rc)
@@ -494,6 +504,11 @@ int BlockProtocol::serve(int in, int out, uint32_t backend, Stages *stages, cons
 				results.insert(results.begin(), std::move(first.front()));
 			} else if (stages->grouped(rows, &results) < 0 || results.size() != rows.size())
 				return -1;
+			if (header.op == prefill_op) {
+				auto last_row = std::move(results.back());
+				results.clear();
+				results.push_back(std::move(last_row));
+			}
 			if (block_encode_rows(results, &body, grouped_streams) < 0 || send(out, answer, body) < 0)
 				return -1;
 			continue;
@@ -588,7 +603,7 @@ int BlockClient::reply(const Header &asked)
 		return SP_RAISE_INT(&OSError, "the SNBK worker closed the connection");
 	if (header.op != (asked.op | response_bit) || header.id != asked.id ||
 	    header.layer != asked.layer || header.position != asked.position ||
-	    (asked.op != hello_op && header.size != asked.size))
+	    (asked.op != hello_op && header.size != (asked.op == prefill_op ? grouped_row_size : asked.size)))
 		return SP_RAISE_INT(&ValueError, "SNBK answer to another request");
 
 	return 0;
@@ -668,12 +683,18 @@ int BlockClient::exchange_rows(uint32_t op, uint32_t layer, uint32_t position,
 	}
 	const Header header = {op, static_cast<uint32_t>(body.size()), last + 1, mode.version, layer,
 			       position};
+	const uint32_t response_rows = op == prefill_op ? 1 : static_cast<uint32_t>(rows.size());
 	if (request(header, body) < 0 || reply(header) < 0 ||
-	    BlockProtocol::receive_rows(in, static_cast<uint32_t>(rows.size()), results, streams) < 0) {
+	    BlockProtocol::receive_rows(in, response_rows, results, streams) < 0) {
 		session.fail();
 		return -1;
 	}
-	received += BlockProtocol::header_length(mode.version) + body.size();
+	received += BlockProtocol::header_length(mode.version) + response_rows * row_size * streams;
+	if (op == prefill_op) {
+		auto last_row = std::move(results->front());
+		results->assign(rows.size(), {});
+		results->back() = std::move(last_row);
+	}
 
 	return 0;
 }

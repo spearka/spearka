@@ -1,7 +1,7 @@
 /* SPDX-License-Identifier: Apache-2.0 */
 /* Copyright (c) 2026 REDS Institute (HEIG-VD), Author: daniel.rossier@heig-vd.ch */
 /*
- * Tool calls over a text-only conversation, for the SNR backend.
+ * Native chat messages and Qwen tool-call parsing for SNR.
  */
 
 #include <client/models/snr_tools.h>
@@ -14,28 +14,6 @@
 #define FUNCTION_CLOSE "</function>"
 #define PARAMETER_OPEN "<parameter="
 #define PARAMETER_CLOSE "</parameter>"
-
-/* Takes the place of what came before a history that starts with an answer. */
-
-#define EARLIER "[The start of this conversation is not shown.]"
-
-static const char tools_head[] =
-	"# Tools\n\nYou have access to the following functions:\n\n<tools>";
-
-static const char tools_tail[] =
-	"\n</tools>\n\n"
-	"If you choose to call a function ONLY reply in the following format with NO suffix:\n\n"
-	"<tool_call>\n<function=example_function_name>\n<parameter=example_parameter_1>\nvalue_1\n"
-	"</parameter>\n<parameter=example_parameter_2>\nThis is the value for the second parameter\n"
-	"that can span\nmultiple lines\n</parameter>\n</function>\n</tool_call>\n\n"
-	"<IMPORTANT>\nReminder:\n"
-	"- Function calls MUST follow the specified format: an inner <function=...></function> block "
-	"must be nested within <tool_call></tool_call> XML tags\n"
-	"- Required parameters MUST be specified\n"
-	"- You may provide optional reasoning for your function call in natural language BEFORE the "
-	"function call, but NOT after\n"
-	"- If there is no function call available, answer the question like normal with your current "
-	"knowledge and do not tell the user about function calls\n</IMPORTANT>";
 
 /**
  * @brief Finds the declaration of a tool.
@@ -60,181 +38,70 @@ static const sp_val *declaration(const sp_val *tools, const char *name)
 }
 
 /**
- * @brief Adds a text to the messages, in the last one when the role is the same.
+ * @brief Preserves the native chat roles and converts historical arguments to
+ *        objects, as required by the model's own Jinja template.
  *
- * @param out   The messages.
- * @param role  "user" or "assistant".
- * @param text  The text; empty adds nothing.
+ * No tool schema or result is embedded into user or system prose. All fields
+ * remain local to the client, including identifiers used to order results.
  */
-
-static void add_text(sp_val *out, const char *role, const char *text)
+const char *snr_tools_prepare(const sp_val *messages, sp_val **prepared)
 {
-	sp_val *last = spv_len(out) ? spv_at(out, -1) : NULL;
-
-	if (sp_empty(text))
-		return;
-
-	if (last && sp_streq(spv_get_str(last, "role"), role)) {
-		spv_set_str(last, "content", sp_cat(spv_get_str(last, "content"), "\n\n", text, NULL));
-
-		return;
-	}
-
-	if (!last && sp_streq(role, "assistant"))
-		spv_append(out, spv_dict_of("role", spv_str("user"), "content", spv_str(EARLIER), NULL));
-
-	spv_append(out, spv_dict_of("role", spv_str(role), "content", spv_str(text), NULL));
-}
-
-/**
- * @brief Writes the calls of an assistant message after its text.
- *
- * @param text   Receives the calls.
- * @param calls  The "tool_calls" of the message; NULL for none.
- * @return NULL, or why a call cannot be written.
- */
-
-static const char *write_calls(Buf *text, const sp_val *calls)
-{
-	const sp_val *call;
-
-	SPV_LIST_FOREACH(calls, call) {
-		const sp_val *function = spv_get(call, "function");
-		const char *name = spv_get_str(function, "name");
-		const char *raw = spv_get_str(function, "arguments");
-		const sp_val *value;
-		sp_val *arguments;
-		const char *key;
-
-		arguments = sp_json_loads(sp_empty(raw) ? "{}" : raw);
-		sp_err_clear();
-
-		if (sp_empty(name) || !spv_is_dict(arguments))
-			return "a tool call of the history has no name or no JSON object";
-
-		text->addf("%s" CALL_OPEN "\n" FUNCTION_OPEN "%s>\n", text->len ? "\n\n" : "", name);
-
-		SPV_DICT_FOREACH(arguments, key, value) {
-			text->addf(PARAMETER_OPEN "%s>\n", key);
-			text->add(spv_is_str(value) ? spv_as_str(value) :
-						      sp_json_dumps_ex(value, SP_JSON_UNICODE, -1));
-			text->add("\n" PARAMETER_CLOSE "\n");
-		}
-
-		text->add(FUNCTION_CLOSE "\n" CALL_CLOSE);
-	}
-
-	return NULL;
-}
-
-/**
- * @brief Writes the tools and the system messages as one system text.
- *
- * @param parts  The system texts, in order.
- * @param tools  List of OpenAI tool declarations; NULL or empty for none.
- * @return The text; "" when there is nothing to say.
- */
-
-static const char *system_text(const Strv *parts, const sp_val *tools)
-{
-	const char *system = sp_join("\n\n", parts);
-	Buf *text = Buf::create();
-	const sp_val *tool;
-
-	if (!spv_len(tools))
-		return system;
-
-	text->add(tools_head);
-
-	SPV_LIST_FOREACH(tools, tool) {
-		text->add("\n");
-		text->add(sp_json_dumps_ex(tool, SP_JSON_UNICODE | SP_JSON_COMPACT, -1));
-	}
-
-	text->add(tools_tail);
-
-	if (!sp_empty(system)) {
-		text->add("\n\n");
-		text->add(system);
-	}
-
-	return text->str();
-}
-
-/**
- * @brief Tells whether every field of a message is one this module writes.
- *
- * @param message  The message.
- * @return false when a field would be lost.
- */
-
-static bool known_fields(const sp_val *message)
-{
-	const Strv *known = Strv::of("role", "content", "tool_calls", "tool_call_id", "name", NULL);
-	const sp_val *value;
-	const char *key;
-
-	SPV_DICT_FOREACH(message, key, value) {
-		if (!known->contains(key) && spv_truthy(value))
-			return false;
-	}
-
-	return true;
-}
-
-const char *snr_tools_lower(const sp_val *messages, const sp_val *tools, sp_val **lowered)
-{
-	Strv *system = Strv::create();
 	sp_val *out = spv_list();
 	const sp_val *message;
-	const char *text;
+
+	if (!spv_is_list(messages))
+		return "an SNR conversation takes a list of messages";
 
 	SPV_LIST_FOREACH(messages, message) {
 		const char *role = sp_or(spv_get_str(message, "role"), "");
 		const sp_val *content = spv_get(message, "content");
 		const sp_val *calls = spv_get(message, "tool_calls");
+		const sp_val *call, *value;
+		const char *key;
+		sp_val *item;
 
-		if ((content && !spv_is_none(content) && !spv_is_str(content)) || !known_fields(message))
+		if (!spv_is_dict(message) ||
+		    (content && !spv_is_none(content) && !spv_is_str(content)))
 			return "an SNR conversation takes one text in each message";
+		if (!sp_streq(role, "system") && !sp_streq(role, "developer") &&
+		    !sp_streq(role, "user") && !sp_streq(role, "assistant") &&
+		    !sp_streq(role, "tool"))
+			return "an SNR conversation has an unknown role";
 
-		text = spv_str_or(content, "");
-
-		if (sp_streq(role, "assistant")) {
-			Buf *answer = Buf::create();
-			const char *error;
-
-			answer->add(text);
-			error = write_calls(answer, calls);
-
-			if (error)
-				return error;
-
-			add_text(out, role, answer->str());
-		} else if (spv_truthy(calls)) {
-			return "only an assistant message can hold tool calls";
-		} else if (sp_streq(role, "system") && !spv_len(out)) {
-			if (!sp_empty(text))
-				system->push(text);
-		} else if (sp_streq(role, "system") || sp_streq(role, "user")) {
-			add_text(out, "user", text);
-		} else if (sp_streq(role, "tool")) {
-			add_text(out, "user", sp_cat("<tool_response>\n", text, "\n</tool_response>", NULL));
-		} else {
-			return "an SNR conversation takes system, user, assistant and tool messages";
+		SPV_DICT_FOREACH(message, key, value) {
+			if (!sp_streq(key, "role") && !sp_streq(key, "content") &&
+			    !sp_streq(key, "tool_calls") && !sp_streq(key, "tool_call_id") &&
+			    !sp_streq(key, "name") && spv_truthy(value))
+				return "an SNR conversation has an unsupported message field";
 		}
+
+		item = spv_copy(message);
+		spv_set_str(item, "content", spv_str_or(content, ""));
+		if (spv_truthy(calls)) {
+			sp_val *native = spv_list();
+
+			if (!sp_streq(role, "assistant") || !spv_is_list(calls))
+				return "only an assistant message can hold tool calls";
+
+			SPV_LIST_FOREACH(calls, call) {
+				sp_val *copy = spv_copy(call);
+				sp_val *function = spv_get(copy, "function");
+				const sp_val *raw = spv_get(function, "arguments");
+				sp_val *args = spv_is_dict(raw) ? spv_copy(raw) :
+					spv_is_str(raw) ? sp_json_loads(spv_as_str(raw)) : NULL;
+
+				sp_err_clear();
+				if (sp_empty(spv_get_str(function, "name")) || !spv_is_dict(args))
+					return "a tool call of the history has no name or no JSON object";
+				spv_set(function, "arguments", args);
+				spv_append(native, copy);
+			}
+			spv_set(item, "tool_calls", native);
+		}
+		spv_append(out, item);
 	}
 
-	text = system_text(system, tools);
-
-	if (!sp_empty(text)) {
-		sp_val *first = spv_list_of(1, spv_dict_of("role", spv_str("system"), "content",
-							   spv_str(text), NULL));
-
-		spv_extend(first, out);
-		out = first;
-	}
-
-	*lowered = out;
+	*prepared = out;
 
 	return NULL;
 }

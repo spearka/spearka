@@ -1,6 +1,6 @@
 /* SPDX-License-Identifier: Apache-2.0 */
 /* Copyright (c) 2026 REDS Institute (HEIG-VD), Author: daniel.rossier@heig-vd.ch */
-/* Client-side Qwen4exp hyper-connections of one block, on the GGML CPU kernels. */
+/* Client-side Qwen4exp hyper-connections of one block, on the GGML CPU or CUDA kernels. */
 
 #ifndef SNR_HC_H
 #define SNR_HC_H
@@ -61,6 +61,11 @@ class HyperConnection
 	ggml_tensor *device_mixed = NULL;
 	ggml_tensor *device_scatter = NULL;
 	ggml_cgraph *device_graph = NULL;
+	ggml_tensor *device_weights[5] = {};
+
+	Mix build_device_mix(ggml_context *ctx, ggml_tensor *x) const;
+	int pre_device_batch(const std::vector<float> &x, int64_t tokens,
+			     std::vector<float> *mixed, std::vector<float> *inject) const;
 
 	int load(const char *module, uint32_t layer);
 

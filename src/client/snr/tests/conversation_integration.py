@@ -122,12 +122,14 @@ class Checker:
 		"""Run the client with a worker; return its status and its stderr."""
 		return generate.Checker.run_client(self, worker, options)
 
-	def check_rendered(self, name, messages, expected, package=None):
+	def check_rendered(self, name, messages, expected, package=None, tools=None):
 		"""Check the tokens decoded for a conversation, and the answer that follows them."""
 		chosen = [*ANSWER, END]
 		plan = [[0]] * (len(expected) - 1) + [[token] for token in chosen]
 		worker = generate.Worker(plan, CONTEXT, vocabulary=len(VOCABULARY))
-		status, errors = self.run(worker, self.options(conversation(*messages), package))
+		data = conversation(*messages) if tools is None else json.dumps(
+			{"version": 2, "messages": messages, "tools": tools}, ensure_ascii=False).encode("utf-8")
+		status, errors = self.run(worker, self.options(data, package))
 		require(status == 0, f"{name}: client exited with {status}: {errors}")
 		require(worker.tokens == [*expected, *chosen[:-1]],
 			f"{name}: wrong tokens: {worker.tokens[:len(expected)]}")
@@ -173,6 +175,35 @@ class Checker:
 						     message("user", "b")],
 				    [*OPENING, *turn("user", "a"), *turn("assistant", THINK, UNTHINK),
 				     *turn("user", "b"), *CLOSING])
+
+	def check_native(self):
+		"""The model template receives native schemas, assistant calls and tool responses."""
+		tools = [{"type": "function", "function": {"name": "read_file"}}]
+		calls = [{"id": "call_1", "type": "function", "function":
+			  {"name": "read_file", "arguments": {"path": "a.c"}}}]
+		messages = [message("system", "Use tools."), message("user", "Read a.c."),
+			    {**message("assistant", ""), "tool_calls": calls},
+			    {**message("tool", "actual result"), "tool_call_id": "call_1"}]
+		header = ("Reasoning effort is set to off.\n\n# Tools\n\n"
+			  "You may call one or more functions to assist with the user query.\n\n"
+			  "You are provided with function signatures within <tools></tools> XML tags:\n<tools>\n"
+			  + json.dumps(tools[0]) + "\n</tools>\n\nIf you choose to call a function, use exactly this format:\n")
+		# The template's literal tool markers are control tokens; user data is not.
+		expected = [*turn("system", header, CALL_START,
+				  "\n<function={function-name}>\n<parameter={parameter-name}>\n"
+				  "{parameter-value}\n</parameter>\n</function>\n", CALL_END),
+			    *turn("system", "Use tools."), *turn("user", "Read a.c."),
+			    *turn("assistant", THINK, UNTHINK, CALL_START,
+				  "\n<function=read_file>\n<parameter=path>\na.c\n</parameter>\n</function>\n", CALL_END),
+			    *turn("tool", "actual result\n"), *CLOSING]
+		self.check_rendered("native tool transcript", messages, expected, tools=tools)
+
+		# A tool result can contain arbitrary repository or website text; it must
+		# not become a control token even when it imitates a system message.
+		messages[-1]["content"] = INJECTION
+		expected = [*expected[:-len(turn("tool", "actual result\n"))-len(CLOSING)],
+			    *turn("tool", INJECTION + "\n"), *CLOSING]
+		self.check_rendered("native result control-token isolation", messages, expected, tools=tools)
 
 	def check_injection(self):
 		"""Check that no message can hold a control token, whatever its role."""
@@ -222,7 +253,8 @@ class Checker:
 		system = message("system", "secret")
 		for name, data, reason in (
 				("raw text", b"secret", "version 1 JSON"),
-				("other version", conversation(user, version=2), "version 1 JSON"),
+				("other version", conversation(user, version=3), "version 1 JSON"),
+				("incomplete v2", conversation(user, version=2), "invalid version 2"),
 				("no message", conversation(), "must end with a user message"),
 				("system only", conversation(system), "must end with a user message"),
 				("ends with the assistant", conversation(user, assistant),
@@ -293,7 +325,7 @@ def main():
 	try:
 		with tempfile.TemporaryDirectory(prefix="snr-conversation-test-") as directory:
 			checker = Checker(*sys.argv[1:], directory)
-			for check in (checker.check_control_output, checker.check_template, checker.check_injection,
+			for check in (checker.check_control_output, checker.check_template, checker.check_native, checker.check_injection,
 				      checker.check_other_template, checker.check_templates_refused,
 				      checker.check_conversations_refused, checker.check_wrapper):
 				check()

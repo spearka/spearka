@@ -388,6 +388,17 @@ static int add_local(Strv *command)
 	return 0;
 }
 
+/** @brief Bound the batch according to the negotiated split and prefill mode. */
+static int64_t prefill_batch_limit()
+{
+	if (!sp_streq(sp_env_get("SPEARKA_SNR_CHECKPOINTS", ""), "1"))
+		return 8;
+	if (sp_streq(sp_env_get("SPEARKA_SNR_VECTORIZED_PREFILL", ""), "1") &&
+	    !sp_empty(sp_env_get("SPEARKA_SNR_LOCAL_BLOCK", "")))
+		return 512;
+	return 128;
+}
+
 /** @brief Selects bounded batched prefill only on explicit request. */
 
 static int add_prefill(Strv *command)
@@ -398,7 +409,7 @@ static int add_prefill(Strv *command)
 
 	if (sp_empty(setting))
 		return 0;
-	if (bounded("SPEARKA_SNR_PREFILL_BATCH", setting, 2, sp_streq(sp_env_get("SPEARKA_SNR_CHECKPOINTS", ""), "1") ? 128 : 8, &number) < 0 ||
+	if (bounded("SPEARKA_SNR_PREFILL_BATCH", setting, 2, prefill_batch_limit(), &number) < 0 ||
 	    backend_setting("SPEARKA_SNR_BACKEND", &backend) < 0)
 		return -1;
 	if (sp_streq(backend, "cuda") && !sp_streq(sp_env_get("SPEARKA_SNR_CHECKPOINTS", ""), "1"))
@@ -414,7 +425,7 @@ int snr_backend_context_from_env(int64_t *context)
 	const char *batch = sp_strip(sp_env_get("SPEARKA_SNR_PREFILL_BATCH", ""));
 	int64_t number;
 
-	if (!sp_empty(batch) && bounded("SPEARKA_SNR_PREFILL_BATCH", batch, 2, sp_streq(sp_env_get("SPEARKA_SNR_CHECKPOINTS", ""), "1") ? 128 : 8, &number) < 0)
+	if (!sp_empty(batch) && bounded("SPEARKA_SNR_PREFILL_BATCH", batch, 2, prefill_batch_limit(), &number) < 0)
 		return -1;
 
 	const int64_t limit = sp_empty(batch) ? SNR_BACKEND_MAX_CONTEXT :
@@ -878,7 +889,7 @@ static const char *serialize_chat(const sp_val *messages, const sp_val *tools, c
 	size_t count;
 	size_t i;
 
-	error = snr_tools_lower(messages, tools, &list);
+	error = snr_tools_prepare(messages, &list);
 
 	if (error)
 		return error;
@@ -892,10 +903,12 @@ static const char *serialize_chat(const sp_val *messages, const sp_val *tools, c
 			return "an SNR chat takes UTF-8 text only";
 	}
 
-	if (!count || !sp_streq(spv_get_str(spv_at(list, -1), "role"), "user"))
-		return "an SNR chat must end with a user message";
+	const char *last = count ? spv_get_str(spv_at(list, -1), "role") : "";
+	if (!sp_streq(last, "user") && !sp_streq(last, "tool"))
+		return "an SNR chat must end with a user or tool message";
 
-	*prompt = sp_json_dumps_ex(spv_dict_of("version", spv_int(1), "messages", list, NULL),
+	*prompt = sp_json_dumps_ex(spv_dict_of("version", spv_int(2), "messages", list,
+					     "tools", tools ? spv_copy(tools) : spv_list(), NULL),
 				   SP_JSON_UNICODE, -1);
 
 	if (!*prompt) {
@@ -951,6 +964,7 @@ static void add_message(sp_val *messages, const ConversationMessage *message)
 	Buf *text = Buf::create();
 	sp_val *calls = spv_list();
 	sp_val *item;
+	bool results = false;
 	size_t i;
 
 	for (i = 0; i < message->content->len; i++) {
@@ -962,16 +976,22 @@ static void add_message(sp_val *messages, const ConversationMessage *message)
 			const ToolUseBlock *call = static_cast<const ToolUseBlock *>(block);
 
 			spv_append(calls, spv_dict_of(
+				"id", spv_str(call->id), "type", spv_str("function"),
 				"function", spv_dict_of("name", spv_str(call->name), "arguments",
 							spv_str(sp_json_dumps(call->arguments)), NULL),
 				NULL));
 		} else {
 			const ToolResultBlock *result = static_cast<const ToolResultBlock *>(block);
 
-			spv_append(messages, spv_dict_of("role", spv_str("tool"), "content",
-							 spv_str(sp_or(result->content, "")), NULL));
+			spv_append(messages, spv_dict_of("role", spv_str("tool"),
+							 "tool_call_id", spv_str(result->tool_call_id),
+							 "content", spv_str(sp_or(result->content, "")), NULL));
+			results = true;
 		}
 	}
+
+	if (results && !text->len)
+		return;
 
 	item = spv_dict_of("role", spv_str(message->role), "content", spv_str(text->str()), NULL);
 

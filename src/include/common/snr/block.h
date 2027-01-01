@@ -70,13 +70,17 @@ constexpr uint32_t local_first_graph_id = 0x51424c38;
 /* v10 verifies a bounded local draft, retaining the first committed row for rollback. */
 constexpr uint32_t speculative_version = 10;
 constexpr uint32_t speculative_graph_id = 0x51424c39;
+/* v11 negotiates up to 512 FP32 rows and last-row-only prefill replies. */
+constexpr uint32_t vector_prefill_version = 11;
+constexpr uint32_t vector_prefill_graph_id = 0x51424c3a;
+constexpr uint32_t max_vector_batch_rows = 512;
 constexpr uint32_t trial_slot = checkpoint_slots + 1;
 /* Long sessions can roll back the current branch without duplicating the KV cache. */
 constexpr uint32_t rolling_slot = trial_slot + 1;
 constexpr uint32_t max_trial_rows = 5;
 constexpr bool local_first(uint32_t version)
 {
-	return version == local_first_version || version == speculative_version;
+	return version == local_first_version || version == speculative_version || version == vector_prefill_version;
 }
 constexpr bool grouped_version(uint32_t version)
 {
@@ -98,7 +102,8 @@ constexpr bool batched_version(uint32_t version)
 }
 constexpr uint32_t batch_capacity(uint32_t version)
 {
-	return (version == large_checkpoint_version || grouped_version(version)) ? max_large_batch_rows :
+	return version == vector_prefill_version ? max_vector_batch_rows :
+	       (version == large_checkpoint_version || grouped_version(version)) ? max_large_batch_rows :
 	       (version == wide_checkpoint_version ? max_wide_batch_rows : max_batch_rows);
 }
 
@@ -118,7 +123,8 @@ constexpr uint32_t checkpoint_op = 4;
 constexpr uint32_t restore_op = 5;
 constexpr uint32_t grouped_op = 6;
 constexpr uint32_t trial_op = 7;
-constexpr bool residual_op(uint32_t op) { return op == grouped_op || op == trial_op; }
+constexpr uint32_t prefill_op = 8; /* All input rows; only the last output row. */
+constexpr bool residual_op(uint32_t op) { return op == grouped_op || op == trial_op || op == prefill_op; }
 constexpr uint32_t response_bit = 0x80000000;
 
 constexpr uint32_t backend_cpu = 1;
@@ -288,12 +294,14 @@ public:
 	 * @brief Receives a checked header.
 	 * @param version  The only version accepted. Another one is refused at once, without
 	 *                 waiting for the end of a longer header.
+	 * @param wait_idle  Wait for the first byte of a request while preserving an idle session.
 	 * @return 1, 0 on an end of stream before the header, or -1 with pending error.
 	 * @exception ValueError if the header is invalid.
 	 * @exception OSError on timeout, truncation or I/O error.
 	 */
 
-	static int receive(int fd, Header *header, uint32_t version = protocol_version);
+	static int receive(int fd, Header *header, uint32_t version = protocol_version,
+			   bool wait_idle = false);
 
 	/**
 	 * @brief Receives the body of an attention or MoE frame.
@@ -412,6 +420,7 @@ public:
 	 */
 
 	int finish(void);
+	bool compact_prefill() const { return mode.version == vector_prefill_version; }
 	bool grouped_mode(void) const { return grouped_version(mode.version); }
 };
 

@@ -50,6 +50,7 @@ struct Packages {
 	std::vector<const char *> hc;
 	const char *ple = NULL;		/* Required from two blocks on. */
 	const char *local_block = NULL; /* Optional local block 0 weights. */
+	bool vectorized_prefill = false; /* Batched local stages when placed on CUDA. */
 	bool grouped = false; /* Only block 0 has local HC in SNBK v8. */
 	int hc_device = -1; /* Optional CUDA device for HC pre-mixers. */
 };
@@ -137,6 +138,9 @@ public:
 
 	int run_local(linear::RecurrentStage &mixer, linear::RecurrentState *state, moe::Stage &mixture,
 		const std::vector<float> &initial, std::vector<float> *last);
+	int run_local_batch(linear::RecurrentStage &mixer, linear::RecurrentState *state,
+			    moe::Stage &mixture, const std::vector<std::vector<float>> &initial,
+			    std::vector<std::vector<float>> *last);
 	int run_batch(BlockClient *client, uint32_t position, const std::vector<std::vector<float>> &initial,
 		      std::vector<std::vector<float>> *last);
 
@@ -169,6 +173,7 @@ class ModelRunner
 	ggml_backend_t hc_backend = NULL;
 	ggml_backend_t local_cpu = NULL;
 	const char *local_path = NULL;
+	bool vectorized_prefill = false;
 	linear::RecurrentStage local_mixer = {};
 	linear::RecurrentState local_state = {};
 	moe::Stage local_mixture = {};
@@ -229,7 +234,7 @@ public:
 
 	int run_batch(BlockClient *client, uint32_t position, const std::vector<int32_t> &tokens,
 		      const std::vector<std::vector<float>> &rows,
-		      std::vector<std::vector<float>> *residuals, TrialState *trial = nullptr);
+		      std::vector<std::vector<float>> *residuals, TrialState *trial = nullptr, bool all = true);
 
 	/** @brief Local PLE history, kept entirely on the client. */
 	const ple::SequenceState &sequence() const { return history; }

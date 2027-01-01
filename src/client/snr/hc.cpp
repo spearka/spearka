@@ -300,6 +300,8 @@ void HyperConnection::unplace(void)
 	device_mixed = NULL;
 	device_scatter = NULL;
 	device_graph = NULL;
+	for (ggml_tensor *&weight : device_weights)
+		weight = NULL;
 }
 
 void HyperConnection::close(void)
@@ -326,6 +328,7 @@ int HyperConnection::place(ggml_backend_t backend, size_t *remaining)
 		host.push_back(*part);
 		*part = *part ? ggml_dup_tensor(device_ctx, *part) : NULL;
 		copies.push_back(*part);
+		device_weights[copies.size() - 1] = *part;
 	}
 	device_input = ggml_new_tensor_3d(device_ctx, GGML_TYPE_F32, hidden, streams, 1);
 	Mix mix = build_mix(device_ctx, device_input);
@@ -544,6 +547,60 @@ int HyperConnection::norm(const std::vector<float> &x, std::vector<float> *out) 
 	return rc;
 }
 
+/** @brief Build with the resident weights, borrowing their tensor handles. */
+Mix HyperConnection::build_device_mix(ggml_context *ctx, ggml_tensor *x) const
+{
+	HyperConnection placed = *this;
+	placed.gamma = device_weights[0];
+	placed.down = device_weights[1];
+	placed.up = device_weights[2];
+	placed.inject = device_weights[3];
+	placed.down_inject = device_weights[4];
+	return placed.build_mix(ctx, x);
+}
+
+/** @brief Execute a whole ordered batch without re-uploading HC weights. */
+int HyperConnection::pre_device_batch(const std::vector<float> &x, int64_t tokens,
+				      std::vector<float> *mixed, std::vector<float> *inject) const
+{
+	ggml_init_params params = {64 * ggml_tensor_overhead() + ggml_graph_overhead(), NULL, true};
+	ggml_context *ctx = ggml_init(params);
+	if (!ctx)
+		return SP_RAISE_INT(&MemoryError, "cannot allocate batched HC graph context");
+	ggml_tensor *input = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, hidden, streams, tokens);
+	Mix mix = build_device_mix(ctx, input);
+	ggml_tensor *scatter = ggml_cont(ctx, mix.inject);
+	ggml_cgraph *graph = ggml_new_graph(ctx);
+	ggml_build_forward_expand(graph, mix.mixed);
+	ggml_build_forward_expand(graph, scatter);
+	int rc = 0;
+	for (int i = 0; i < ggml_graph_n_nodes(graph); i++)
+		if (!ggml_backend_supports_op(device, ggml_graph_node(graph, i))) {
+			rc = SP_RAISE_INT(&RuntimeError, "unsupported batched HC device operation");
+			break;
+		}
+	ggml_backend_buffer_t buffer = rc ? NULL : ggml_backend_alloc_ctx_tensors(ctx, device);
+	if (!rc && !buffer)
+		rc = SP_RAISE_INT(&MemoryError, "cannot allocate batched HC device graph");
+	if (!rc) {
+		ggml_backend_tensor_set(input, x.data(), 0, ggml_nbytes(input));
+		if (ggml_backend_graph_compute(device, graph) != GGML_STATUS_SUCCESS)
+			rc = SP_RAISE_INT(&RuntimeError, "batched HC device graph failed");
+		else {
+			mixed->resize(static_cast<size_t>(ggml_nelements(mix.mixed)));
+			inject->resize(static_cast<size_t>(ggml_nelements(scatter)));
+			ggml_backend_tensor_get(mix.mixed, mixed->data(), 0, ggml_nbytes(mix.mixed));
+			ggml_backend_tensor_get(scatter, inject->data(), 0, ggml_nbytes(scatter));
+			if (hc_tokens(*mixed, hidden) < 0 || hc_tokens(*inject, streams) < 0)
+				rc = -1;
+		}
+	}
+	if (buffer)
+		ggml_backend_buffer_free(buffer);
+	ggml_free(ctx);
+	return rc;
+}
+
 int HyperConnection::pre(const std::vector<float> &x, std::vector<float> *mixed,
 			 std::vector<float> *inject) const
 {
@@ -559,7 +616,7 @@ int HyperConnection::pre(const std::vector<float> &x, std::vector<float> *mixed,
 
 	if (device) {
 		if (tokens != 1)
-			return SP_RAISE_INT(&ValueError, "CUDA HC pre-mixer currently needs one token");
+			return pre_device_batch(x, tokens, mixed, inject);
 		ggml_backend_tensor_set(device_input, x.data(), 0, ggml_nbytes(device_input));
 		if (ggml_backend_graph_compute(device, device_graph) != GGML_STATUS_SUCCESS)
 			return SP_RAISE_INT(&RuntimeError, "HC device graph failed");
@@ -616,13 +673,14 @@ int HyperConnection::post(const std::vector<float> &residual, const std::vector<
 	/* CUDA pre-mixers return raw scatter weights. Keep the same FP32 sigmoid
 	 * and multiply/add order as GGML's ungated CPU post, without allocating
 	 * and executing a second host graph for every residual stream. */
-	if (device && tokens == 1 && out != &block && out != &inject) {
+	if (device && out != &block && out != &inject) {
 		out->resize(residual.size());
 		for (size_t j = 0; j < inject.size(); j++) {
 			const float weight = 2.0f * (1.0f / (1.0f + std::exp(-inject[j])));
-			const size_t offset = j * block.size();
-			for (size_t i = 0; i < block.size(); i++)
-				(*out)[offset + i] = block[i] * weight + residual[offset + i];
+			const size_t offset = j * static_cast<size_t>(hidden);
+			const size_t source = j / static_cast<size_t>(streams) * static_cast<size_t>(hidden);
+			for (size_t i = 0; i < static_cast<size_t>(hidden); i++)
+				(*out)[offset + i] = block[source + i] * weight + residual[offset + i];
 		}
 		return hc_tokens(*out, hidden * streams) < 0 ? -1 : 0;
 	}

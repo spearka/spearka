@@ -36,7 +36,8 @@ static int64_t ffn_milliseconds(void)
  * @exception OSError if I/O fails, times out or ends inside a frame.
  */
 
-int FfnProtocol::transfer(int fd, uint8_t *buf, size_t size, bool writing, bool allow_eof)
+int FfnProtocol::transfer(int fd, uint8_t *buf, size_t size, bool writing, bool allow_eof,
+			  bool wait_idle)
 {
 	size_t done = 0;
 	int64_t deadline = ffn_milliseconds() + 30000, remaining;
@@ -52,8 +53,12 @@ int FfnProtocol::transfer(int fd, uint8_t *buf, size_t size, bool writing, bool 
 
 	pfd = {fd, static_cast<short>(writing ? POLLOUT : POLLIN), 0};
 	while (done < size) {
-		remaining = deadline - ffn_milliseconds();
-		if (remaining <= 0)
+		/* Between requests a persistent worker may remain idle while a
+		 * human or an agent tool runs. Bound a partial frame, not the idle. */
+		const bool idle = wait_idle && !writing && !done;
+
+		remaining = idle ? -1 : deadline - ffn_milliseconds();
+		if (!idle && remaining <= 0)
 			return SP_RAISE_INT(&TimeoutError, "SNR frame transfer timed out");
 
 		rc = poll(&pfd, 1, static_cast<int>(remaining));
@@ -71,6 +76,8 @@ int FfnProtocol::transfer(int fd, uint8_t *buf, size_t size, bool writing, bool 
 		if (n <= 0)
 			return SP_RAISE_INT(&OSError, "SNR frame was interrupted or truncated");
 
+		if (idle)
+			deadline = ffn_milliseconds() + 30000;
 		done += static_cast<size_t>(n);
 	}
 

@@ -53,16 +53,19 @@ public:
 	static uint32_t get32(const uint8_t *in);
 
 	/**
-	 * @brief Transfers exactly size bytes, whatever the protocol, within 30 seconds.
+	 * @brief Transfers exactly size bytes, with a 30-second frame deadline.
 	 *
 	 * The descriptor becomes non-blocking.
 	 *
 	 * @param allow_eof  Accept an end of stream before the first byte read.
+	 * @param wait_idle  For a server request header, wait without a deadline for the first byte;
+	 *                   the normal deadline starts then. Partial frames remain bounded.
 	 * @return 1 on success, 0 only on that clean end, -1 with pending error.
 	 * @exception OSError on timeout, truncation or I/O error.
 	 */
 
-	static int transfer(int fd, uint8_t *buf, size_t size, bool writing, bool allow_eof);
+	static int transfer(int fd, uint8_t *buf, size_t size, bool writing, bool allow_eof,
+			    bool wait_idle = false);
 
 	/**
 	 * @brief Reads a bounded header; 0 means clean EOF, 1 means a header.

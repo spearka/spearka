@@ -326,3 +326,96 @@ output tokens/s. Per-request medians were 153.17 and 132.07. Rates use output
 count divided by seconds on both systems. These are server timings and omit
 legacy client overhead. Prompt content, concurrent load and GPU state were
 not matched. This historical comparison cannot isolate the transport cost.
+
+### Compact vectorized prefill, SNBK v11 (2027-01-01)
+
+Candidate built and tested in `build/qualification-20270101-gpu/grouped/prefill-v4`.
+The isolated worker was compiled on REDS; the client used CUDA for block 0
+and the output head. The 1,048,576-position capacity and 40-block checkpoint
+scheme are unchanged.
+
+| Cold prefill | Input tokens | Seconds | Input tokens/s |
+|---|---:|---:|---:|
+| v9 scalar, batch 128 | 8,522 | 173.761 | 49.05 |
+| Vectorized, full return, batch 128 | 8,522 | 65.593 | 129.92 |
+| v11 vectorized, compact return, batch 128 | 8,524 | 43.335 | 196.70 |
+
+The compact run's second request reused 8,448 of 8,522 positions and
+prefilled 74 in 0.424 s. The two full-return and compact vectorized
+paths produced byte-identical generated tokens, text and final FP32
+logits for the corresponding prompt and warm session. This is not a
+claim of equivalence to the scalar path: vectorized arithmetic can
+change logits and generated tokens. A 512-row trial was slower than
+128 rows. Compact return reduced the measured protocol transfer from
+564.4 MB to 284.9 MB over the two-request fixture.
+
+A separate native spearka-chat session executed a real read_file call
+and correctly reported all four constants in the fixture. The first
+coding call prefilled 10,682 positions in 62.875 s and generated
+26 tokens in 0.865 s. After the successful tool call, it reused
+10,624 of 10,865 positions, prefilled only 241 in 1.366 s, generated
+78 tokens in 3.073 s, and completed the turn. The earlier scalar
+fixture used 10,687 positions in 207.218 s and its post-tool prefill
+took 5.686 s; the prompts differ slightly. Prefill and decode times
+are reported separately; this change does not claim a 90 tokens/s
+decode rate.
+
+A separate end-to-end replay of the operator's browser-navigation request
+used the ordinary Docker launcher, the 1M profile, 48 existing conversation
+messages and 11 RAG files. The original history was not changed. Its main
+request evaluated 29,668 prompt tokens in 169.007 s, generated 262 tokens
+in 10.869 s (24.0 decode tokens/s excluding the first selection), and
+the session took 203.97 s in total. The turn finished without a tool call
+but claimed that a page had been opened and repeated historical commit
+information. This is a failed agentic qualification, not a successful
+browser test. The experimental profile must not be promoted on that
+result; browser actions require actual current-turn tool evidence.
+
+### Native Qwen4 tool messages and idle session recovery (2027-01-01)
+
+The previous browser failure was not a missing tool: trace showed both
+browser_list and browser_call offered. The old chat-completion interface
+carried separate native tool declarations, assistant tool calls and tool
+results with IDs, while SNR had flattened these into text. The deployed
+GGUF template differs slightly from the reference Jinja file and supports
+native tool roles and result ordering. The new local v2 request preserves
+those structures and lets the actual GGUF template render them.
+
+The targeted synthetic transcript test against the actual template passed,
+including isolation of control-token spellings in a tool result.
+client_test_snr_backend passed. A real CUDA request with only browser
+tools produced a valid browser_list call (296 input, 15 output tokens).
+The full operator history replay then generated browser_call with
+browser_navigate to the actual repository. Its first main prefill used
+29,827 positions in 172.368 s; 85 output tokens took 3.351 s. The
+browser relay reported success, with a GitLab sign-in redirect. The model
+could not resume because the worker timed out waiting for the next header.
+
+The persistent worker now waits for the first byte of a new request;
+partial frames retain the existing 30-second transfer deadline. A
+separate real 40-block CUDA session with SNBK v11 and 1,048,576 capacity
+held a completed request idle for 40.0002 seconds and then received a
+synthetic browser tool response. The same session reused 310 of 336
+positions, prefilled 26 in 0.495 s and generated a valid second browser
+tool call. This specifically qualifies the previously failing idle
+interval; it does not imply a successful authenticated GitLab visit.
+
+The final full replay with both corrections executed browser_navigate on
+the correct OpenCN-NG repository URL and the actual browser tool returned
+success. The second main model request reused 29,910 of 30,060 positions
+(99.50%), with 150 new positions prefilled in 0.860 s. It generated 67
+tokens in 2.854 s. The overall Docker session was 223.18 s and the turn
+completed normally. The model accurately reported GitLab's sign-in
+redirect and requested that the operator authenticate before showing
+the commit. No historical commit was presented as current evidence.
+Navigation, post-tool model continuation and 40-block persistence are
+qualified by this live run; authenticated access to the repository
+remains dependent on the operator's GitLab browser session.
+
+The new protocol was also checked with independently unavailable CUDA
+devices at the two ends, using the normal Docker launcher. The 40-block
+v11 session with 1M context completed four generated tokens when the
+client selected CPU and REDS selected CUDA, and again when the client
+selected CUDA and REDS selected CPU. Neither test changed the unrelated
+GPU process. The model-free snr_idle_session test passed after a
+31-second delay. The HTML documentation built with warnings as errors.

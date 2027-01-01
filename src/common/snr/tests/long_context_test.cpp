@@ -19,10 +19,47 @@ static void check(bool ok, const char *what)
 	sp_err_clear();
 }
 
+/** @brief Wide frames are negotiated without widening existing protocol versions. */
+static void vector_capacity()
+{
+	constexpr uint32_t v = vector_prefill_version;
+	constexpr uint32_t cap = max_persistent_context;
+	constexpr uint32_t wide = max_vector_batch_rows;
+	check(batch_capacity(v) == 512 && batch_capacity(local_first_version) == 128,
+	      "wide frame is negotiated");
+	check(BlockProtocol::check_mode({v, main_blocks, cap}) == 0, "v11 context");
+	check(BlockProtocol::check_mode({v, main_blocks - 1, cap}) < 0, "v11 needs 40 blocks");
+	Session s({v, main_blocks, cap});
+	check(!s.accept({hello_op, 0, 1, v}), "v11 hello");
+	check(!s.accept({prefill_op, wide * grouped_row_size, 2, v, 1, 0}), "v11 compact batch");
+	Header reply = {prefill_op | response_bit, grouped_row_size, 2, v, 1, 0};
+	uint8_t frame[chain_header_size];
+	Header parsed;
+	BlockProtocol::pack(reply, frame);
+	check(!BlockProtocol::parse(frame, &parsed, v) && parsed.size == grouped_row_size,
+	      "one residual row in compact response");
+	reply.size *= 2;
+	BlockProtocol::pack(reply, frame);
+	check(BlockProtocol::parse(frame, &parsed, v) < 0, "reject excess response rows");
+	check(BlockProtocol::body_size(prefill_op, local_first_version) < 0,
+	      "v9 refuses compact request");
+	check(!s.accept({checkpoint_op, 0, 3, v, 1, wide}), "v11 checkpoint");
+	check(!s.accept({grouped_op, wide * grouped_row_size, 4, v, 1, wide}), "v11 continuation");
+	check(!s.accept({restore_op, 0, 5, v, 1, wide}), "v11 restore");
+	check(!s.accept({prefill_op, wide * grouped_row_size, 6, v, 1, wide}), "v11 resume");
+	check(s.accept({grouped_op, (wide + 1) * grouped_row_size, 7, v, 1, wide * 2}) < 0,
+	      "v11 rejects larger frame");
+	Session old({local_first_version, main_blocks, cap});
+	check(!old.accept({hello_op, 0, 1, local_first_version}), "v9 hello");
+	check(old.accept({grouped_op, wide * grouped_row_size, 2, local_first_version, 1, 0}) < 0,
+	      "v9 rejects v11 frame");
+}
+
 /** @brief Exercise the full address space and invalidate a discarded branch. */
 SP_PROGRAM int main(void)
 {
 	sp_init();
+	vector_capacity();
 	constexpr uint32_t v = local_first_version;
 	constexpr uint32_t cap = max_persistent_context;
 	constexpr uint32_t batch = 128;

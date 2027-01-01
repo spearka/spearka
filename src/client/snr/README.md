@@ -731,7 +731,7 @@ The exact results are those of fixed tokens.
 cmake -S src/client/snr -B build-snr-generate -DCMAKE_BUILD_TYPE=Release \
   -DSNR_TOKENIZER_ROOT=/path/to/compatible/llama.cpp
 cmake --build build-snr-generate --target snr-generate-client snr-generation-test \
-  snr-speculative-test snr-long-context-test snr-block-client snr-token-client
+  snr-speculative-test snr-long-context-test snr-idle-session-test snr-block-client snr-token-client
 ctest --test-dir build-snr-generate \
   -R '^snr_(generation|speculative|long_context|grouped_transport|generate_client|conversation|block_client|check_generation)$' \
   --output-on-failure --no-tests=error
@@ -876,8 +876,14 @@ With `--chat`, for the client and for `snr_ssh.py --mode generate`, the prompt f
   {"role": "user", "content": "Second question"}]}
 ```
 
-- The system message is optional. Then user and assistant alternate, from a user to a user message. A
-  message has exactly these two fields: anything else, such as tool calls, is refused.
+- Version 1 is a legacy text-only diagnostic envelope: an optional system message,
+  then user and assistant alternate from a user to a user message.
+- The harness uses version 2, with `messages` and a separate `tools` array of
+  OpenAI-format function declarations. Native assistant `tool_calls` contain
+  function name, object-valued arguments and call ID; results retain the `tool`
+  role and `tool_call_id`. System and user messages retain their roles. A
+  generation request ends with a user or tool message. The model's own template,
+  not harness-written XML, renders these structures. All remain local.
 - The template is `tokenizer.chat_template` of the client package, which `snr-client-model-export` copies
   from the model. The Jinja engine of the llama.cpp tree runs it. **There is no other template to fall
   back on**: a package without one, or a template that cannot render the conversation, is an error.
@@ -892,7 +898,7 @@ With `--chat`, for the client and for `snr_ssh.py --mode generate`, the prompt f
 
 `snr_conversation` checks the exact tokens of conversations rendered by the
 `Qwen4-35B-A3B.jinja` file of the llama.cpp tree, with a synthetic vocabulary of one token per byte and
-expected values written by hand. It does not compare that file with the template of a real package.
+expected values written by hand. The native tool transcript test also checks the template extracted from the real package during qualification.
 
 ### Self-check of a generation
 

@@ -189,7 +189,7 @@ int SplitEngine::check_model(void) const
 int SplitEngine::create(const ClientOptions &opts)
 {
 	batch = opts.batch;
-	mode = {opts.speculative ? block::speculative_version : opts.packages.local_block ? block::local_first_version : opts.packages.grouped ? block::grouped_checkpoint_version : opts.checkpoints ? (batch > block::max_wide_batch_rows ? block::large_checkpoint_version :
+	mode = {opts.packages.vectorized_prefill && opts.packages.local_block ? block::vector_prefill_version : opts.speculative ? block::speculative_version : opts.packages.local_block ? block::local_first_version : opts.packages.grouped ? block::grouped_checkpoint_version : opts.checkpoints ? (batch > block::max_wide_batch_rows ? block::large_checkpoint_version :
 		(batch > block::max_batch_rows ? block::wide_checkpoint_version : block::checkpoint_version)) :
 		(batch > 1 ? block::batch_version : block::prefix_version),
 		static_cast<uint32_t>(opts.packages.hc.size()),
@@ -400,7 +400,7 @@ int SplitEngine::prefill(const std::vector<int32_t> &tokens, uint32_t position, 
 		residuals.resize(1);
 		if (runner.run(&*client, position, tokens[0], rows[0], &residuals[0]) < 0)
 			return -1;
-	} else if (runner.run_batch(&*client, position, tokens, rows, &residuals) < 0) {
+	} else if (runner.run_batch(&*client, position, tokens, rows, &residuals, nullptr, all) < 0) {
 		return -1;
 	}
 	if (checkpoint_prefill(tokens, position) < 0)
@@ -760,8 +760,8 @@ static int client_options(int argc, char **argv, ClientOptions *opts)
 
 		if (!strcmp(argv[i], "--prefill-batch")) {
 			if (opts->batch != 1 || i + 1 >= argc ||
-			    ffn::FfnProtocol::number(argv[i + 1], 2, block::max_large_batch_rows, &opts->batch) < 0)
-				return SP_RAISE_INT(&ValueError, "--prefill-batch is 2 to 128");
+			    ffn::FfnProtocol::number(argv[i + 1], 2, block::max_vector_batch_rows, &opts->batch) < 0)
+				return SP_RAISE_INT(&ValueError, "--prefill-batch is 2 to 512 (over 128 requires vectorized prefill)");
 			i += 2;
 			continue;
 		}
@@ -788,6 +788,11 @@ static int client_options(int argc, char **argv, ClientOptions *opts)
 
 		if (!strcmp(argv[i], "--speculative")) {
 			opts->speculative = true;
+			i++;
+			continue;
+		}
+		if (!strcmp(argv[i], "--vectorized-prefill")) {
+			opts->packages.vectorized_prefill = true;
 			i++;
 			continue;
 		}
@@ -869,6 +874,11 @@ static int client_options(int argc, char **argv, ClientOptions *opts)
 				    "one --hc-package for each block are required");
 	if (opts->chat && opts->run.parse_special)
 		return SP_RAISE_INT(&ValueError, "--chat and --parse-special are incompatible");
+	if (opts->packages.vectorized_prefill && (!opts->packages.grouped || opts->speculative))
+		return SP_RAISE_INT(&ValueError, "vectorized prefill requires non-speculative grouped mode");
+	if (opts->batch > block::max_large_batch_rows &&
+	    (!opts->packages.vectorized_prefill || !opts->packages.local_block))
+		return SP_RAISE_INT(&ValueError, "prefill batches above 128 require vectorized prefill with local block 0");
 	if (opts->speculative && !opts->packages.local_block)
 		return SP_RAISE_INT(&ValueError, "--speculative needs --local-block");
 	if (opts->packages.local_block && !opts->packages.grouped)
@@ -961,7 +971,7 @@ SP_PROGRAM int main(int argc, char **argv)
 	if (argc == 2 && !strcmp(argv[1], "--help")) {
 		printf("snr-generate-client --stdio --client-package FILE --ple-package FILE "
 		       "--head-package FILE\n    --hc-package FILE (once for each main block, in order)\n"
-		       "    [--chat] [--grouped] [--prefill-batch 2..128] [--worker-backend cpu|cuda|auto]\n"
+		       "    [--chat] [--grouped] [--prefill-batch 2..512] [--vectorized-prefill] [--worker-backend cpu|cuda|auto]\n"
 		       "    [--head-backend cpu|cuda|auto [--head-device N] [--head-memory-limit MIB]] %s\n"
 		       "--chat: the prompt file is a JSON conversation, for the chat template of the model\n"
 		       "--worker-backend: the client stops if the worker runs on another one (default: cpu)\n"

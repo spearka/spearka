@@ -62,6 +62,31 @@ class GroupedTransport(TestCase):
             with self.assertRaises(SystemExit):
                 self.parse()
 
+    def test_vectorized_wide_prefill(self):
+        self.args[self.args.index("--prefill-batch") + 1] = "512"
+        with contextlib.redirect_stderr(io.StringIO()):
+            with self.assertRaises(SystemExit):
+                self.parse("--local-block", self.local)
+            with self.assertRaises(SystemExit):
+                self.parse("--vectorized-prefill")
+        options = self.parse("--local-block", self.local, "--vectorized-prefill")
+        worker, client = [], []
+        with patch.object(snr_ssh, "relay"):
+            snr_ssh.run_session(options, worker, client)
+        self.assertEqual(worker[worker.index("--protocol") + 1], "11")
+        self.assertEqual(client[client.index("--prefill-batch") + 1], "512")
+        self.assertIn("--vectorized-prefill", worker)
+        self.assertIn("--vectorized-prefill", client)
+        self.assertNotIn(self.local, worker)
+        self.args[self.args.index("--prefill-batch") + 1] = "128"
+        worker, client = [], []
+        with patch.object(snr_ssh, "relay"):
+            snr_ssh.run_session(self.parse("--local-block", self.local, "--vectorized-prefill"), worker, client)
+        self.assertEqual(worker[worker.index("--protocol") + 1], "11")
+        self.args[self.args.index("--prefill-batch") + 1] = "513"
+        with contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
+            self.parse("--local-block", self.local, "--vectorized-prefill")
+
     def test_incompatible_requests(self):
         with contextlib.redirect_stderr(io.StringIO()):
             with self.assertRaises(SystemExit):

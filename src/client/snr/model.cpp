@@ -235,6 +235,30 @@ int BlockRunner::run_local(linear::RecurrentStage &mixer, linear::RecurrentState
 	return 0;
 }
 
+/** @brief Evaluate local block 0 in token order with batched device graphs. */
+int BlockRunner::run_local_batch(linear::RecurrentStage &mixer, linear::RecurrentState *state,
+				 moe::Stage &mixture, const std::vector<floats> &initial,
+				 std::vector<floats> *last)
+{
+	floats residual, mixed, inject, result, middle, final;
+	residual.reserve(initial.size() * residual_values);
+	for (const auto &row : initial)
+		residual.insert(residual.end(), row.begin(), row.end());
+	if (attn.pre(residual, &mixed, &inject) < 0 ||
+	    mixer.run(mixed, state, &result) < 0 ||
+	    attn.post(residual, result, inject, &middle) < 0 ||
+	    ffn.pre(middle, &mixed, &inject) < 0 ||
+	    mixture.run_output(mixed, &result) < 0 ||
+	    ffn.post(middle, result, inject, &final) < 0)
+		return -1;
+	if (final.size() != initial.size() * residual_values)
+		return SP_RAISE_INT(&RuntimeError, "invalid local batched residual output");
+	last->resize(initial.size());
+	for (size_t i = 0; i < initial.size(); i++)
+		(*last)[i].assign(final.begin() + i * residual_values, final.begin() + (i + 1) * residual_values);
+	return 0;
+}
+
 int ModelRunner::create(const Packages &packages)
 {
 	uint32_t layer;
@@ -249,6 +273,7 @@ int ModelRunner::create(const Packages &packages)
 		return SP_RAISE_INT(&ValueError, "grouped SNR needs all 40 blocks");
 	local_count = packages.grouped ? 1 : count;
 	local_path = packages.local_block;
+	vectorized_prefill = packages.vectorized_prefill;
 	for (layer = 0; layer < local_count; layer++)
 		if (blocks[layer].create(packages.hc[layer], layer) < 0)
 			return -1;
@@ -426,15 +451,16 @@ int ModelRunner::run(BlockClient *client, uint32_t position, int32_t token, cons
 }
 
 int ModelRunner::run_batch(BlockClient *client, uint32_t position, const std::vector<int32_t> &tokens,
-			   const std::vector<floats> &rows, std::vector<floats> *residuals, TrialState *trial)
+			   const std::vector<floats> &rows, std::vector<floats> *residuals, TrialState *trial, bool all)
 {
 	const size_t n = rows.size();
+	const bool compact = client->compact_prefill() && !all && !trial;
 	ple::SequenceState advanced = history;
 	std::vector<floats> current(n), next;
 	double start = now_ms();
 	double mark = start;
 
-	if ((trial && (!local_path || n < 2 || n > max_trial_rows)) || !n || n > max_large_batch_rows || tokens.size() != n || position >= max_persistent_context ||
+	if ((trial && (!local_path || n < 2 || n > max_trial_rows)) || !n || n > max_vector_batch_rows || tokens.size() != n || position >= max_persistent_context ||
 	    n > max_persistent_context - position)
 		return SP_RAISE_INT(&ValueError, "invalid SNR prefill batch");
 
@@ -447,7 +473,18 @@ int ModelRunner::run_batch(BlockClient *client, uint32_t position, const std::ve
 		if (layer == ple_layer) {
 			mark = now_ms();
 			next.assign(n, {});
-			for (size_t i = 0; i < n; i++) {
+			if (vectorized_prefill && hc_backend && !trial) {
+				floats residual, result;
+				residual.reserve(n * residual_values);
+				for (const auto &row : current)
+					residual.insert(residual.end(), row.begin(), row.end());
+				if (memory.run(tokens, position, residual, &advanced, &result) < 0)
+					return -1;
+				if (result.size() != n * residual_values)
+					return SP_RAISE_INT(&RuntimeError, "invalid batched PLE output");
+				for (size_t i = 0; i < n; i++)
+					next[i].assign(result.begin() + i * residual_values, result.begin() + (i + 1) * residual_values);
+			} else for (size_t i = 0; i < n; i++) {
 				if (memory.run({tokens[i]}, position + static_cast<uint32_t>(i),
 					       current[i], &advanced, &next[i]) < 0)
 					return -1;
@@ -458,12 +495,15 @@ int ModelRunner::run_batch(BlockClient *client, uint32_t position, const std::ve
 			batch_lap(&batch_ple_ms, &mark);
 		}
 		if (layer == ple_layer && client->grouped_mode()) {
-			if (client->exchange_rows(trial ? trial_op : grouped_op, layer, position, current, &next) < 0)
+			if (client->exchange_rows(trial ? trial_op : compact ? prefill_op : grouped_op, layer, position, current, &next) < 0)
 				return -1;
 			current.swap(next);
 			break;
 		}
-		if (!layer && local_path) {
+		if (!layer && local_path && vectorized_prefill && hc_backend && !trial) {
+			if (blocks[0].run_local_batch(local_mixer, &local_state, local_mixture, current, &next) < 0)
+				return -1;
+		} else if (!layer && local_path) {
 			next.assign(n, {});
 			for (size_t i = 0; i < n; i++) {
 				if (blocks[0].run_local(local_mixer, &local_state, local_mixture, current[i], &next[i]) < 0)
@@ -476,8 +516,8 @@ int ModelRunner::run_batch(BlockClient *client, uint32_t position, const std::ve
 		current.swap(next);
 	}
 
-	for (const floats &row : current)
-		if (row.size() != residual_values)
+	for (size_t i = 0; i < current.size(); i++)
+		if (current[i].size() != (compact && i + 1 < current.size() ? 0 : residual_values))
 			return SP_RAISE_INT(&ValueError, "unexpected residual size");
 
 	history = std::move(advanced);

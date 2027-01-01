@@ -86,6 +86,10 @@ export SPEARKA_STATE_DIR="${XDG_STATE_HOME:-$HOME/.local/state}/spearka"
 #export SPEARKA_SNR_TIMEOUT=86400
 #export SPEARKA_SNR_PREFILL_BATCH=8
 #export SPEARKA_SNR_CHECKPOINTS=1
+# Experimental vectorized grouped prefill; v11 with local block 0.
+# Both peers must support it. Different rounding may change generated tokens.
+# 128 rows recommended for v11 on the qualification hardware.
+#export SPEARKA_SNR_VECTORIZED_PREFILL=1
 # With cuda or auto, the device of each one (default 0), and MiB on the local one.
 #export SPEARKA_SNR_DEVICE=0
 #export SPEARKA_SNR_HEAD_DEVICE=0
