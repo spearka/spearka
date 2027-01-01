@@ -124,7 +124,7 @@ is still missing:
    $ scripts/bootstrap-buildhost.sh --index-from DIR --projects FILE
 
 The default builds the programs, which is enough to stage an existing
-index; ``--full`` also builds ``llama-server`` and fetches the embedding
+index; ``--full`` also builds the native SNR and embedding programs and fetches the embedding
 models, which building an index needs.  It embeds nothing: ``--index-from``
 copies an index (another host's), and ``--projects`` a registry; otherwise
 ``spearka-chat corpus add --autoindex`` builds both.  ``--force``
@@ -428,7 +428,7 @@ What is baked, and what is not
    * - harness (``/opt/spearka/bin``)
      - image
      - built in the image from the checkout, reproducible
-   * - embedder: ``llama-server`` (CPU build) and the GGUF model
+   * - embedder: ``spearka-embed-native`` (CPU build) and the GGUF model
        ``BAAI/bge-m3``
      - image, 1.2 GB
      - fetching them on first run is a surprise on a machine that may have no
@@ -477,7 +477,7 @@ Two build contexts
 ``repo`` (named) → the repository root
    The sources the build stage compiles (``CMakeLists.txt``, ``cmake/`` and
    ``src/``), the pinned ``manifest.json`` and
-   scripts the ``llama-server`` and embedding-model stages use, ``corpora/``,
+   scripts the SNR and embedding-model stages use, ``corpora/``,
    ``docker/entrypoint.sh`` and the generated ``docker/projects.docker.json``
    are taken from it.  A named context is
    fetched lazily — BuildKit transfers only the paths actually ``COPY``-ed — so
@@ -897,7 +897,7 @@ time someone looks at the image size.
 
 What it would save, measured on a development workstation when the embedder
 still ran in-process on PyTorch (the Python implementation; the GGUF models
-``llama-server`` now serves are about 1.2 GB, which changes the sizes below but
+the native embedding endpoint now serves are about 1.2 GB, which changes the sizes below but
 not the reasons):
 
 .. list-table::

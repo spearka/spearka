@@ -1089,57 +1089,16 @@ host_session_status() {
     fi
 }
 
-# Read-only diagnostic: the window the model server actually serves, next to
-# the model's trained length, which is a training limit and not what the
-# server has allocated. SPEARKA (src/client/cli/model_io.cpp) is the only reader of
-# these values for real work; this line is visibility only, never a setting:
-# it sets nothing, starts nothing, and cannot make status fail.
-
+# Read-only diagnostic: the configured native SNR context, not a model-server
+# HTTP probe. The actual worker validates it when inference starts.
 context_status() {
-    local api root props models served trained out
-
-    api="${SPEARKA_API_BASE:-http://127.0.0.1:8080/v1}"
-    api="${api%/}"
-    root="${api%/v1}"
-
-    # Short timeouts, two requests at most: the diagnostic stays out of the
-    # way of a status the operator is waiting on.
-    props="$(curl -fsS --max-time 3 "$root/props" 2>/dev/null || true)"
-    models="$(curl -fsS --max-time 3 "$api/models" 2>/dev/null || true)"
-
-    if ! command -v jq >/dev/null 2>&1; then
-        echo "  inference context ${RED}unavailable${OFF}  ${DIM}no jq to read the answers${OFF}"
-        return 0
-    fi
-
-    # Only a whole number counts: a missing, null or malformed field is no
-    # served window.
-    served="$(printf '%s' "$props" | jq -r '
-        (.default_generation_settings // {}).n_ctx
-        | select(type == "number" and . == floor)' 2>/dev/null || true)"
-
-    # n_ctx_train is the model's trained length: a ceiling the weights carry,
-    # not the window the server serves. Never read as served context.
-    trained="$(printf '%s' "$models" | jq -r '
-        def whole: select(type == "number" and . == floor);
-        [(.data // [])[] | objects
-         | (.n_ctx_train | whole) // ((.meta // {}).n_ctx_train | whole)]
-        | first // empty' 2>/dev/null || true)"
-
-    if [ -n "$served" ]; then
-        out="  inference context ${GREEN}${served}${OFF} tokens served"
-        if [ -n "$trained" ]; then
-            out="$out; model training limit ${trained} tokens ${DIM}(not allocated)${OFF}"
-        fi
-        echo "$out"
-    elif [ -n "$trained" ]; then
-        echo "  inference context ${RED}unavailable${OFF}  ${DIM}server reported no served window; training limit ${trained} is not allocated${OFF}"
-    elif [ -z "$props" ]; then
-        echo "  inference context ${RED}unavailable${OFF}  ${DIM}model server at $root not answering${OFF}"
+    local context="${SPEARKA_SNR_CONTEXT:-}" limit=4096
+    [ -z "${SPEARKA_SNR_PREFILL_BATCH:-}" ] || limit=8192
+    if [[ "$context" =~ ^[1-9][0-9]{0,3}$ ]] && [ "$context" -le "$limit" ]; then
+        echo "  SNR context ${GREEN}${context}${OFF} tokens configured ${DIM}(worker validates at session start)${OFF}"
     else
-        echo "  inference context ${RED}unavailable${OFF}  ${DIM}$root/props reported no default_generation_settings.n_ctx${OFF}"
+        echo "  SNR context ${RED}unavailable${OFF}  ${DIM}set SPEARKA_SNR_CONTEXT (1..$limit)${OFF}"
     fi
-
     return 0
 }
 

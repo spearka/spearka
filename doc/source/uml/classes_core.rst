@@ -302,7 +302,7 @@ managed service or by another workload; the training hand-off
 .. _uml_classes_core_models_readiness:
 
 ModelInference: remote readiness
--------------------------------
+--------------------------------
 
 .. raw:: html
 

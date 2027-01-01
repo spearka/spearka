@@ -78,8 +78,8 @@ Top level
    * - ``models/``
      - Model weights, when a model is served locally.  Not tracked.
    * - ``llama.cpp-next/``
-     - The ``llama.cpp`` checkout and build providing ``llama-server``, when
-       built locally.  Not tracked.
+     - An optional numerical dependency checkout; not the SPEARKA inference service.
+       Not tracked.
    * - ``env.sh``
      - ``. ./env.sh`` from the tree's root puts ``scripts/`` on ``PATH``
        (``spearka-configure``, ``spearka-image``).
@@ -115,7 +115,7 @@ test's own ``main()`` takes precedence.
 
 Each block is C++ classes, at least one per block: ``ToolRouter`` and
 ``Host`` in ``harness/``, ``AgentRuntime`` in ``agent/integration/``,
-``ModelBackend`` and its implementations in ``models/``, ``VectorStore`` in
+``ModelInference`` in ``models/``, ``VectorStore`` in
 ``retrieval/``.  What the client and the server both need is a class of
 ``src/common/``, such as ``EmbedProtocol``, the wire format between the
 embedding client and the worker.  :ref:`coding_conventions` says how the
@@ -390,11 +390,9 @@ The server component
    * - Path
      - Content
    * - ``server/inference/``
-     - ``serve.sh`` (runs ``llama-server`` from configuration),
-       ``install-llamacpp.sh``, and the ``spearka-inference`` systemd unit with
-       ``render-unit.sh``.
+     - Migration notes for the retired inference service; SNR is under ``src/server/snr/``.
    * - ``server/config/``
-     - ``server.conf.example`` and ``gpu.conf.example``: what a deployment
+     - ``gpu.conf.example``: what a deployment
        must say.  The real files live under the runtime root, never here.
    * - ``server/embed/``
      - Notes on the embedding worker, whose code is
@@ -407,8 +405,8 @@ The server component
    * - ``server/scripts/``
      - ``fetch-model.sh``, which fetches a GGUF, shards included;
        ``fetch-embed-models.sh`` and ``serve-embed.sh``, which fetch the
-       embedding GGUFs and serve them with ``llama-server``;
-       ``build-llama.sh``.
+       embedding GGUFs and serve them with the native encoder;
+       ``build-snr-dependencies.sh``.
    * - ``server/registry/``
      - ``run-registry.sh``, the private image registry workstations pull
        from.
@@ -553,8 +551,6 @@ alone.
        ``chromadb/``, which is still used when it holds a native store; an
        index written by the former ChromaDB implementation is not read and
        must be rebuilt (:doc:`/using/retrieval`).
-   * - ``llama-server.log``
-     - Log of the local ``llama-server`` that ``spearka-chat --local`` starts.
    * - ``knowledge.sqlite3``
      - Workspace knowledge (``/remember``, ``/knowledge``).
        ``SPEARKA_KNOWLEDGE_DB`` names the file.  A read-only team copy may
@@ -606,9 +602,6 @@ alone.
    * - ``ft0/``
      - The samples of the abstention evaluation
        (``client/eval/abstention/README.md``).
-   * - ``active-backend.conf``
-     - The backend chosen last, marked in the startup picker. It never selects
-       a backend by itself, except the server of ``--provider openai-compatible``.
    * - ``.input_history``
      - The prompt's line-editing history.
 
@@ -663,9 +656,9 @@ image ``/opt/spearka/bin`` likewise follows ``/usr/local/bin``.
    * - ``spearka-chat corpus index``
      - ``bin/spearka-chat``
      - rebuild a build-system corpus with the curated walk
-   * - ``serve.sh``
-     - ``server/inference/serve.sh``
-     - ``llama-server`` alone
+   * - ``snr-block-server``
+     - ``src/server/snr/block_server.cpp``
+     - native SNR block worker, via the local SNR transport
    * - ``spearka-docker``
      - ``scripts/docker/spearka-docker.sh``
      - the assistant in a container, this machine's trees mounted

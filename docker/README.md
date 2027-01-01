@@ -298,17 +298,11 @@ scripts/docker/spearka-docker.sh                               # this machine's 
 scripts/docker/spearka-docker.sh --mount ~/soo/so3/build/tmp/toolchains
 ```
 
-A fully baked image needs nothing mounted; the endpoint is `SPEARKA_API_BASE`, used
-only when the provider is named, since the default one is `snr`:
-
-```sh
-docker run --rm -it \
-  --cap-drop ALL --security-opt no-new-privileges \
-  --memory 16g --memory-swap 16g --pids-limit 4096 \
-  --network host -e SPEARKA_CHAT_PROVIDER=openai-compatible \
-  -e SPEARKA_API_BASE=http://127.0.0.1:8082/v1 \
-  spearka:<version>-public
-```
+A baked image carries its corpus, but native SNR still needs the operator's
+SSH access and local model packages. Configure `SPEARKA_SNR_*` in `local.conf`
+and start it with the `spearka` launcher; it passes the explicit SNR settings
+and maps local package paths into the container. There is no alternate chat
+inference provider or HTTP chat endpoint. RAG uses the native embedding encoder.
 
 `build.sh` is not a convenience wrapper: the image is assembled from several
 named build contexts, and a bare `docker build` fails on the first of them.
@@ -316,8 +310,7 @@ named build contexts, and a bare `docker build` fails on the first of them.
 `spearka-docker.sh` derives its binds from the registry: every registered
 corpus, the repository and the current directory, each at its own absolute
 path (CMake caches and toolchain paths are absolute), plus `--mount DIR` for
-a tree a build needs that is not a corpus. Its other options are `--reds`,
-`--endpoint URL` and `--state DIR`; anything after `--` goes to the harness.
+a tree a build needs that is not a corpus. Use `--state DIR` to choose the state directory; anything after `--` goes to the harness.
 The registry is bound read-write, so `/corpus add` in the container declares
 the tree on this machine.
 

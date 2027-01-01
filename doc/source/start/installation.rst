@@ -26,11 +26,10 @@ Prerequisites
    * - ``jq``, ``pdftotext`` (poppler), ``git``, ``curl``
      - read at run time: ``jq`` by the launch scripts, ``pdftotext`` to read
        PDF documents
-   * - ``llama-server``
-     - the embedding endpoint retrieval and indexing use; the installer
-       builds one when none is found
-   * - An inference endpoint
-     - local, remote or hosted — see :ref:`Model backends <backends>`
+   * - Native embedding encoder
+     - ``spearka-embed-native`` for retrieval and indexing
+   * - SNR client and worker
+     - local tokenizer, embedding and head; remote block worker — see :ref:`Model backends <backends>`
    * - Docker *(container path only)*
      - isolates the commands and bounds their privileges (:ref:`container`)
 
@@ -52,7 +51,7 @@ register a project.
 
 The installer checks the system packages (and installs the missing ones with
 ``apt-get`` when run as root), builds the programs into ``bin/``, finds or
-builds a ``llama-server`` for the embeddings, and fetches the GGUF of the
+builds the native embedding encoder, and fetches the GGUF of the
 active embedder (``BAAI/bge-m3`` by default) into ``~/.cache/spearka/models``
 (``SPEARKA_EMBED_MODELS_DIR``).  It is
 idempotent. Check what the :term:`harness` needs before
@@ -186,7 +185,7 @@ If you have an inference endpoint and only want to use SPEARKA, Docker is enough
    $ cd ~/spearka
    $ scripts/docker/build.sh        # spearka:<version>-public
 
-The build takes a while, mostly for ``llama-server`` and the embedding model.
+The build takes a while, mostly for SNR, the native embedding encoder and the embedding model.
 :ref:`container_run` shows how to run the image, including the security
 options without which the harness refuses to run any command.  Without
 ``--profile`` the build produces the ``public`` image; ``--profile private``

@@ -16,7 +16,7 @@
  * so do the former names "store-default" and "chroma-default".
  *
  * Vectors are computed by an OpenAI-compatible
- * /v1/embeddings endpoint (llama-server --embedding) named by SPEARKA_EMBED_URL,
+ * /v1/embeddings endpoint (native SPEARKA embedding endpoint) named by SPEARKA_EMBED_URL,
  * or, for indexing only, by a worker on another host reached over ssh with
  * the wire format of src/include/common/sp_embed_protocol.h. A configured remote host is
  * the embedder, never a preference to fall back from.

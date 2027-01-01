@@ -33,7 +33,7 @@ The harness composes the system
 text, the rules, the skills, the retrieved passages, the history and the tools
 the mode allows; ModelInference adds nothing, searches nothing and looks nothing up.
 
-- The conversation goes to the local client through a private file. The worker
+- The conversation goes to the local client through a private request pipe. The worker
   receives no text, no token ID and no name: only activations.
 - The local client takes texts only. ``src/client/models/snr_tools.cpp`` therefore
   writes the tools offered at the top of the system text, and the earlier calls
@@ -77,6 +77,13 @@ prompt tokens reused 80; only 11 required prefill. Prefill decreased from
 26,450.3 ms to 3,515.69 ms (7.52x, 86.7 percent less time). This is a native
 runtime measurement, not a full harness end-to-end speedup.
 
+The first two-turn real harness trial (40 blocks, CPU v4) did not establish
+that speedup: its two completed coding-core calls had 4977 and 3023 prompt
+tokens respectively, with zero cached tokens, and its second turn ended in
+a transport error. The native state is exact for an extending prefix; the
+harness also issues independent requests and can recompose context. Partial
+prefix or branch-aware reuse across those requests remains to be qualified.
+
 The text-only chat
 ==================
 
@@ -106,8 +113,8 @@ and no stored conversation, offers no tool, and never runs what the model writes
   closed terminal end the chat, with status 130.
 - Control characters in an answer are replaced before they reach the terminal.
 
-Each turn starts the worker again and decodes the whole conversation, so turns
-are slow and get slower. ``SPEARKA_SNR_CONTEXT`` holds the template, the system
+Compatible append-only turns reuse the worker state. A reset or token-prefix
+divergence starts a fresh sequence. ``SPEARKA_SNR_CONTEXT`` holds the template, the system
 text, the history and the answer: 64 tokens are enough for a trial only.
 
 One raw prompt
@@ -116,7 +123,7 @@ One raw prompt
 .. code-block:: console
 
    $ spearka-chat eval snr-turn --prompt-file prompt.txt --output-text answer.txt
-   SNR turn backend=snr_backend input_tokens=5 output_tokens=12 stop=max_tokens
+   SNR turn backend=snr input_tokens=5 output_tokens=12 stop=max_tokens
 
 The prompt is used as it is, without a chat template. The answer goes to a new
 file of mode 0600. An existing file is never overwritten. The command prints

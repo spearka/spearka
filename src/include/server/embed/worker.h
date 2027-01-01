@@ -9,7 +9,7 @@
  *
  * What this worker decides: where the vectors are computed, and nothing
  * else. They come from the OpenAI-compatible /v1/embeddings endpoint
- * (llama-server --embedding) of this host, named by SPEARKA_EMBED_URL.
+ * (native SPEARKA embedding endpoint) of this host, named by SPEARKA_EMBED_URL.
  *
  *     SPEARKA_EMBED_URL      base URL of the embedding endpoint.
  *     SPEARKA_EMBED_DEVICE   force "cuda" or "cpu". Otherwise cuda when the

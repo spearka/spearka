@@ -55,11 +55,9 @@ format of the standard store — so that is what the numbers are about:
   branch.
 * **PATCH** — bug fixes only, cut *on* an existing ``release/vX.Y`` branch.
 
-The served model is not part of the version: it is chosen per deployment —
-``SPEARKA_SERVER_MODEL`` in the inference host's ``server.conf``
-(:doc:`/model/model_serving`), or ``active-model.conf`` in the
-configuration directory for
-``spearka-chat --local`` — and changes without a release.
+The model weights are not part of the release. Each deployment configures the
+native SNR packages, worker, model shards and context with the
+``SPEARKA_SNR_*`` settings (:doc:`/model/backends`).
 
 Release candidates append ``-rcN``, numbered from 1 for each version, e.g.
 ``v0.3.0-rc1`` then ``v0.3.0-rc2``.
@@ -71,7 +69,7 @@ Every entry point prints the release it belongs to when it starts, on stderr,
 once per invocation — also when it runs another one (``spearka-image`` runs the
 scripts under ``scripts/docker``)::
 
-   [spearka v0.3.0-rc1] spearka-chat --reds --auto
+   [spearka v0.3.0-rc1] spearka-chat --auto
 
 The version comes from ``scripts/spearkaversion.sh``. Its ``SPEARKA_VERSION``
 constant is the version the tree is released as, set by the release commit

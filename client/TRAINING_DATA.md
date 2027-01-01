@@ -152,7 +152,11 @@ does, for a job that owns the GPU lease. The bounded synthetic Axolotl
 preprocess showed 50 ignored labels plus 5 trainable labels, preserving
 one-target masking; `axolotl train` was never executed.
 
-## Controlled inference handoff (FT4D)
+## Controlled inference handoff (FT4D, historical record)
+
+This record predates native SNR. Its externally managed service is not part of
+the native SPEARKA deployment. The current example disables service handoff;
+no unrelated workload may be stopped to acquire the GPU.
 
 Read-only inspection found the assigned-GPU llama-server is a manually
 detached host process launched through the configured inference wrapper,
