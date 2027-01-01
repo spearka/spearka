@@ -35,7 +35,9 @@ Specification-driven Platform for Embedded Agentic Reasoning with Knowledge and 
 
 |
 
-SPEARKA is an engineering agent for specified systems. It keeps apart the agent
+SPEARKA is an engineering agent specialized in **embedded systems development**
+and specified systems, from firmware and device drivers to operating-system
+components. It keeps apart the agent
 that changes code, the :term:`control plane` that confines it, the evidence of what it
 did, the normative reasoning about a bound standard, and the compliance
 evidence that judges a change — and computes its verdicts from that evidence on

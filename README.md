@@ -4,8 +4,10 @@
 
 **📖 Full documentation: <https://spearka.org/doc/>**
 
-HEIG-VD/REDS. SPEARKA is an engineering agent for **specified systems** — code
-that has to do what a standard, a specification or a datasheet requires.
+HEIG-VD/REDS. SPEARKA is an engineering agent specialized in **embedded
+systems development**, particularly specified systems — firmware, device
+drivers, operating-system components and code that must satisfy a standard,
+a specification or a datasheet.
 
 A specified system has two sources of truth: the specification says what is
 *required*, the code says what it *does*. A general coding agent merges them,
@@ -22,8 +24,9 @@ judges the change:
 | compliance evidence | deterministic source predicates and project-bound conformance checks — never a model's opinion |
 | final verdicts | computed from that evidence on the **final** source state |
 
-Everything runs on your own machine. Nothing leaves it unless a command is
-explicitly granted network access.
+SPEARKA keeps the project, text context, tools and RAG on your own machine.
+Native SNR sends only numerical activations and protocol metadata to its
+configured compute worker over SSH; it does not send the prompt or token IDs.
 
 ## How a request runs
 

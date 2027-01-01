@@ -18,9 +18,11 @@ What SPEARKA is
    decides what is shown.
 
 **SPEARKA — Specification-driven Platform for Embedded Agentic Reasoning with Knowledge and Adaptation** — is
-a platform for engineering work where an agent must reason from an
-authoritative technical source, inspect an implementation, change it under
-control, and keep the evidence for every conclusion it reports.
+a platform specializing in **embedded systems development**: firmware,
+device drivers, board support, real-time and operating-system software.
+It targets engineering work where an agent must reason from an authoritative
+technical source, inspect an implementation, change it under control, and keep
+the evidence for every conclusion it reports.
 
 It is not a retrieval front-end, not a general coding assistant, and not tied
 to one standard. Its design rests on keeping six things apart that a single
