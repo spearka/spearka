@@ -282,3 +282,47 @@ Three checks cover different properties of the extended window.
 
 Evidence is under `build/qualification-20270101-gpu/grouped/ctx` in
 `long`, `reuse` and `boundary.log`. Local qualification files remain outside Git.
+
+### Native spearka-chat with read_file (2027-01-01, develop 31da2ee3)
+
+The live read-only harness used the v9 profile above and the default tool
+round limit. A real C++ excerpt and a local header with four constants
+exercised the rolling checkpoint. After a separate 714-token classifier
+call, the first coding call used 10,687 prompt tokens (207.218 s) and
+generated a 26-token read_file request (0.876 s). The trace confirms a
+successful read of window.h. The answer returned all four correct values
+and the turn completed.
+
+A fresh SNR process received the exact same local post-tool frame, including
+the tool output. This control did not execute the tool a second time.
+Both paths produced identical prompt and output token files, text and
+993,280 bytes of final FP32 logits.
+
+| After read_file | Reused | New | Prefill incl. restore | Output | Decode | Output/s | Output/s incl. prefill |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| Live session | 10,624 | 246 | 5.686 s | 88 | 3.074 s | 28.62 | 10.05 |
+| Empty cache | 0 | 10,870 | 238.181 s | 88 | 3.852 s | 22.84 | 0.36 |
+
+The 97.74% prefix hit gave a 41.89x prefill speedup and a 27.63x speedup
+including generation. Timings exclude process startup. The live model call
+took 8.807 s on the harness trace. The full session took 243.01 s including
+the classifier and initial coding call. Evidence is in ctx/chat-normal,
+including turns.jsonl, trace.jsonl, control/warm-3 and control/requests/request-1.
+
+A separate three-round limit experiment in ctx/chat performed two searches
+and a successful read_file. Reaching the limit removed the tool definitions
+from the start of the system message. Zero of 27,060 tokens were reusable.
+That run ended with round_budget_exhausted and is excluded from the speedup.
+
+### Historical REDS comparison
+
+The retired SPEAR serve.log contains two Qwen4-35B-A3B Q8_0 runs with three
+slots of 1,048,576 positions. Filter completed untruncated requests to 8,192
+through 12,288 prompt positions (release token count minus generated count
+plus one), 128 through 512 new input tokens and 64 through 128 output tokens.
+Across 28 distinct requests, 2,603 output tokens took 24.233 s of generation
+and 26.977 s including prefill. The resulting rates are 107.41 and 96.49
+output tokens/s. Per-request medians were 153.17 and 132.07. Rates use output
+count divided by seconds on both systems. These are server timings and omit
+legacy client overhead. Prompt content, concurrent load and GPU state were
+not matched. This historical comparison cannot isolate the transport cost.
