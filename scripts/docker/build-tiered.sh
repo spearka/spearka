@@ -241,10 +241,14 @@ build_harness() {
 lay_code() {
     local root=/opt/spearka
 
-    # A content image of before 0.7 keeps its tree under /opt/spear.
+    # Former content keeps its tree under /opt/spear even after a code
+    # overlay has introduced SPEARKA_ROOT and the /opt/spearka alias.
 
-    if docker image inspect -f '{{range .Config.Env}}{{println .}}{{end}}' "$1" | grep -qx 'SPEAR_ROOT=/opt/spear' &&
-            ! docker image inspect -f '{{range .Config.Env}}{{println .}}{{end}}' "$1" | grep -q '^SPEARKA_ROOT='; then
+    local image_env
+    image_env="$(docker image inspect -f '{{range .Config.Env}}{{println .}}{{end}}' "$1")"
+    if grep -qx 'SPEARKA_ROOT=/opt/spear' <<< "$image_env" ||
+            { grep -qx 'SPEAR_ROOT=/opt/spear' <<< "$image_env" &&
+              ! grep -q '^SPEARKA_ROOT=' <<< "$image_env"; }; then
         root=/opt/spear
     fi
     echo "== laying $CODE on $1 -> $2 =="
