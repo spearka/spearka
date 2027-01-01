@@ -93,6 +93,7 @@ static int run_turn(const char *prompt_path, const char *output_path)
 	conversation = Vec::create();
 	conversation->push(ConversationMessage::of("user", NULL, TextBlock::create(prompt), NULL));
 	turn = backend->complete("", conversation, NULL, false, NULL, NULL);
+	backend->close_session();
 
 	if (!turn)
 		return -1;

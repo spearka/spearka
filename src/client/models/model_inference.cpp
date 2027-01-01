@@ -742,8 +742,22 @@ static int generate_in(ModelInference *model, const struct snr_request *request,
 		if (Popen::poll(model->session_process)) {
 			if (sp_fs_exists(reset))
 				return 1;
-			result->error = sp_fmt("SNR session ended before completion (status %d)",
-					       model->session_process->get_returncode());
+			int status = model->session_process->get_returncode();
+			const char *log = sp_fs_read_text(sp_path_join(model->session_directory,
+								      "transport.log", NULL));
+			const char *detail = NULL;
+			if (log) {
+				Strv *lines = sp_split(log, "\n");
+				for (size_t i = 0; lines && i < lines->len; i++) {
+					if (sp_startswith(lines->items[i], "SNR:")) {
+						detail = lines->items[i];
+						break;
+					}
+				}
+			}
+			sp_err_clear();
+			result->error = sp_fmt("SNR session ended without a valid report (status %d)%s%s",
+					       status, detail ? ": " : "", detail ? detail : "");
 			return 0;
 		}
 		SP_PROPAGATE(-1);

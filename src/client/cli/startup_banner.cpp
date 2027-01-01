@@ -53,19 +53,10 @@ const char startup_banner_help_text[] =
 	"                         permissions, audit and undo.\n"
 	"\n"
 	"MODEL\n"
-	"  --provider NAME        snr (default), the native runtime, configured by the\n"
-	"                         SPEARKA_SNR_* variables; openai-compatible, an\n"
-	"                         inference server; or anthropic. Nothing replaces a\n"
-	"                         provider that cannot run.\n"
-	"  --model NAME           model id. Anthropic default: claude-sonnet-5.\n"
-	"  --local                use the local llama-server, for compatibility.\n"
-	"  --remote, --pod        use the GPU pod's vLLM over an SSH tunnel.\n"
-	"  --reds                 use the REDS server (RTX PRO 6000) over an SSH tunnel;\n"
-	"                         REDS_HOST/REDS_PORT/REDS_MODEL in local.conf. The\n"
-	"                         launcher only opens the tunnel — start the server\n"
-	"                         there yourself.\n"
-	"  --pod-host H, --pod-port P\n"
-	"                         point at a pod without editing local.conf.\n"
+	"  SPEARKA_SNR_*         the native SNR runtime's configuration: worker,\n"
+	"                         packages, context and limits. It is the only\n"
+	"                         inference mechanism; a configuration that cannot\n"
+	"                         run is an error, nothing replaces it.\n"
 	"\n"
 	"CORPUS  (what the assistant reads about — distinct from where tools run)\n"
 	"  --corpus NAME          force a registered corpus. Aliases: --project,\n"
@@ -102,20 +93,13 @@ const char startup_banner_help_text[] =
 	"                         needs more rounds than were recorded simply ends.\n"
 	"  --help, -h             this text.\n"
 	"\n"
-	"Without a backend flag, an interactive launch lists snr / local / remote /\n"
-	"reds / anthropic and preselects snr; the one used last is marked. A flag or\n"
-	"SPEARKA_CHAT_PROVIDER skips the picker, and off a terminal snr is used.\n"
-	"\n"
 	"Tools always run in the current directory, whatever the corpus. To work on\n"
 	"another tree, cd into it first — no flag relocates the workspace.\n"
 	"\n"
 	"ENVIRONMENT  (machine-wide defaults; local.conf in the configuration directory)\n"
-	"  ANTHROPIC_API_KEY   Anthropic credential; an `ant auth login` session is\n"
-	"                      used when it is unset.\n"
-	"  SPEARKA_CHAT_PROVIDER provider when no flag names one; SPEARKA_CHAT_MODEL is\n"
-	"                      its model.\n"
-	"  SPEARKA_API_BASE      OpenAI-compatible endpoint (default 127.0.0.1:8080/v1);\n"
-	"                      needs the openai-compatible provider to be named.\n"
+	"  SPEARKA_SNR_CONTEXT    The worker's context window, in tokens; the session\n"
+	"                         plans against it. See the SNR backend docs for the\n"
+	"                         rest of the SPEARKA_SNR_* variables.\n"
 	"  SPEARKA_MODEL         GGUF path served by spearka-server, overriding\n"
 	"                      active-model.conf. SPEARKA_LORA likewise for the adapter.\n"
 	;
@@ -223,42 +207,14 @@ void startup_banner_print_help(void)
 }
 
 /**
- * @brief Names the backend the banner reports: never blank, never ambiguous.
+ * @brief Names the backend the banner reports: the native SNR runtime.
  *
- * @param provider  The model provider; "anthropic" names the Anthropic API,
- *                  "snr" the native runtime.
- * @param api_base  Endpoint of an OpenAI-compatible backend.
- * @return "anthropic API" or "native runtime"; else SPEARKA_BACKEND_LABEL when
- *         the launcher set it; else a name derived from the port of the endpoint.
+ * @return "native runtime".
  */
 
-const char *startup_banner_backend_label(const char *provider, const char *api_base)
+const char *startup_banner_backend_label(void)
 {
-	const char *label;
-
-	if (sp_streq(provider, "anthropic"))
-		return "anthropic API";
-
-	if (sp_streq(provider, "snr"))
-		return "native runtime";
-
-	/*
-	 * The launcher knows which host it tunnelled to; a port number does
-	 * not.
-	 */
-
-	label = sp_strip(sp_env_get("SPEARKA_BACKEND_LABEL", ""));
-
-	if (!sp_empty(label))
-		return label;
-
-	if (sp_contains(api_base, "8081"))
-		return "remote/pod vLLM";
-
-	if (sp_contains(api_base, "8082"))
-		return "reds tunnel";
-
-	return "local llama-server";
+	return "native runtime";
 }
 
 /**

@@ -14,53 +14,80 @@
 #include <client/models/model_inference.h>
 
 /**
- * @brief The last flag of each kind wins; anything else is refused.
+ * @brief SNR is the only inference mechanism; anything else is refused.
  */
 
 static void test_provider_from_argv(void)
 {
 	const char *provider = NULL, *model = NULL;
 
-	SP_EXPECT_INT(model_io_model_provider_from_argv(
-			      Strv::of("--provider", "anthropic", "--model=x", "--model", "y", NULL),
-			      &provider, &model),
-		      1);
-	SP_EXPECT_STR(provider, "anthropic");
-	SP_EXPECT_STR(model, "y");
+	/* No provider flag: the default is "snr", and it is the selection. */
+
 	SP_EXPECT_INT(model_io_model_provider_from_argv(Strv::create(), &provider, &model), 0);
 	SP_EXPECT_STR(provider, "snr");
 	SP_EXPECT(model == NULL);
-	SP_EXPECT_INT(model_io_model_provider_from_argv(Strv::of("--reds", NULL), &provider, &model), 1);
-	SP_EXPECT_STR(provider, "openai-compatible");
+
+	/* The legacy SNR spelling is accepted during launcher migration only. */
+
+	SP_EXPECT_INT(model_io_model_provider_from_argv(Strv::of("--provider", "snr", NULL),
+							&provider, &model),
+		      0);
+	SP_EXPECT_STR(provider, "snr");
+	SP_EXPECT(model == NULL);
+
+	SP_EXPECT_INT(model_io_model_provider_from_argv(Strv::of("--provider=snr", NULL),
+							&provider, &model),
+		      0);
+	SP_EXPECT_STR(provider, "snr");
+	SP_EXPECT(model == NULL);
+
+	/* Any other provider is refused, with the exact message. */
+
 	SP_EXPECT_INT(model_io_model_provider_from_argv(Strv::of("--provider=bad", NULL),
 							&provider, &model),
 		      -1);
 	SP_EXPECT(sp_err_is(&ModelInferenceConfigurationError));
-	SP_EXPECT_STR(sp_err_msg(), "--provider must be openai-compatible, anthropic or snr");
+	SP_EXPECT_STR(sp_err_msg(), "SPEARKA uses native SNR inference; other providers are not supported");
 	sp_err_clear();
-	SP_EXPECT_INT(model_io_model_provider_from_argv(Strv::of("--provider", "snr", NULL),
-							&provider, &model),
-		      1);
-	SP_EXPECT_STR(provider, "snr");
+
+	SP_EXPECT_INT(model_io_model_provider_from_argv(
+			      Strv::of("--provider", "anthropic", NULL), &provider, &model),
+		      -1);
+	SP_EXPECT(sp_err_is(&ModelInferenceConfigurationError));
+	sp_err_clear();
+
+	/* Server and model flags name a provider that no longer exists. */
+
+	SP_EXPECT_INT(model_io_model_provider_from_argv(Strv::of("--model=x", NULL), &provider,
+							&model),
+		      -1);
+	SP_EXPECT(sp_err_is(&ModelInferenceConfigurationError));
+	SP_EXPECT_STR(sp_err_msg(),
+		      "SPEARKA uses native SNR inference; server and model selection are obsolete");
+	sp_err_clear();
+
+	SP_EXPECT_INT(model_io_model_provider_from_argv(Strv::of("--reds", NULL), &provider, &model),
+		      -1);
+	SP_EXPECT(sp_err_is(&ModelInferenceConfigurationError));
+	sp_err_clear();
+
+	SP_EXPECT_INT(model_io_model_provider_from_argv(Strv::of("--local", NULL), &provider, &model),
+		      -1);
+	SP_EXPECT(sp_err_is(&ModelInferenceConfigurationError));
+	sp_err_clear();
 }
 
 /**
- * @brief The environment names the provider when no flag does.
+ * @brief The environment names the provider when no flag does; only "snr" is valid.
  */
 
 static void test_provider_from_environment(void)
 {
 	const char *provider = NULL, *model = NULL;
 
-	if (setenv("SPEARKA_CHAT_PROVIDER", "openai-compatible", 1) != 0
-	    || setenv("SPEARKA_CHAT_MODEL", "m", 1) != 0)
+	if (setenv("SPEARKA_CHAT_PROVIDER", "snr", 1) != 0)
 		return;
-	SP_EXPECT_INT(model_io_model_provider_from_argv(Strv::create(), &provider, &model), 1);
-	SP_EXPECT_STR(provider, "openai-compatible");
-	SP_EXPECT_STR(model, "m");
-	SP_EXPECT_INT(model_io_model_provider_from_argv(Strv::of("--provider=snr", NULL), &provider,
-							&model),
-		      1);
+	SP_EXPECT_INT(model_io_model_provider_from_argv(Strv::create(), &provider, &model), 0);
 	SP_EXPECT_STR(provider, "snr");
 	SP_EXPECT(model == NULL);
 
@@ -71,9 +98,9 @@ static void test_provider_from_environment(void)
 	SP_EXPECT_INT(model_io_model_provider_from_argv(Strv::create(), &provider, &model), -1);
 	sp_err_clear();
 
-	/* The two variables go away again, so the next test starts from the same state. */
+	/* The variable goes away again, so the next test starts from the same state. */
 
-	if (unsetenv("SPEARKA_CHAT_PROVIDER") != 0 || unsetenv("SPEARKA_CHAT_MODEL") != 0)
+	if (unsetenv("SPEARKA_CHAT_PROVIDER") != 0)
 		return;
 }
 
@@ -98,77 +125,32 @@ static void test_sanitize_history(void)
 }
 
 /**
- * @brief Stands in for a server that states no window.
- *
- * @param ctx       Unused.
- * @param api_base  Unused.
- * @param where     Receives the reasons.
- * @return 0.
- */
-
-static int64_t silent_server(void *ctx, const char *api_base, const char **where)
-{
-	*where = "/props: URLError; /v1/models: no window stated";
-
-	return 0;
-}
-
-/**
- * @brief Stands in for a server that states its window on /props.
- *
- * @param ctx       Unused.
- * @param api_base  Unused.
- * @param where     Receives the endpoint.
- * @return 65536.
- */
-
-static int64_t props_server(void *ctx, const char *api_base, const char **where)
-{
-	*where = "/props";
-
-	return 65536;
-}
-
-/**
- * @brief The window's source is reported as it is.
+ * @brief The window is the worker's own, from SPEARKA_SNR_CONTEXT; no server is asked.
  */
 
 static void test_resolve_context_window(void)
 {
-	sp_val *empty = spv_dict();
 	const char *source = NULL;
 
-	SP_EXPECT_INT(model_io_resolve_context_window(
-			      spv_dict_of("SPEARKA_CTX", spv_str(" 1234 "), NULL), "http://x/v1",
-			      NULL, silent_server, NULL, &source),
-		      1234);
-	SP_EXPECT_STR(source, "SPEARKA_CTX");
-	SP_EXPECT_INT(model_io_resolve_context_window(empty, "http://x/v1", "anthropic",
-						      silent_server, NULL, &source),
-		      32768);
-	SP_EXPECT_STR(source, "default: provider not asked");
-	SP_EXPECT_INT(model_io_resolve_context_window(empty, "http://x/v1", NULL, silent_server,
-						      NULL, &source),
-		      32768);
-	SP_EXPECT_STR(source, "default: server did not report a window — "
-			      "/props: URLError; /v1/models: no window stated");
-	SP_EXPECT_INT(model_io_resolve_context_window(empty, "http://x/v1", NULL, props_server,
-						      NULL, &source),
-		      65536);
-	SP_EXPECT_STR(source, "server /props");
-}
+	if (setenv("SPEARKA_SNR_CONTEXT", "4096", 1) != 0)
+		return;
+	SP_EXPECT_INT(model_io_resolve_context_window(&source), 4096);
+	SP_EXPECT_STR(source, "SPEARKA_SNR_CONTEXT");
 
-/**
- * @brief A server that cannot be reached states no window, and says why.
- */
+	/* SPEARKA_CTX cannot widen it. */
 
-static void test_served_context_window(void)
-{
-	const char *where = NULL;
+	if (setenv("SPEARKA_CTX", "1234", 1) != 0)
+		return;
+	SP_EXPECT_INT(model_io_resolve_context_window(&source), 4096);
+	SP_EXPECT_STR(source, "SPEARKA_SNR_CONTEXT");
 
-	SP_EXPECT_INT(model_io_served_context_window("http://127.0.0.1:9/v1", 1, &where), 0);
-	SP_EXPECT_STR(where, "/props: URLError; /v1/models: URLError");
-	SP_EXPECT(!sp_err());
+	/* No valid worker window is a configuration error. */
+
+	if (unsetenv("SPEARKA_SNR_CONTEXT") != 0 || unsetenv("SPEARKA_CTX") != 0)
+		return;
+	SP_EXPECT_INT(model_io_resolve_context_window(&source), 0);
+	SP_EXPECT(sp_err_is(&ModelInferenceConfigurationError));
+	sp_err_clear();
 }
 
 /**
@@ -181,16 +163,16 @@ int main(void)
 {
 	sp_init();
 
-	/* POSIX environment: the two variables go away before the run, so that the
+	/* POSIX environment: the variables go away before the run, so that the
 	 * tests see the machine's environment and not a leftover of a previous one. */
 
-	if (unsetenv("SPEARKA_CHAT_PROVIDER") != 0 || unsetenv("SPEARKA_CHAT_MODEL") != 0)
+	if (unsetenv("SPEARKA_CHAT_PROVIDER") != 0 || unsetenv("SPEARKA_CHAT_MODEL") != 0
+	    || unsetenv("SPEARKA_SNR_CONTEXT") != 0 || unsetenv("SPEARKA_CTX") != 0)
 		return 1;
 	SP_RUN(test_provider_from_argv);
 	SP_RUN(test_provider_from_environment);
 	SP_RUN(test_sanitize_history);
 	SP_RUN(test_resolve_context_window);
-	SP_RUN(test_served_context_window);
 
 	return sp_test_report();
 }

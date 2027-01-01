@@ -6,27 +6,12 @@
 
 #include <client/cli/model_io.h>
 
-#include <stdio.h>
-
 #include <common/sp_fs.h>
-#include <common/sp_http.h>
-#include <common/sp_proc.h>
-#include <common/sp_re.h>
-#include <common/sp_term.h>
 
 #include <client/cli/chat_settings.h>
-#include <client/cli/terminal_ui.h>
-#include <client/cli/tool_routing.h>
 #include <client/completion/verdict.h>
 #include <client/models/model_inference.h>
-#include <client/models/openai_client.h>
 #include <client/state/session_replay.h>
-
-#define C_ACCENT TERMINAL_UI_C_ACCENT
-#define C_DIM TERMINAL_UI_C_DIM
-#define C_OK TERMINAL_UI_C_OK
-#define C_RST TERMINAL_UI_C_RST
-#define C_WARN TERMINAL_UI_C_WARN
 
 static bool ctx_limit_ready;
 static int64_t ctx_limit;
@@ -35,18 +20,21 @@ static const char *tool_guide_file;
 static const char *tool_guide;
 
 /**
- * @brief Reads the provider and the model named on the command line.
+ * @brief Reads the provider named on the command line.
  *
- * A server flag (--local, --remote, --pod, --reds) names "openai-compatible".
- * SPEARKA_CHAT_PROVIDER and SPEARKA_CHAT_MODEL stand for the two flags when
- * no provider is on the command line.
+ * Understands `--provider X` and `--provider=X`; the last occurrence wins and
+ * everything else is ignored. SPEARKA_CHAT_PROVIDER counts when no flag names
+ * a provider. SNR is the only inference mechanism of SPEARKA: `snr` and no
+ * provider at all are the selection; anything else is refused. A server flag
+ * (--local, --remote, --pod, --reds), `--model` and SPEARKA_CHAT_MODEL name a
+ * provider that no longer exists and are refused with them.
  *
  * @param argv      The arguments after the program name.
- * @param provider  Receives the provider name.
- * @param model     Receives the model name, or NULL.
+ * @param provider  Receives "snr".
+ * @param model     Receives NULL.
  * @return 1 when the provider was named, 0 when it is the default, or -1 with
  *         a pending error.
- * @exception ModelInferenceConfigurationError when the provider is unknown.
+ * @exception ModelInferenceConfigurationError when anything but "snr" is asked.
  */
 
 int model_io_model_provider_from_argv(const Strv *argv, const char **provider,
@@ -281,247 +269,26 @@ void model_io_set_ctx_source(const char *source)
 }
 
 /**
- * @brief Fetches one endpoint of the model server and decodes its JSON.
+ * @brief Settles the context window: the worker's, from its environment.
  *
- * @param url      The endpoint.
- * @param timeout  Seconds allowed.
- * @return The decoded answer; NULL with a pending error.
- */
-
-static sp_val *fetch_json(const char *url, double timeout)
-{
-	HttpReq *req = HttpReq::create("GET", url);
-	HttpResp *resp;
-
-	req->connect_timeout = timeout;
-	req->read_timeout = timeout;
-	req->follow_redirects = true;
-	resp = sp_http_request(req);
-
-	if (!resp || sp_http_raise_for_status(resp) < 0)
-		return NULL;
-
-	return sp_json_loads(sp_utf8_replace(resp->body, resp->body_len));
-}
-
-/**
- * @brief Names the pending error of a probe as the failure list reports it.
+ * SNR is the only inference mechanism: the worker allocates the context, so
+ * SPEARKA_CTX cannot widen it and no server is ever asked.
  *
- * A refused status, a connection that could not be made and a read that ran
- * out of time are named as the standard URL opener names them.
- *
- * @return The name.
- */
-
-static const char *failure_name(void)
-{
-	if (sp_err_is(&HTTPStatusError))
-		return "HTTPError";
-
-	if (sp_err_is(&HTTPTimeoutError))
-		return "TimeoutError";
-
-	if (sp_err_is(&HTTPError))
-		return "URLError";
-
-	return sp_err_type()->name;
-}
-
-/**
- * @brief Picks the per-slot window out of a `/props` answer.
- *
- * @param data  The decoded answer.
- * @return default_generation_settings.n_ctx, or NULL; NULL with a pending
- *         error when the answer is not shaped as a dict.
- * @exception AttributeError when the answer or its settings are not dicts.
- */
-
-static sp_val *pick_props(const sp_val *data)
-{
-	const sp_val *settings;
-
-	if (!spv_is_dict(data))
-		return static_cast<sp_val*>(sp_raise(&AttributeError, "object has no attribute 'get'"));
-
-	settings = spv_get(data, "default_generation_settings");
-
-	if (!spv_truthy(settings))
-		return NULL;
-
-	if (!spv_is_dict(settings))
-		return static_cast<sp_val*>(sp_raise(&AttributeError, "object has no attribute 'get'"));
-
-	return (sp_val *)spv_get(settings, "n_ctx");
-}
-
-/**
- * @brief Picks the first stated max_model_len out of a `/v1/models` answer.
- *
- * @param data  The decoded answer.
- * @return The first truthy max_model_len of a dict in "data", or NULL; NULL
- *         with a pending error when the answer is not shaped as expected.
- * @exception AttributeError when the answer is not a dict.
- * @exception TypeError when "data" cannot be iterated.
- */
-
-static sp_val *pick_models(const sp_val *data)
-{
-	const sp_val *items;
-	size_t i;
-
-	if (!spv_is_dict(data))
-		return static_cast<sp_val*>(sp_raise(&AttributeError, "object has no attribute 'get'"));
-
-	items = spv_get(data, "data");
-
-	if (!spv_truthy(items) || spv_is_str(items) || spv_is_dict(items))
-		return NULL;
-
-	if (!spv_is_list(items))
-		return static_cast<sp_val*>(sp_raise(&TypeError, "object is not iterable"));
-
-	for (i = 0; i < spv_len(items); i++) {
-		const sp_val *item = spv_at(items, (int64_t)i);
-
-		if (spv_is_dict(item) && spv_truthy(spv_get(item, "max_model_len")))
-			return (sp_val *)spv_get(item, "max_model_len");
-	}
-
-	return NULL;
-}
-
-/**
- * @brief Asks the model server which context window it serves.
- *
- * The default is a guess, and too small a guess is not harmless: a turn
- * budgeted far below the real window compacts its history for nothing and
- * spends the rest of the turn re-reading what the summaries dropped.
- *
- * @param api_base  The server's base URL.
- * @param timeout   Seconds allowed per request.
- * @param where     Receives the endpoint, or the reasons nothing was stated.
- * @return The window in tokens, or 0 when the server did not state one.
- */
-
-int64_t model_io_served_context_window(const char *api_base, double timeout, const char **where)
-{
-	static const char *const paths[] = { "/props", "/v1/models" };
-	Strv *failures = Strv::create();
-	char *root;
-	size_t i;
-
-	root = Re::sub_p("/v1/?$", 0, "", sp_rstrip_chars(api_base ? api_base : "", "/"), 0);
-
-	if (!root) {
-		*where = sp_fmt("%s: %s", paths[0], sp_err_type()->name);
-		sp_err_clear();
-
-		return 0;
-	}
-
-	for (i = 0; i < 2; i++) {
-		sp_val *data = fetch_json(sp_cat(root, paths[i], NULL), timeout);
-		sp_val *value = NULL;
-
-		if (data || !sp_err())
-			value = i == 0 ? pick_props(data) : pick_models(data);
-
-		if (sp_err()) {
-			if (!sp_err_is(&Exception)) {
-				*where = "";
-
-				return 0;
-			}
-
-			failures->push(sp_fmt("%s: %s", paths[i], failure_name()));
-			sp_err_clear();
-			continue;
-		}
-
-		if (spv_is_int(value) && spv_as_int(value, 0) > 0) {
-			*where = paths[i];
-
-			return spv_as_int(value, 0);
-		}
-
-		failures->push(sp_fmt("%s: no window stated", paths[i]));
-	}
-
-	*where = sp_join("; ", failures);
-
-	return 0;
-}
-
-/**
- * @brief Settles the context window: an explicit SPEARKA_CTX, else the server, else the default.
- *
- * @param env           The environment as a dict of strings; NULL for the process's own.
- * @param api_base      The server's base URL.
- * @param provider      Provider name; NULL for "openai-compatible".
- * @param discover      Asks the server; NULL for model_io_served_context_window().
- * @param discover_ctx  Passed to @p discover.
- * @param source        Receives where the window came from.
+ * @param source  Receives "SPEARKA_SNR_CONTEXT".
  * @return The window in tokens; 0 with a pending error.
- * @exception ValueError when SPEARKA_CTX is set and is not an integer.
- * @exception ModelInferenceConfigurationError when the "snr" provider has no valid context.
+ * @exception ModelInferenceConfigurationError when SPEARKA_SNR_CONTEXT has no valid value.
  */
 
-int64_t model_io_resolve_context_window(const sp_val *env, const char *api_base,
-					const char *provider, model_io_discover_fn discover,
-					void *discover_ctx, const char **source)
+int64_t model_io_resolve_context_window(const char **source)
 {
-	const char *explicit_;
-	const char *where = "";
 	int64_t value;
 
-	/* The worker allocates this context: SPEARKA_CTX cannot widen it. */
+	if (snr_backend_context_from_env(&value) < 0)
+		return 0;
 
-	if (sp_streq(provider ? provider : "", SNR_BACKEND_PROVIDER)) {
-		if (snr_backend_context_from_env(&value) < 0)
-			return 0;
+	*source = "SPEARKA_SNR_CONTEXT";
 
-		*source = "SPEARKA_SNR_CONTEXT";
-
-		return value;
-	}
-
-	if (env)
-		explicit_ = spv_str_or(spv_get(env, "SPEARKA_CTX"), "");
-	else
-		explicit_ = sp_env_get("SPEARKA_CTX", "");
-
-	explicit_ = sp_strip(explicit_ ? explicit_ : "");
-
-	if (!sp_empty(explicit_)) {
-		value = sp_to_int(explicit_);
-		SP_PROPAGATE(0);
-		*source = "SPEARKA_CTX";
-
-		return value;
-	}
-
-	if (sp_streq(provider ? provider : "openai-compatible", "anthropic")) {
-		*source = "default: provider not asked";
-
-		return MODEL_IO_DEFAULT_CTX;
-	}
-
-	if (discover)
-		value = discover(discover_ctx, api_base, &where);
-	else
-		value = model_io_served_context_window(api_base, 5, &where);
-
-	SP_PROPAGATE(0);
-
-	if (value) {
-		*source = sp_fmt("server %s", where);
-
-		return value;
-	}
-
-	*source = sp_fmt(MODEL_IO_CTX_UNREPORTED " — %s", where);
-
-	return MODEL_IO_DEFAULT_CTX;
+	return value;
 }
 
 /**

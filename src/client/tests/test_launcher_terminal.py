@@ -134,7 +134,7 @@ class Fixture(unittest.TestCase):
             "FAKE": str(self.top),
             "SPEARKA_IMAGE": "spearka:t",
             "SPEARKA_SOURCE": "none",
-            "SPEARKA_API_BASE": "http://127.0.0.1:9/v1",
+            "SPEARKA_SNR_HOST": "operator@worker.example",
         }
         self.lock = None
 
@@ -252,10 +252,10 @@ class LauncherTest(Fixture):
         self.assertEqual(terminal.end(), 7, terminal.output)
         self.assertEqual(self.count(), 3)
 
-        command = ["spearka-chat", "--provider", "openai-compatible", "--ask", "--session", "a b"]
+        command = ["spearka-chat", "--ask", "--session", "a b"]
         self.assert_joined(self.call(2), 2, command)
         self.assert_joined(self.call(3), 3, command)
-        self.assertIn("SPEARKA_API_BASE=http://127.0.0.1:9/v1", self.call(2))
+        self.assertIn("SPEARKA_SNR_HOST=operator@worker.example", self.call(2))
         self.assertIn("SPEARKA_LAUNCH_ROOT=%s" % self.work, self.call(2))
         self.assert_clean()
 

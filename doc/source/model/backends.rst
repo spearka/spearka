@@ -286,7 +286,7 @@ test of the backend:
 .. code-block:: console
 
    $ ctest --test-dir build \
-       -R '^(client_test_(snr_backend|model_io|backend_select)|shell_snr_launcher)$' \
+       -R '^(client_test_(snr_backend|model_io)|shell_snr_launcher)$' \
        --output-on-failure --no-tests=error
 
 What is not supported

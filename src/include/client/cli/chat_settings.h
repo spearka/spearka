@@ -141,14 +141,6 @@ const char *chat_settings_app_dir(void);
 const char *chat_settings_root_dir(void);
 
 /**
- * @brief Gives the endpoint the model is reached at.
- *
- * @return SPEARKA_API_BASE when set, else "http://127.0.0.1:8080/v1".
- */
-
-const char *chat_settings_llama_server_url(void);
-
-/**
  * @brief Gives the directory of the retrieval index the session writes.
  *
  * @return SPEARKA_DB_PATH when set, else vector-store under the state

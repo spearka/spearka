@@ -309,11 +309,8 @@ ConversationMessage *ConversationMessage::of(const char *role, const char *autho
 /**
  * @brief Reads an attribute of the backend by name, absent ones as None.
  *
- * The two backends of this module answer "model" (str), "max_tokens" (int),
- * "thinking_label" (str) and "client" (a pointer value tagged "openai_client"
- * or "anthropic_client"); the OpenAI-compatible one also "temperature"
- * (float), "streams_cancellably" (true) and "thinking" (a pointer value
- * tagged "thinking_policy"). Other backends document their own.
+ * The native backend answers "model" (str), "max_tokens" (int) and
+ * "streams_cancellably" (true). Other backends document their own.
  *
  * @param self  The backend; NULL reads as a backend without attributes.
  * @param name  The attribute name.

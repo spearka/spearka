@@ -28,7 +28,6 @@
  */
 
 static const struct chat_settings_env_option env_options[] = {
-	{ "--api-base", "SPEARKA_API_BASE", "OpenAI-compatible endpoint URL" },
 	{ "--ctx", "SPEARKA_CTX",
 	  "context window in tokens (default: asked of the server, else 32768)" },
 	{ "--max-tokens", "SPEARKA_MAX_TOKENS", "cap on one reply" },
@@ -76,7 +75,6 @@ static int settled;
 
 static const char *app_dir;
 static const char *root_dir;
-static const char *llama_server_url;
 static const char *test_state;
 static const char *db_path;
 static const char *state_dir;
@@ -162,7 +160,6 @@ static void settle(void)
 
 	app_dir = sp_app_dir();
 	root_dir = sp_path_dirname(app_dir);
-	llama_server_url = sp_env_get("SPEARKA_API_BASE", "http://127.0.0.1:8080/v1");
 
 	/*
 	 * A test run that names no index or state gets a temporary one: the
@@ -401,19 +398,6 @@ const char *chat_settings_root_dir(void)
 	settle();
 
 	return root_dir;
-}
-
-/**
- * @brief Gives the endpoint the model is reached at.
- *
- * @return SPEARKA_API_BASE when set, else "http://127.0.0.1:8080/v1".
- */
-
-const char *chat_settings_llama_server_url(void)
-{
-	settle();
-
-	return llama_server_url;
 }
 
 /**

@@ -949,6 +949,12 @@ const char *RecordingBackend::discover_model_name()
  *            backend's own errors are propagated.
  */
 
+void RecordingBackend::close_session()
+{
+	if (inner)
+		inner->close_session();
+}
+
 RawTurn *RecordingBackend::complete_messages(const sp_val *messages, const sp_val *tools,
 					     int64_t max_tokens, void (*on_token)(void *ctx),
 					     void *on_token_ctx, bool (*stop)(void *ctx),

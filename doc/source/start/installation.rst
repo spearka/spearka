@@ -125,7 +125,7 @@ serve``.  ``spearka-chat --help`` lists the groups after the chat's options,
    * - ``claude``
      - ``context``, ``export``.
    * - ``setup``
-     - ``machine-config``, ``backend-select``, ``bake-state``,
+     - ``machine-config``, ``bake-state``,
        ``consolidate``.
    * - ``acceptance-child``
      - A single command: runs a task's acceptance tests, started by the

@@ -222,6 +222,9 @@ sp_val *session_replay_conditions_from_env(const Map *environment);
 class RecordingBackend : public ModelInference {
 public:
 	ModelInference *inner;   /**< The live backend. */
+
+	/** @brief Reap the live inference transport when the recording session ends. */
+	void close_session() override;
 	const char *path;              /**< The recording. */
 	sp_val *expected;              /**< A list; kept empty. */
 	sp_val *divergences;           /**< A list; kept empty. */

@@ -1207,12 +1207,12 @@ terminal_kept() {
         *) return 1 ;;
     esac
 
-    # Backend selection injects these options before the original command.
+    # Backend selection injected these options before the original command.
     # They must be kept when resuming a chat, but must not turn a one-shot
     # command (for example corpus list) into a resumable terminal.
     while [ $# -gt 0 ]; do
         case "$1" in
-            --provider|--model) [ $# -ge 2 ] || return 1; shift 2 ;;
+            --provider|--model|--local|--remote|--reds|--pod) [ $# -ge 2 ] || return 1; shift 2 ;;
             *) break ;;
         esac
     done
@@ -1444,7 +1444,7 @@ ENTRY=()
 if [ "$EDITOR_MODE" = attach ] || [ "$EDITOR_MODE" = chat ]; then
     [ "$EDITOR_MODE" != chat ] || EDITOR_CMD=(spearka-chat --events "${EDITOR_CMD[@]}")
     [ ${#EDITOR_CMD[@]} -gt 0 ] || EDITOR_CMD=(spearka-shell)
-    [ "${EDITOR_CMD[0]}" = claude ] || backend || echo "spearka: no model for spearka-chat ($WHY)" >&2
+    [ "${EDITOR_CMD[0]}" = claude ] || snr_args || echo "spearka: no model for spearka-chat ($WHY)" >&2
     _id="$(editor_container)"
     if [ -n "$_id" ] && [ "$HOST_SESSION" = 1 ] &&
             ! docker exec "$_id" test -S /run/spearka-session/host.sock; then

@@ -119,13 +119,13 @@ static void test_adopts_hand_written(void)
 			      "--output", out, NULL);
 	const char *text;
 
-	sp_fs_write_text(out, "SPEARKA_IMAGE=registry.example/spearka:1\nSPEARKA_PROVIDER=anthropic\n");
+	sp_fs_write_text(out, "SPEARKA_IMAGE=registry.example/spearka:1\nSPEARKA_SNR_CONTEXT=4096\n");
 	SP_EXPECT_INT(machine_config_main_ex(argv, NULL, NULL, NULL), 0);
 	text = sp_fs_read_text(out);
 	SP_EXPECT(sp_startswith(text, MACHINE_CONFIG_GENERATED));
 	SP_EXPECT(sp_endswith(text, sp_cat(MACHINE_CONFIG_LOCAL_MARKER,
 					   "\nSPEARKA_IMAGE=registry.example/spearka:1\n"
-					   "SPEARKA_PROVIDER=anthropic\n", NULL)));
+					   "SPEARKA_SNR_CONTEXT=4096\n", NULL)));
 	SP_EXPECT(sp_fs_exists(sp_cat(out, ".bak", NULL)));
 	sp_fs_rmtree(d, true);
 }

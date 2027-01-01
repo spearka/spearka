@@ -10,52 +10,43 @@
 #include <common/sp.h>
 
 class ModelInference;
-class OpenaiClient;
 class Spinner;
 
 /**
- * @brief Reads the provider and the model named on the command line.
+ * @brief Reads the provider named on the command line.
  *
- * Understands `--provider X`, `--provider=X`, `--model X` and `--model=X`;
- * the last occurrence of each wins and everything else is ignored. Without a
- * provider there, a server flag (--local, --remote, --pod, --reds) names
- * "openai-compatible"; else SPEARKA_CHAT_PROVIDER names the provider, and
- * SPEARKA_CHAT_MODEL the model unless a flag does.
+ * Understands `--provider X` and `--provider=X`; the last occurrence wins and
+ * everything else is ignored. SPEARKA_CHAT_PROVIDER counts when no flag names
+ * a provider. SNR is the only inference mechanism of SPEARKA: `snr` and no
+ * provider at all are the selection; anything else is refused. A server flag
+ * (--local, --remote, --pod, --reds), `--model` and SPEARKA_CHAT_MODEL name a
+ * provider that no longer exists and are refused with them.
  *
  * @param argv      The arguments after the program name.
- * @param provider  Receives "snr" (the default), "openai-compatible" or "anthropic".
- * @param model     Receives the model name, or NULL when none was given.
+ * @param provider  Receives "snr".
+ * @param model     Receives NULL.
  * @return 1 when the provider was named, 0 when it is the default, or -1 with
  *         a pending error.
- * @exception ModelInferenceConfigurationError when the provider is none of the three.
+ * @exception ModelInferenceConfigurationError when anything but "snr" is asked.
  */
 
 int model_io_model_provider_from_argv(const Strv *argv, const char **provider,
 				      const char **model);
 
-/** @brief Where to get the `ant` program, quoted when it is not on PATH. */
-
-#define MODEL_IO_ANT_INSTALL_HINT \
-	"install it from https://github.com/anthropics/anthropic-cli/releases " \
-	"(linux_amd64 tarball, extract `ant` into ~/.local/bin)"
-
-
-
 /**
  * @brief Builds the model backend the command line and the environment ask for.
  *
- * A replayed session needs no provider at all: no login is offered, no server
+ * A replayed session needs no backend at all: no login is offered, no server
  * is contacted, no key is read, and the recording's conditions configure the
- * runtime before the first call. Otherwise the provider's backend is built and
- * wrapped for recording when the environment asks for it. A provider that cannot
- * be used is an error: no other one is tried.
+ * runtime before the first call. Otherwise the native SNR inference component
+ * is built and wrapped for recording when the environment asks for it. A
+ * configuration that cannot be used is an error: nothing else is tried.
  *
  * @param argv      The arguments after the program name.
  * @param provider  Receives the provider name, as model_io_model_provider_from_argv().
  * @return The backend; NULL with a pending error.
- * @exception ModelInferenceConfigurationError on a bad provider, a failed sign-in,
- *            an incomplete SNR configuration, --model with the "snr" provider, or
- *            SPEARKA_API_BASE set while no provider is named.
+ * @exception ModelInferenceConfigurationError on an incomplete SNR configuration
+ *            or an obsolete server or model flag.
  * @exception ReplayConditionsError when a recording of the agent core states no conditions.
  */
 
@@ -77,10 +68,6 @@ sp_val *model_io_sanitize_history(const sp_val *history);
 /** @brief The context window assumed when nothing states one, in tokens. */
 
 #define MODEL_IO_DEFAULT_CTX 32768
-
-/** @brief How the source of a window starts when the server was asked in vain. */
-
-#define MODEL_IO_CTX_UNREPORTED "default: server did not report a window"
 
 /**
  * @brief Gives the context window the session plans against, in tokens.
@@ -123,56 +110,17 @@ const char *model_io_ctx_source(void);
 void model_io_set_ctx_source(const char *source);
 
 /**
- * @brief Asks the model server which context window it serves.
+ * @brief Settles the context window: the worker's, from its environment.
  *
- * Tries `/props` (per-slot n_ctx) and then `/v1/models` (max_model_len) under
- * the server's root, the base URL without its trailing `/v1`. A training
- * length is not what the server serves and is never used.
+ * SNR is the only inference mechanism: the worker allocates the context, so
+ * SPEARKA_CTX cannot widen it and no server is ever asked.
  *
- * @param api_base  The server's base URL.
- * @param timeout   Seconds allowed per request; 5 unless the caller needs another.
- * @param where     Receives the endpoint that stated the window, or, when none
- *                  did, the reasons joined with "; ".
- * @return The window in tokens, or 0 when the server did not state one.
- */
-
-int64_t model_io_served_context_window(const char *api_base, double timeout, const char **where);
-
-/**
- * @brief Asks a server for its context window on behalf of model_io_resolve_context_window().
- *
- * @param ctx       The caller's own state.
- * @param api_base  The server's base URL.
- * @param where     Receives the endpoint, or the reason nothing was stated.
- * @return The window in tokens, or 0 when none was stated.
- */
-
-typedef int64_t (*model_io_discover_fn)(void *ctx, const char *api_base, const char **where);
-
-/**
- * @brief Settles the context window: an explicit SPEARKA_CTX, else the server, else the default.
- *
- * The source is reported as it is. A fallback says it is a fallback and why;
- * it is never presented as something the server said.
- *
- * @param env           The environment as a dict of strings; NULL for the process's own.
- * @param api_base      The server's base URL.
- * @param provider      Provider name; NULL for "openai-compatible". The
- *                      "anthropic" provider is not asked. The window of "snr" is
- *                      the process's SPEARKA_SNR_CONTEXT, whatever SPEARKA_CTX says.
- * @param discover      Asks the server; NULL for model_io_served_context_window()
- *                      with its usual timeout.
- * @param discover_ctx  Passed to @p discover.
- * @param source        Receives "SPEARKA_CTX", "SPEARKA_SNR_CONTEXT",
- *                      "server <endpoint>" or "default: <why>".
+ * @param source  Receives "SPEARKA_SNR_CONTEXT".
  * @return The window in tokens; 0 with a pending error.
- * @exception ValueError when SPEARKA_CTX is set and is not an integer.
- * @exception ModelInferenceConfigurationError when the "snr" provider has no valid context.
+ * @exception ModelInferenceConfigurationError when SPEARKA_SNR_CONTEXT has no valid value.
  */
 
-int64_t model_io_resolve_context_window(const sp_val *env, const char *api_base,
-					const char *provider, model_io_discover_fn discover,
-					void *discover_ctx, const char **source);
+int64_t model_io_resolve_context_window(const char **source);
 
 /**
  * @brief Turns a persisted text history into typed conversation messages.

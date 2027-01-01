@@ -42,12 +42,72 @@ static const char *temporary;
 static const char mock_ssh[] =
 	"#!/bin/sh\n"
 	"printf '%s\\n' \"$@\" > \"$SNR_TEST_ROOT/ssh.args\"\n"
+	"printf R\n"
 	"exec cat > /dev/null\n";
+
+/* The live mock consumes real request frames and publishes private results. */
+static const char mock_live_client[] = R"PY(#!/usr/bin/env python3
+import os, pathlib, struct, sys, tempfile, time
+
+args = sys.argv[1:]
+root = pathlib.Path(os.environ["SNR_TEST_ROOT"])
+session = pathlib.Path(args[args.index("--session")+1])
+progress = pathlib.Path(args[args.index("--session-progress")+1])
+control = int(args[args.index("--session-control")+1])
+os.umask(0o077)
+session.mkdir(mode=0o700)
+(root/"client.args").write_text("\n".join(args)+"\n")
+number = evaluated = 0
+with os.fdopen(control, "rb") as requests, progress.open("wb", buffering=0) as ticks:
+ while True:
+  header = requests.read(8)
+  if not header: break
+  size, cap = struct.unpack("!II", header)
+  prompt = requests.read(size)
+  if len(prompt) != size: sys.exit(2)
+  number += 1
+  (root/"request.cap").write_text(str(cap)+"\n")
+  with tempfile.TemporaryDirectory(dir=session) as work:
+   path = pathlib.Path(work)/"prompt"
+   path.write_bytes(prompt)
+   (root/"prompt.seen").write_bytes(prompt)
+   with (root/"prompts.all").open("ab") as f: f.write(prompt)
+   (root/"prompt.mode").write_text(f"{path.stat().st_mode&0o777:o}\n{path.parent.stat().st_mode&0o777:o}\n")
+  mode_file = root/"live.mode"
+  mode = mode_file.read_text() if mode_file.exists() else os.environ.get("SNR_TEST_MODE","")
+  if mode == "fail":
+   print("SNR: mock failure", file=sys.stderr); sys.exit(3)
+  if mode == "overflow":
+   print("SNR: the prompt has 70 tokens, the context allows 1 to 64", file=sys.stderr); sys.exit(1)
+  if number == 1:
+   os.write(1, b"S")
+   if os.read(0, 1) != b"R": sys.exit(2)
+  if mode == "hang":
+   ticks.write(b"."); time.sleep(60); sys.exit(1)
+  out = session/f"request-{number}"
+  out.mkdir(mode=0o700)
+  if mode == "silent":
+   (out/"text").write_bytes(b"text"); sys.exit(0)
+  reply = b"mock text"
+  if mode == "unicode": reply = b"r\xc3\xa9ponse \x1b[2J\n$(touch pwned)"
+  if mode == "partial": reply = b"cut \xc3"
+  if mode == "answer": reply = (root/"answer").read_bytes()
+  n = min(3, cap)
+  reuse = evaluated
+  prompt_count = reuse+5
+  evaluated = prompt_count+n-1
+  ticks.write(b"."*(evaluated-reuse-(mode in ("mismatch","prefill_mismatch"))))
+  stop = os.environ.get("SNR_TEST_STOP","eog")
+  (out/"text").write_bytes(reply)
+  (out/"report").write_text(f"{prompt_count} {n} {reuse} {evaluated} 1.5 2.5 {stop}\n")
+  (out/".complete").touch()
+)PY";
 
 /* Records its arguments and the prompt, then behaves as SNR_TEST_MODE says. */
 
 static const char mock_client[] =
 	"#!/bin/sh\n"
+	"for arg in \"$@\"; do if [ \"$arg\" = --session-live ]; then exec python3 \"$SNR_TEST_ROOT/live-client\" \"$@\"; fi; done\n"
 	"printf '%s\\n' \"$@\" > \"$SNR_TEST_ROOT/client.args\"\n"
 	"while [ $# -gt 0 ]; do\n"
 	"	case \"$1\" in\n"
@@ -154,6 +214,12 @@ static bool has_line(const char *name, const char *line)
  * @brief Sets a complete configuration, on the mock programs.
  */
 
+static void set_mode(const char *mode)
+{
+	sp_env_set("SNR_TEST_MODE", mode);
+	put("live.mode", mode, 0600);
+}
+
 static void configure(void)
 {
 	sp_env_set("SPEARKA_SNR_HOST", "operator@worker.example");
@@ -181,6 +247,7 @@ static void configure(void)
 	sp_env_unset("SPEARKA_SNR_TIMEOUT");
 	sp_env_unset("SPEARKA_SNR_TRANSPORT");
 	sp_env_unset("SNR_TEST_MODE");
+	unlink(in_root("live.mode"));
 	sp_env_unset("SNR_TEST_STOP");
 }
 
@@ -236,7 +303,9 @@ static ModelTurn *turn_on(const char *prompt)
 
 	conversation->push(ConversationMessage::of("user", NULL, TextBlock::create(prompt), NULL));
 
-	return backend->complete("", conversation, NULL, false, NULL, NULL);
+	ModelTurn *turn = backend->complete("", conversation, NULL, false, NULL, NULL);
+	backend->close_session();
+	return turn;
 }
 
 /**
@@ -305,7 +374,7 @@ static void expect_kind(const Strv *arguments, const char *kind)
 }
 
 /**
- * @brief SNR is the default; an inference server is explicit, and never replaces it.
+ * @brief SNR is the only inference mechanism; a server provider is refused.
  */
 
 static void test_selection(void)
@@ -316,20 +385,22 @@ static void test_selection(void)
 
 	configure();
 	expect_kind(Strv::of("--provider", "snr", NULL), "snr");
-	expect_kind(Strv::of("--provider", "openai-compatible", NULL), "openai_compatible_backend");
-	expect_kind(Strv::of("--local", NULL), "openai_compatible_backend");
 
-	/* The endpoint is set, but no provider is named. */
+	/* A server provider no longer exists, on the command line or in the environment. */
 
-	backend = model_io_create_model_inference(Strv::create(), &provider);
-	SP_EXPECT(backend == NULL);
+	SP_EXPECT_INT(model_io_model_provider_from_argv(Strv::of("--provider", "openai-compatible", NULL),
+							&provider, NULL),
+		      -1);
 	SP_EXPECT(sp_err_is(&ModelInferenceConfigurationError));
-	SP_EXPECT(sp_contains(sp_err_msg(), "--provider openai-compatible"));
 	sp_err_clear();
 
 	sp_env_set("SPEARKA_CHAT_PROVIDER", "openai-compatible");
-	expect_kind(Strv::create(), "openai_compatible_backend");
+	SP_EXPECT_INT(model_io_model_provider_from_argv(Strv::create(), &provider, NULL), -1);
+	SP_EXPECT(sp_err_is(&ModelInferenceConfigurationError));
+	sp_err_clear();
 	sp_env_unset("SPEARKA_CHAT_PROVIDER");
+
+	/* No provider named: the native backend is the selection. */
 
 	sp_env_unset("SPEARKA_API_BASE");
 	expect_kind(Strv::create(), "snr");
@@ -354,10 +425,7 @@ static void test_selection(void)
 
 	/* The window is the worker's, not SPEARKA_CTX, and no server is asked. */
 
-	SP_EXPECT_INT(model_io_resolve_context_window(
-			      spv_dict_of("SPEARKA_CTX", spv_str("32768"), NULL), "http://127.0.0.1:9/v1",
-			      "snr", NULL, NULL, &source),
-		      64);
+	SP_EXPECT_INT(model_io_resolve_context_window(&source), 64);
 	SP_EXPECT_STR(source, "SPEARKA_SNR_CONTEXT");
 }
 
@@ -610,7 +678,7 @@ static void test_stop_reasons(void)
 	SP_EXPECT_INT(turn ? (int)turn->stop_reason : -1, STOP_REASON_MAX_TOKENS);
 
 	sp_env_set("SNR_TEST_STOP", "context");
-	sp_env_set("SNR_TEST_MODE", "partial");
+	set_mode("partial");
 	turn = turn_on(PROMPT);
 	SP_EXPECT_INT(turn ? (int)turn->stop_reason : -1, STOP_REASON_MAX_TOKENS);
 	SP_EXPECT_STR(turn ? turn->text : NULL, "cut \xef\xbf\xbd");
@@ -644,13 +712,13 @@ static void expect_error(const ModelTurn *turn, const char *message)
 static void test_failures(void)
 {
 	configure();
-	sp_env_set("SNR_TEST_MODE", "fail");
-	expect_error(turn_on(PROMPT), "status 3: SNR: mock failure");
+	set_mode("fail");
+	expect_error(turn_on(PROMPT), "status 3): SNR: mock failure");
 
-	sp_env_set("SNR_TEST_MODE", "silent");
+	set_mode("silent");
 	expect_error(turn_on(PROMPT), "without a valid report");
 
-	sp_env_set("SNR_TEST_MODE", "hang");
+	set_mode("hang");
 	sp_env_set("SPEARKA_SNR_TIMEOUT", "1");
 	expect_error(turn_on(PROMPT), "SPEARKA_SNR_TIMEOUT");
 }
@@ -737,41 +805,40 @@ static void test_raw_turn(void)
 	SP_EXPECT_STR(turn ? turn->error : "pending", NULL);
 	SP_EXPECT_STR(turn ? turn->text : NULL, "mock text");
 	SP_EXPECT_STR(turn ? turn->finish_reason : NULL, "stop");
-	SP_EXPECT(has_line("client.args", "7"));
+	SP_EXPECT_STR(text_of("request.cap"), "7\n");
 
 	turn = backend->complete_messages(spv_list_of(1, message), NULL, 7, count_tick, &ticks,
 					  NULL, NULL);
 	SP_EXPECT_STR(turn ? turn->error : "pending", NULL);
-	SP_EXPECT_INT(ticks, 8);
-	SP_EXPECT(has_line("client.args", "--progress-file"));
+	SP_EXPECT_INT(ticks, 7);
+	SP_EXPECT(has_line("client.args", "--session-progress"));
 	SP_EXPECT(!has_line("ssh.args", "--progress-file"));
-	SP_EXPECT(has_line("client.args", "--prefill-progress-file"));
+	SP_EXPECT(!has_line("client.args", "--prefill-progress-file"));
 	SP_EXPECT(!has_line("ssh.args", "--prefill-progress-file"));
 	SP_EXPECT(!has_line("ssh.args", "--parent-pid"));
 	SP_EXPECT(!has_line("client.args", "--parent-pid"));
-	expect_clean();
 
-	sp_env_set("SNR_TEST_MODE", "mismatch");
+	set_mode("mismatch");
 	ticks = 0;
 	turn = backend->complete_messages(spv_list_of(1, message), NULL, 7, count_tick, &ticks,
 					  NULL, NULL);
 	SP_EXPECT(turn && sp_contains(turn->error ? turn->error : "", "progress"));
-	SP_EXPECT_INT(ticks, 7);
+	SP_EXPECT_INT(ticks, 6);
 	expect_clean();
 
-	sp_env_set("SNR_TEST_MODE", "prefill_mismatch");
+	set_mode("prefill_mismatch");
 	ticks = 0;
 	turn = backend->complete_messages(spv_list_of(1, message), NULL, 7, count_tick, &ticks,
 					  NULL, NULL);
 	SP_EXPECT(turn && sp_contains(turn->error ? turn->error : "", "progress"));
-	SP_EXPECT_INT(ticks, 7);
+	SP_EXPECT_INT(ticks, 6);
 	expect_clean();
 
 	turn = backend->complete_messages(spv_list_of(2, message, message), NULL, 7, NULL, NULL,
 					  NULL, NULL);
 	SP_EXPECT(turn && sp_contains(turn->error ? turn->error : "", "history"));
 
-	sp_env_set("SNR_TEST_MODE", "hang");
+	set_mode("hang");
 	started = sp_time_monotonic();
 	turn = backend->complete_messages(spv_list_of(1, message), NULL, 7, NULL, NULL, stop_soon,
 					  &calls);
@@ -825,7 +892,7 @@ static void test_command(void)
 	SP_EXPECT_INT(run_command("answer.txt"), 1);
 	SP_EXPECT(!sp_fs_exists(in_root("client.args")));
 
-	sp_env_set("SNR_TEST_MODE", "fail");
+	set_mode("fail");
 	SP_EXPECT_INT(run_command("failed.txt"), 1);
 	SP_EXPECT(!sp_fs_exists(in_root("failed.txt")));
 	expect_clean();
@@ -886,7 +953,7 @@ static void test_signals(void)
 {
 	configure();
 	put("prompt.txt", PROMPT, 0600);
-	sp_env_set("SNR_TEST_MODE", "hang");
+	set_mode("hang");
 	sp_env_set("SPEARKA_SNR_TIMEOUT", "30");
 
 	/* The test may itself run under nohup, whose choice the command respects. */
@@ -927,7 +994,7 @@ static char *type_line(const char *prompt)
 		line = typed->items[next_line++];
 
 		if (sp_startswith(line, "mode:")) {
-			sp_env_set("SNR_TEST_MODE", line + strlen("mode:"));
+			set_mode(line + strlen("mode:"));
 			continue;
 		}
 
@@ -1236,10 +1303,8 @@ static void test_session(void)
 
 	configure();
 	sp_env_set("SPEARKA_API_BASE", UNUSED_SERVER);
-	SP_EXPECT_INT(run_session(Strv::of("unread", NULL)), 1);
-	SP_EXPECT(sp_contains(text_of("out"), "--provider openai-compatible"));
-	SP_EXPECT_INT(next_line, 0);
-	SP_EXPECT(!sp_fs_exists(in_root("client.args")));
+	SP_EXPECT_INT(run_session(Strv::of("What does this project do?", NULL)), 0);
+	SP_EXPECT(sp_contains(text_of("prompts.all"), "What does this project do?"));
 }
 
 #define CALL(name, value)                                                                       \
@@ -1281,10 +1346,13 @@ static RawTurn *answered(const sp_val *messages, bool offered, const char *answe
 		spv_append(tools, spv_dict_of("type", spv_str("function"), "function", function, NULL));
 
 	put("answer", answer, 0600);
-	sp_env_set("SNR_TEST_MODE", "answer");
+	set_mode("answer");
 	SP_EXPECT(backend != NULL);
 
-	return backend ? backend->complete_messages(messages, tools, 7, NULL, NULL, NULL, NULL) : NULL;
+	RawTurn *turn = backend ? backend->complete_messages(messages, tools, 7, NULL, NULL, NULL, NULL) : NULL;
+	if (backend)
+		backend->close_session();
+	return turn;
 }
 
 /**
@@ -1417,6 +1485,8 @@ static void test_tool_calls(void)
 	SP_EXPECT(strlen(compact) < strlen(spaced));
 	tools->push(ToolDefinition::create("read_file", description, schema));
 	canonical = backend ? backend->complete("", conversation, tools, true, NULL, NULL) : NULL;
+	if (backend)
+		backend->close_session();
 	SP_EXPECT_INT(canonical ? (int)canonical->stop_reason : -1, STOP_REASON_TOOL_USE);
 	SP_EXPECT_INT(canonical ? (int)canonical->tool_calls->len : -1, 1);
 
@@ -1482,6 +1552,7 @@ static void test_chat_backend(void)
 	SP_EXPECT_INT(spv_as_int(ModelInference::get_attr(backend, "context_compress_at"), -1),
 		      backend->context - backend->context / SNR_BACKEND_CONTEXT_SHARE);
 	SP_EXPECT_INT(spv_as_int(ModelInference::get_attr(backend, "context_compress_at"), -1), 56);
+	backend->close_session();
 	expect_clean();
 }
 
@@ -1508,6 +1579,7 @@ static bool prepare(void)
 	SP_EXPECT_INT(sp_fs_mkdir(in_root("bin"), 0700, false, false), 0);
 	put("bin/ssh", mock_ssh, 0700);
 	put("client", mock_client, 0700);
+	put("live-client", mock_live_client, 0700);
 
 	for (i = 0; i < SP_ARRAY_LEN(packages); i++)
 		put(packages[i], "synthetic", 0600);

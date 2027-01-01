@@ -84,7 +84,6 @@
 #include <client/bridge/bridge_watch.h>
 #include <client/bridge/session_handover.h>
 #include <client/bridge/chatgpt_bridge.h>
-#include <client/cli/backend_select.h>
 #include <client/cli/bake_state.h>
 #include <client/cli/claude_context.h>
 #include <client/cli/claude_dispatch.h>
@@ -1110,7 +1109,6 @@ struct session {
 	Vec *collection;
 	ModelInference *backend;
 	const char *provider;
-	bool window_assumed;
 	bool refused; /**< No model backend: a caller must not take it for a run. */
 	sp_val *history;
 	const char *last_session_id;
@@ -3288,9 +3286,8 @@ static int model_turn(struct session *s, const char *user_input, sp_val *turn_bu
 /**
  * @brief Gives the model name the banner shows and the trace records.
  *
- * Asks the server for the live model id, retrying briefly: a fresh tunnel
- * can drop the first request. Falls back to the configured name, never to
- * a bare "?" when one is known.
+ * Asks the worker for the live model id, retrying briefly. Falls back to the
+ * configured name, never to a bare "?" when one is known.
  *
  * @param s  The session.
  * @return The display name.
@@ -3327,8 +3324,7 @@ static char *discover_model_name(struct session *s)
 	}
 
 	if (sp_empty(raw))
-		raw = sp_streq(s->provider, "anthropic") ? "claude-sonnet-5" :
-			sp_or(sp_env_get("SPEARKA_MODEL_NAME", ""), "?");
+		raw = sp_or(sp_env_get("SPEARKA_MODEL_NAME", ""), "?");
 
 	if (sp_empty(raw))
 		raw = "?";
@@ -3350,9 +3346,7 @@ static char *discover_model_name(struct session *s)
 
 	name = quant[0] ? sp_fmt("%s  [%s]", raw, quant) : sp_strdup(raw);
 
-	return sp_fmt("%s  %s(%s)%s", name, C_DIM,
-		      startup_banner_backend_label(s->provider, chat_settings_llama_server_url()),
-		      C_RST);
+	return sp_fmt("%s  %s(%s)%s", name, C_DIM, startup_banner_backend_label(), C_RST);
 }
 
 /**
@@ -3384,9 +3378,9 @@ static int64_t active_knowledge(void)
 /**
  * @brief Settles the context window the session plans against.
  *
- * @param s  The session; notes whether the window is only assumed.
+ * @param s  The session.
  * @return 0, or -1 with a pending error.
- * @exception ValueError when SPEARKA_CTX is not an integer.
+ * @exception ModelInferenceConfigurationError when the worker has no valid context.
  */
 
 static int settle_window(struct session *s)
@@ -3394,11 +3388,9 @@ static int settle_window(struct session *s)
 	const char *source = NULL;
 	int64_t window;
 
-	window = model_io_resolve_context_window(NULL, chat_settings_llama_server_url(),
-						 s->provider, NULL, NULL, &source);
+	window = model_io_resolve_context_window(&source);
 	SP_PROPAGATE(-1);
 
-	s->window_assumed = sp_startswith(source, MODEL_IO_CTX_UNREPORTED);
 	model_io_set_ctx_limit(window);
 	model_io_set_ctx_source(source);
 	note_recording_window(s->backend, window);
@@ -3487,8 +3479,8 @@ static int open_session(struct session *s)
 	trace_provider = s->provider;
 
 	/*
-	 * An explicit SPEARKA_CTX wins; otherwise the server is asked. A replay
-	 * contacts no server: its conditions already set the window.
+	 * The worker allocates the context; a replay contacts no server: its
+	 * conditions already set the window.
 	 */
 
 	if (!sp_strip(sp_env_get(SESSION_REPLAY_REPLAY_ENV, ""))[0] && settle_window(s) < 0)
@@ -3572,34 +3564,6 @@ static void session_event(struct session *s, bool history)
 		spv_set(event, "history", shown_history(s->history));
 
 	event_stream_emit("session", event);
-}
-
-/**
- * @brief Asks again a server that did not state its window when last asked.
- *
- * A session opened while the server was out of reach would otherwise keep the
- * assumed window, too small for its prompts, after the server is back.
- *
- * @param s  The session.
- * @return 0, or -1 with a pending error.
- */
-
-static int ask_window_again(struct session *s)
-{
-	if (!s->window_assumed)
-		return 0;
-
-	if (settle_window(s) < 0)
-		return -1;
-
-	if (s->window_assumed)
-		return 0;
-
-	s->model_name = discover_model_name(s);
-	print_window();
-	session_event(s, false);
-
-	return 0;
 }
 
 /**
@@ -3858,7 +3822,7 @@ static int chat_loop(struct session *s)
 
 		/* An interrupt before the runtime starts ends the turn, not the session. */
 
-		if (ask_window_again(s) < 0 || model_turn(s, user_input, turn_budget) < 0) {
+		if (model_turn(s, user_input, turn_budget) < 0) {
 			if (!sp_err_is(&KeyboardInterrupt))
 				return -1;
 
@@ -3992,7 +3956,6 @@ static const struct sp_command eval_commands[] = {
 
 static const struct sp_command setup_commands[] = {
 	{ "machine-config", machine_config_main, "write local.conf in the configuration directory" },
-	{ "backend-select", backend_select_main, "pick the chat backend at start-up" },
 	{ "bake-state", bake_state_main, "write a user's state into an image" },
 	{ "consolidate", Consolidate::main, "merge users' workspace knowledge into the common store" },
 	{ NULL },

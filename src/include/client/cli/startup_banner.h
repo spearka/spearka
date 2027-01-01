@@ -25,16 +25,12 @@ extern const char startup_banner_help_text[];
 void startup_banner_print_help(void);
 
 /**
- * @brief Names the backend the banner reports: never blank, never ambiguous.
+ * @brief Names the backend the banner reports: the native SNR runtime.
  *
- * @param provider  The model provider; "anthropic" names the Anthropic API,
- *                  "snr" the native runtime.
- * @param api_base  Endpoint of an OpenAI-compatible backend.
- * @return "anthropic API" or "native runtime"; else SPEARKA_BACKEND_LABEL when
- *         the launcher set it; else a name derived from the port of the endpoint.
+ * @return "native runtime".
  */
 
-const char *startup_banner_backend_label(const char *provider, const char *api_base);
+const char *startup_banner_backend_label(void);
 
 /**
  * @brief Renders the banner's permissions line: the real mode, and how to change it.

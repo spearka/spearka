@@ -17,6 +17,7 @@
 #include <client/benchmarks/runner.h>
 #include <client/benchmarks/scoring.h>
 #include <client/benchmarks/tasks.h>
+#include <client/models/model_inference.h>
 #include <client/retrieval/vector_store.h>
 #include <client/state/state_paths.h>
 #include <common/sp_args.h>
@@ -59,9 +60,10 @@ static int env_int(const char *name, const char *dflt, int64_t *out)
 /**
  * @brief Describes the model a campaign runs against, for the manifest.
  *
- * Read from SPEARKA_API_BASE, SPEARKA_MODEL_NAME, SPEARKA_TEMP, SPEARKA_MAX_TOKENS
- * and SPEARKA_CTX, with the chat program's defaults. Credential-like variables
- * and the rest of the environment are deliberately left out.
+ * The native SNR runtime, read from SPEARKA_MODEL_NAME, SPEARKA_TEMP,
+ * SPEARKA_MAX_TOKENS and SPEARKA_CTX, with the chat program's defaults.
+ * Credential-like variables and the rest of the environment are deliberately
+ * left out.
  *
  * @return The description dict; NULL with a pending error on failure.
  * @exception ValueError when one of the numeric variables is not a number.
@@ -77,15 +79,14 @@ sp_val *runner_model_config(void)
 
 	if (!sp_parse_float(temp, &temperature))
 		return static_cast<sp_val*>(sp_raise(&ValueError, "could not convert string to float: %s",
-				sp_repr(temp)));
+							 sp_repr(temp)));
 
 	if (env_int("SPEARKA_MAX_TOKENS", "8192", &max_tokens) < 0 ||
 	    env_int("SPEARKA_CTX", "32768", &context) < 0)
 		return NULL;
 
 	return spv_dict_of(
-		"backend", spv_str("openai-compatible"), "api_base",
-		spv_str(sp_env_get("SPEARKA_API_BASE", "http://127.0.0.1:8080/v1")), "model",
+		"backend", spv_str(SNR_BACKEND_PROVIDER), "model",
 		spv_str(sp_env_get("SPEARKA_MODEL_NAME", "qwen4")), "temperature",
 		spv_float(temperature), "top_p", spv_float(0.8), "top_k", spv_int(20),
 		"max_output_tokens", spv_int(max_tokens), "context_limit", spv_int(context),
@@ -216,11 +217,11 @@ static char *launch(const BenchmarkTask *task, const AblationConfig *configurati
 	/*
 	 * --single-root, always: without it the child declares every registered
 	 * corpus as an additional writable root. A run may write to its fixture
-	 * and nowhere else. The provider is the one the manifest describes.
+	 * and nowhere else. The native runtime is the one the manifest describes.
 	 */
 
 	command = Strv::of(sp_app_program("spearka-chat"), "--auto", "--here", "--single-root",
-			     "--provider", "openai-compatible", NULL);
+			   NULL);
 	process = sp_proc_run(command, SP_TEMP(struct sp_proc_opts, {
 					       .cwd = root,
 					       .env = sp_env_to_envp(env),

@@ -288,6 +288,7 @@ static bool run_command(struct snr_chat *chat, const char *command)
 		return false;
 
 	if (sp_streq(command, "/reset")) {
+		chat->backend->close_session();
 		chat->history = Vec::create();
 		sp_print("New conversation%s.", sp_empty(chat->system) ? "" : ", with the same system text");
 	} else if (sp_streq(command, "/help")) {
@@ -367,7 +368,9 @@ int snr_chat_main(int argc, char **argv)
 			 "The worker receives activations in clear: use synthetic text only. /help lists the "
 			 "commands.");
 
-		if (chat_loop(&chat) == 0)
+		int status = chat_loop(&chat);
+		chat.backend->close_session();
+		if (status == 0)
 			return 0;
 	}
 
