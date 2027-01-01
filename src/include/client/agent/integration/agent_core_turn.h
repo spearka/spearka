@@ -41,6 +41,19 @@ int64_t agent_core_turn_response_max_tokens(void);
 #define AGENT_CORE_TURN_RESPONSE_MAX_TOKENS (agent_core_turn_response_max_tokens())
 
 /**
+ * @brief Resolve the coding core budget using the live SNR generation cap.
+ * @param window        Harness context window.
+ * @param native_max    Native generation limit (zero if unknown).
+ * @param response_cap  Additional harness response limit.
+ * @param replayed      Preserve historical replay budgets.
+ * @param max_tokens   Receives the output reservation.
+ * @param compress_at  Native soft threshold, clamped to the effective window.
+ */
+void agent_core_turn_context_budget(int64_t window, int64_t native_max,
+				   int64_t response_cap, bool replayed,
+				   int64_t *max_tokens, int64_t *compress_at);
+
+/**
  * @brief The provider timings and throughput of one call.
  *
  * On a replayed call they describe the live call the recording captured, so

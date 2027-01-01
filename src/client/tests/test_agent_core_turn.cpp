@@ -174,6 +174,34 @@ static void test_model_turn(void)
 }
 
 /**
+ * @brief Real Qwen tool call: 6131 prompt tokens fit the native worker.
+ */
+static void test_native_context_budget(void)
+{
+	int64_t max_tokens, compress_at = 7168;
+
+	agent_core_turn_context_budget(7782, 128, 49152, false, &max_tokens, &compress_at);
+	SP_EXPECT_INT(max_tokens, 128);
+	SP_EXPECT_INT(compress_at, 7168);
+	SP_EXPECT(6131 < compress_at);
+
+	compress_at = 7168;
+	agent_core_turn_context_budget(7782, 128, 49152, true, &max_tokens, &compress_at);
+	SP_EXPECT_INT(max_tokens, 1945);
+	SP_EXPECT_INT(compress_at, 5837);
+
+	compress_at = 7168;
+	agent_core_turn_context_budget(7782, 4096, 512, false, &max_tokens, &compress_at);
+	SP_EXPECT_INT(max_tokens, 512);
+	SP_EXPECT_INT(compress_at, 7168);
+
+	compress_at = 7168;
+	agent_core_turn_context_budget(7782, 4096, 49152, false, &max_tokens, &compress_at);
+	SP_EXPECT_INT(max_tokens, 1945);
+	SP_EXPECT_INT(compress_at, 5837);
+}
+
+/**
  * @brief Runs every test.
  *
  * @return 0 when every check passed, 1 otherwise.
@@ -186,6 +214,7 @@ int main(void)
 	SP_RUN(test_core_envelope);
 	SP_RUN(test_canonical);
 	SP_RUN(test_model_turn);
+	SP_RUN(test_native_context_budget);
 
 	return sp_test_report();
 }

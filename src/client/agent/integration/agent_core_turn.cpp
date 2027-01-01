@@ -147,6 +147,31 @@ static int64_t effective_cap(ModelInference *backend)
 }
 
 /**
+ * @brief Budget against the actual native generation cap, not a larger
+ *        generic reservation. Keep recorded replay budgets unchanged.
+ */
+void agent_core_turn_context_budget(int64_t window, int64_t native_max,
+				   int64_t response_cap, bool replayed,
+				   int64_t *max_tokens, int64_t *compress_at)
+{
+	*max_tokens = !window || window > 2 * LOOP_MAX_TOKENS ? LOOP_MAX_TOKENS
+							       : window / 4;
+
+	if (*compress_at > 0 && !replayed) {
+		if (native_max > 0 && native_max < *max_tokens)
+			*max_tokens = native_max;
+		if (response_cap > 0 && response_cap < *max_tokens)
+			*max_tokens = response_cap;
+	}
+
+	if (*compress_at > 0 && window) {
+		int64_t effective = window - *max_tokens;
+		if (effective > 0 && *compress_at > effective)
+			*compress_at = effective;
+	}
+}
+
+/**
  * @brief A metadata value as text, the way an absent or empty value reads as "".
  *
  * @param meta  Metadata dict.
@@ -2232,12 +2257,12 @@ AgentResult *AgentRuntime::run_core(AgentContext *context, bool defer_completion
 	 * turn would stop after its first reply; such a window gets a quarter
 	 * of itself. A backend whose real context cap sits far below the
 	 * session window -- the SNR worker's -- states its own threshold
-* through the context_compress_at attribute, computed against the cap
-	* it really has, so a call that fits is not dropped before its tool
-	* calls run. It is honoured only up to the effective context left after
-	* the output reservation: a statement cannot widen the guard beyond
-	* what the worker can hold. A replayed session runs under its
-	* recording's own window.
+	 * through the context_compress_at attribute, computed against the cap
+	 * it really has, so a call that fits is not dropped before its tool
+	 * calls run. It is honoured only up to the effective context left after
+	 * the output reservation: a statement cannot widen the guard beyond
+	 * what the worker can hold. A replayed session runs under its
+	 * recording's own window.
 	 */
 
 	t->window = context->context_limit;
@@ -2249,21 +2274,10 @@ AgentResult *AgentRuntime::run_core(AgentContext *context, bool defer_completion
 			t->window = spv_as_int(recorded, 0);
 	}
 
-	t->max_tokens = !t->window || t->window > 2 * LOOP_MAX_TOKENS ? LOOP_MAX_TOKENS
-								      : t->window / 4;
-
-	t->compress_at = 0;
-
-	if (spv_is_int(ModelInference::get_attr(t->backend, "context_compress_at")))
-		t->compress_at = spv_as_int(ModelInference::get_attr(t->backend, "context_compress_at"),
-					    0);
-
-	if (t->compress_at > 0 && t->window) {
-		int64_t effective = t->window - t->max_tokens;
-
-		if (effective > 0 && t->compress_at > effective)
-			t->compress_at = effective;
-	}
+	t->compress_at = spv_as_int(ModelInference::get_attr(t->backend, "context_compress_at"), 0);
+	agent_core_turn_context_budget(t->window,
+		spv_as_int(ModelInference::get_attr(t->backend, "max_tokens"), 0),
+		t->cap, t->replayed, &t->max_tokens, &t->compress_at);
 
 	core = run_pass(t, t->history, request, context->max_model_rounds,
 			context->max_tool_actions, &reason);
