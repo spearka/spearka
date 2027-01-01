@@ -1,8 +1,10 @@
 Unreleased - SNR qualification
 
-- Make the native SNR split path the default SPEARKA inference path while retaining the historical backend only as an explicit compatibility choice.
-- Fix the standalone Docker SNR stage to receive spearkacommon, the pinned llama.cpp runtime manifest, and the required linkage inputs.
-- Record real synthetic 40-block, logits, generation, agentic-session, QSA-boundary, and host-regression evidence; document the remaining REDS CUDA and independent autoregressive-oracle limits.
+- Make native SNR the exclusive inference mechanism for spearka-chat, task classification, supervisor review and bounded repair; remove alternate inference providers and the ModelBackend/SnrBackend abstraction.
+- Package the split client and the native embedding encoder without llama-server; retrieval keeps its local native embeddings and existing index format.
+- Retain Transformer state across requests; SNBK v5 adds opt-in bounded CPU checkpoints and exact longest-prefix restore, including local PLE state.
+- On the real 40-block CPU model, append-only prefill improved from 26.45 s to 3.52 s (7.52x); a diverging request restored 64 of 89 tokens and improved from 30.50 s to 8.11 s (3.76x), with identical tokens and logits in both comparisons.
+- Preserve native context limits in recorded/live sessions. Complete release qualification is pending the real agentic, container and automated maintenance checks; the full REDS CUDA path remains experimental.
 
 v0.7.1 (21 dec 2026)
 

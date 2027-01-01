@@ -34,7 +34,7 @@ text, the rules, the skills, the retrieved passages, the history and the tools
 the mode allows; ModelInference adds nothing, searches nothing and looks nothing up.
 
 - The conversation goes to the local client through a private request pipe. The worker
-  receives no text, no token ID and no name: only activations.
+  receives no text, no token ID and no name: activations and protocol control metadata.
 - The local client takes texts only. ``src/client/models/snr_tools.cpp`` therefore
   writes the tools offered at the top of the system text, and the earlier calls
   and results in the messages, in the XML form of the Qwen models. The local
