@@ -1,0 +1,91 @@
+#!/bin/bash
+# SPDX-License-Identifier: Apache-2.0
+# Copyright (c) 2026 REDS Institute (HEIG-VD), Author: daniel.rossier@heig-vd.ch
+# Install alongside snr-block-server and the operator's private worker.args.
+# Every argument occupies one line; no shell evaluation or client-supplied
+# model configuration is used to start the shared daemon.
+set -euo pipefail
+umask 077
+root=$(dirname "$(readlink -f "$0")")
+binary="$root/snr-block-server"
+socket="$root/worker.sock"
+pidfile="$root/worker.pid"
+config="$root/worker.args"
+log="$root/worker.log"
+fail() { printf 'SNR: %s\n' "$*" >&2; exit 1; }
+[[ -x "$binary" && -r "$config" ]] || fail "shared worker binary/configuration missing"
+[[ "$(stat -c '%u' "$root")" = "$(id -u)" ]] || fail "shared worker directory must belong to the service account"
+# A same-account SSH deployment; do not inadvertently expose the Unix socket.
+[[ "$(stat -c '%a' "$root")" = 700 ]] || fail "shared worker directory must have mode 700"
+
+alive() {
+    [[ -f "$pidfile" ]] || return 1
+    read -r pid < "$pidfile"
+    [[ "$pid" =~ ^[1-9][0-9]*$ ]] || return 1
+    [[ "$(readlink -f "/proc/$pid/exe" 2>/dev/null || :)" = "$(readlink -f "$binary")" ]] || return 1
+    # Distinguish the daemon from one of the same binary's short-lived proxies.
+    grep -zFxq -- '--listen' "/proc/$pid/cmdline" 2>/dev/null &&
+        grep -zFxq -- "$socket" "/proc/$pid/cmdline" 2>/dev/null
+}
+exec 9>"$root/worker.lock"
+flock -x 9
+
+case "${1:-}" in
+    --shared-status)
+        if alive; then
+            printf 'SNR shared daemon pid=%s socket=%s\n' "$pid" "$([[ -S "$socket" ]] && echo ready || echo loading)"
+        else
+            printf 'SNR shared daemon stopped\n'
+        fi
+        exit 0 ;;
+    --shared-stop)
+        if alive; then
+            kill -TERM "$pid"
+            for ((i=0;i<300;i++)); do
+                alive || break
+                sleep .1
+            done
+            alive && fail "shared daemon is still draining"
+        fi
+        exit 0 ;;
+esac
+
+if ! alive; then
+    # A missing or stale recorded process is not permission to replace some
+    # unrelated listener. A stale socket is removed only when the prior
+    # daemon's recorded PID no longer exists.
+    if [[ -S "$socket" ]]; then
+        [[ -r "$pidfile" ]] || fail "unowned socket exists: $socket"
+        read -r old_pid < "$pidfile"
+        [[ "$old_pid" =~ ^[1-9][0-9]*$ && ! -d "/proc/$old_pid" ]] ||
+            fail "socket exists and recorded PID is still present"
+        rm -- "$socket"
+    elif [[ -e "$socket" ]]; then
+        fail "socket path is not a socket"
+    fi
+    mapfile -t args < "$config"
+    (( ${#args[@]} > 0 )) || fail "empty shared worker configuration"
+    nohup "$binary" --listen "$socket" "${args[@]}" 9>&- </dev/null >>"$log" 2>&1 &
+    printf '%s\n' "$!" > "$pidfile"
+fi
+
+# Model loading is asynchronous with respect to future clients. The first
+# proxy waits for the one daemon, not for a new copy of the weights.
+for ((i=0;i<1200;i++)); do
+    if alive && [[ -S "$socket" ]]; then
+        break
+    fi
+    read -r starting_pid < "$pidfile"
+    [[ "$starting_pid" =~ ^[1-9][0-9]*$ ]] &&
+        kill -0 "$starting_pid" 2>/dev/null ||
+        fail "shared daemon stopped during startup (see $log)"
+    sleep .1
+done
+alive && [[ -S "$socket" ]] || fail "shared daemon has not become ready (see $log)"
+flock -u 9
+exec 9>&-
+if [[ "${1:-}" = --shared-start ]]; then
+    printf 'SNR shared daemon ready\n'
+    exit 0
+fi
+exec "$binary" --connect "$socket" "$@"

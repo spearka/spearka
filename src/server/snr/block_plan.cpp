@@ -101,6 +101,8 @@ int BlockPlan::add_state(const WeightShards &shards, uint32_t layer, const Mode 
 	    plan_scale(&bytes, sizeof(float)) < 0 || add(&states, bytes) < 0)
 		return -1;
 
+	if (add(&recurrent_states, bytes) < 0 || add(&recurrent_states, ggml_nbytes(conv)) < 0)
+		return -1;
 	return add(&states, ggml_nbytes(conv));
 }
 

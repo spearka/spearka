@@ -678,6 +678,36 @@ static void test_recurrent(ggml_backend_t backend, const char *path, const Weigh
 		}
 		check(!stage.save(current, &final), "save resident final");
 		check(same_state(final, steps), "resident snapshot and host state are identical");
+		/* Alternate two private device slots while executing the same graph. */
+		snr::linear::DeviceState slots[2];
+		RecurrentState users[2];
+		const floats other = pattern(T * H, 23);
+		std::vector<floats> other_out;
+		stage.reset(&current);
+		for (size_t i = 0; i < T; i++) {
+			check(!stage.run(floats(other.begin() + i * H, other.begin() + (i + 1) * H),
+					 &current, &output), "independent slot reference");
+			other_out.push_back(output);
+		}
+		const bool opened = !stage.open_slot(&slots[0]) && !stage.open_slot(&slots[1]);
+		check(opened, "allocate private device slots");
+		if (opened) {
+			for (auto &user : users)
+				stage.init_state(&user);
+			for (size_t i = 0; i < T; i++)
+				for (size_t user = 0; user < 2; user++) {
+					const auto &source = user ? other : rows;
+					stage.copy_slot(&slots[user], true);
+					check(!stage.run(floats(source.begin() + i * H, source.begin() + (i + 1) * H),
+							 &users[user], &output), "switched slot run");
+					const floats reference = user ? other_out[i] :
+						floats(steps_out.begin() + i * H, steps_out.begin() + (i + 1) * H);
+					check(output == reference, "switched slot matches its own reference exactly");
+					stage.copy_slot(&slots[user], false);
+				}
+		}
+		for (auto &slot : slots)
+			slot.close();
 	} else {
 		check(false, "enable resident recurrent graph");
 	}

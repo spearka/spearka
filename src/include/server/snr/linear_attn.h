@@ -179,6 +179,16 @@ struct RecurrentState {
 	std::vector<float> delta;
 };
 
+/** @brief Private device copy of a connection's recurrent tensors. */
+struct DeviceState {
+	ggml_context *ctx = NULL;
+	ggml_backend_buffer_t buffer = NULL;
+	ggml_tensor *history = NULL;
+	ggml_tensor *delta = NULL;
+
+	void close(void);
+};
+
 /** @brief The graph tensors of the recurrent stage. */
 
 struct RecurrentTensors {
@@ -238,8 +248,17 @@ public:
 
 	void reset(RecurrentState *state) const;
 
+	/** @brief Initialize only the private host state without touching the active device. */
+	void init_state(RecurrentState *state) const;
+
 	/** @brief Keeps the live state on the selected device. */
 	int enable_device_state(void);
+
+	/** @brief Allocate a private slot on the same device; CPU needs no copy. */
+	int open_slot(DeviceState *slot) const;
+
+	/** @brief Switch exact recurrent tensors between the graph and a private slot. */
+	void copy_slot(DeviceState *slot, bool restore) const;
 
 	/** @brief Allocates a reusable one-token graph, with the same resident state. */
 	int enable_device_graph(size_t *remaining, ggml_tensor *residual = nullptr,

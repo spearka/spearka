@@ -170,3 +170,27 @@ Baseline benchmark matrix: same model revision/quantization, prompt lengths 128/
 - NVIDIA Confidential Computing trust and threat model: https://docs.nvidia.com/confidential-computing/virtual-machines/threat-model
 
 All model-specific dimensions, actual REDS hardware, CUDA compatibility and measured network costs must be verified on the real target before making deployment claims.
+
+## Resident shared worker (SNBK v11)
+
+The SSH connection still carries the unchanged SNBK activation protocol.
+A short-lived `snr-block-server --connect SOCKET` proxy relays the stream
+through a private Unix socket to one resident `--listen SOCKET` daemon.
+The daemon validates an exact local configuration handshake before opening
+a connection state. The model's immutable weights, hyper-connections and
+reusable compute graphs exist once. Each connection has its own full-attention
+FP16 cache, host recurrent metadata, CUDA recurrent device slots and checkpoint
+slots. The client retains its private block 0, PLE, tokenization and head.
+A FIFO ticket covers one compute/control frame, not socket I/O. When switching
+connections, recurrent tensors are copied device-to-device into/out of their
+private slots, so the graph can retain its resident tensor addresses.
+Full-attention sequences are never shared and grow on demand, preserving
+their exact FP16 rows and zero padding. The aggregate budget accounts for
+private slots, cache growth and the transient allocation during growth.
+
+`scripts/snr-shared-worker` manages the one daemon under a file lock and
+starts it on demand with operator-supplied arguments. Socket access defaults
+to the service account only. There is no public TCP listener, cross-user
+prefix cache, session ID in the activations, eviction of another connection,
+or fallback to an unshared worker. The same code automatically places the
+resident model on the CPU if CUDA initialization or preflight fails.

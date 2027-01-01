@@ -445,6 +445,63 @@ matched pair of external clients and an updated chat executable, the local
 project image also generated tokens on both GPUs and with either side on
 CPU. These measurements describe the local installation.
 
+Shared server weights (multiple users)
+======================================
+
+The optional resident SNBK v11 worker serves several simultaneous SSH
+connections from one set of model weights and reusable GPU graphs. On the
+server, each connection owns its full-attention cache, recurrent state,
+positions and checkpoint slots. The recurrent GPU tensors are copied
+device-to-device between private slots and the shared graph; a FIFO ticket
+scheduler admits one compute frame at a time. Network I/O does not hold
+the compute ticket. No prompt, token ID or user identifier is added to the
+SNBK network protocol. The client still owns block 0, its tokenizer, PLE,
+head, sampling and local checkpoints.
+
+In shared mode the declared context remains 1,048,576 positions per
+connection, while the server initially allocates only 4096 cache positions
+and grows geometrically. The aggregate cache/device budget includes all sessions
+and transient cache growth; private host checkpoint slots have a separate
+per-connection budget. An admission or growth that cannot fit is
+refused without evicting another user's state. With auto placement the
+resident model is loaded on CUDA if it fits, otherwise on the CPU. A live
+CUDA daemon is not silently replaced or duplicated on CPU when it fills.
+
+For a private shared deployment on the inference host, install the
+``snr-block-server`` binary and ``src/server/snr/scripts/snr-shared-worker``
+under an operator-owned directory (mode 0700). Put the daemon arguments in
+``worker.args``, one argument per line, including the ordered ``--shard``
+paths, ``--backend auto``, ``--protocol 11``,
+``--vectorized-prefill 1``, ``--blocks 40``, ``--context 1048576``,
+``--memory-limit`` and the corresponding HC directory. Optionally set
+``--max-sessions 3`` and ``--initial-context 4096`` there.
+The service account can run the following commands on the server:
+
+.. code-block:: console
+
+   ./snr-shared-worker --shared-start
+   ./snr-shared-worker --shared-status
+   ./snr-shared-worker --shared-stop
+
+The last command interrupts serving connections; use it only during
+maintenance. Set ``SPEARKA_SNR_WORKER`` on each client to the absolute path
+of ``snr-shared-worker``. The other SNR settings must match the daemon.
+If the daemon is not running the first proxy starts it under a file lock;
+subsequent SSH connections reuse it. A private Unix socket and an exact
+model-configuration handshake prevent accidentally connecting different
+models. The qualification uses separate client sessions under the existing
+SSH service account; provisioning distinct UNIX accounts requires an
+explicit server authorization policy, not a public socket.
+
+On REDS, one CUDA daemon with no active client used 34,898 MiB; three
+simultaneous clients with about 10,000 input positions each used 36,282 MiB
+at the end of background prefill. In short matched tests the three clients'
+two successive requests each produced byte-identical logits and token IDs
+to the corresponding single-client runs. Three complete 1M-position
+contexts cannot fit simultaneously on the current 96 GiB device; the
+actual admissible aggregate depends on allocated caches, device memory
+and the configured limit.
+
 Background prefill at chat startup
 ==================================
 

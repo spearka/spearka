@@ -477,3 +477,53 @@ prefill evaluated 64 positions in 4.926 s; the real 141-position prompt
 reused all 64, evaluated 77 in 5.810 s, and answered 4 to the arithmetic
 question. Exit 0. The context and default production placement are unchanged.
 Artifact: bg-prefill-v1/cpu.
+
+### Shared resident weights (2027-01-01)
+
+Isolated CUDA worker on REDS, SNBK v11, 40 blocks (local block 0),
+1,048,576 negotiated positions, batch 128, three admitted SSH connections,
+64-position initial physical caches to exercise growth. One daemon held
+34,898 MiB after loading. For distinct synthetic prompts A/B/C, compare
+two successive requests from each client alone, with two clients and
+with three clients. All ten matched concurrent request pairs had
+byte-identical token files and FP32 last-logits files to their respective
+single-client references. The second requests reused 213 of 236
+positions. The first request generated 32 tokens per client; per-client
+generation rates were 17.0–17.5 tok/s alone, 15.2–16.8 with two,
+12.6–15.5 with three. All clients used CPU placement on the same laptop
+to avoid local GPU contention; the server was CUDA. Aggregate first
+request throughput including remaining prefill (32/64/96 tokens divided
+by the slowest matching request wall time) was approximately 10.6,
+17.1 and 21.3 tok/s. These are short-prompt measurements, not maximum
+server-only decode throughput.
+
+Three concurrent 10,061-position prompts prefilled 8,192 positions
+each in the background, then generated 32 tokens each. The 10,115-position
+follow-ups reused 10,092 positions, evaluating 23 new prefill tokens
+in 0.31–0.39 s. Server VRAM sampled with three warm caches was 36,282 MiB.
+Cache growth from 64 to 12,288 positions passed. Admission rejected a
+mismatched worker configuration and a fourth connection, then admitted
+a new connection after one closed. The context limit is unchanged;
+three filled 1M caches cannot fit on this GPU.
+
+Forced unavailable remote device 63 selected CPU in a separate daemon
+with a 2048-position test context. Two simultaneous clients both completed
+two requests; their token and logits files were byte-identical to their
+own CPU single-client references. The managed launcher started this daemon
+on demand; it was subsequently stopped without affecting the other services.
+The dense/QSA cache-growth and alternating recurrent-slot fixtures passed.
+
+Artifacts: build/qualification-20270101-shared/{bench.log,summary.json,
+long.log,long-summary.json,cpu.log,unit-test.log}. Reproducible opt-in
+synthetic test: src/server/snr/tests/shared_sessions.py.
+
+The managed production daemon was then started with initial capacity 4096
+and the full 1,048,576-position profile. In a real project Docker
+`spearka-chat` session, both placements selected CUDA. Startup prefill
+computed 4608 positions; the first request's different tool view reused
+256 of 16664 positions. The actual `read_file README.md` call succeeded.
+Its follow-up restored 16689 of 17265 positions, evaluated only 576
+in 3.4685 s. The answer abbreviated the source title "Welcome to
+OpenCN Framework" as "OpenCN Framework"; this is an answer-level
+imprecision, not an exact title quotation. The session exited 0; the shared daemon remained resident. The affected legacy
+single-stream worker fixture also passed, and Sphinx built without warnings.

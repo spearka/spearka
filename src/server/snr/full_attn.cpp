@@ -334,6 +334,41 @@ int Stage::open(Sequence *sequence, int64_t capacity) const
 	return 0;
 }
 
+int Stage::grow(Sequence *sequence, int64_t capacity) const
+{
+	if (sequence->owner != this || capacity <= sequence->capacity)
+		return SP_RAISE_INT(&ValueError, "invalid cache growth");
+	std::vector<uint8_t> chunk(4 * 1024 * 1024);
+	Sequence next;
+	if (open(&next, capacity) < 0)
+		return -1;
+	const ggml_tensor *src[] = {sequence->keys, sequence->values, sequence->raw, sequence->pooled};
+	ggml_tensor *dst[] = {next.keys, next.values, next.raw, next.pooled};
+	/* Bounded staging, even for a long context; copy only valid FP16 rows. */
+	for (size_t i = 0; i < 4; i++) {
+		if (!src[i])
+			continue;
+		const int64_t n = i == 3 ? sequence->tokens / ratio : sequence->tokens;
+		const size_t bytes = static_cast<size_t>(n) * src[i]->nb[1];
+		for (size_t pos = 0; pos < bytes; pos += chunk.size()) {
+			const size_t size = std::min(chunk.size(), bytes - pos);
+			ggml_backend_tensor_get(src[i], chunk.data(), pos, size);
+			ggml_backend_tensor_set(dst[i], chunk.data(), pos, size);
+		}
+	}
+	next.tokens = sequence->tokens;
+	using std::swap;
+	swap(sequence->ctx, next.ctx);
+	swap(sequence->buffer, next.buffer);
+	swap(sequence->keys, next.keys);
+	swap(sequence->values, next.values);
+	swap(sequence->raw, next.raw);
+	swap(sequence->pooled, next.pooled);
+	swap(sequence->capacity, next.capacity);
+	next.close();
+	return 0;
+}
+
 void Sequence::close(void)
 {
 	if (buffer)

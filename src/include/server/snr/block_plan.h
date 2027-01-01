@@ -40,6 +40,7 @@ public:
 	/** @brief The recurrent states and the whole attention caches. */
 
 	uint64_t states = 0;
+	uint64_t recurrent_states = 0; /**< Fixed private recurrent storage. */
 
 	/**
 	 * @brief Reads the headers of all the shards. No weight is read or allocated.

@@ -1,6 +1,6 @@
 /* SPDX-License-Identifier: Apache-2.0 */
 /* Copyright (c) 2026 REDS Institute (HEIG-VD), Author: daniel.rossier@heig-vd.ch */
-/* Worker of the first Qwen4exp blocks: one SNBK connection, one sequence, standard streams. */
+/* SNBK block worker: private streams or resident weights with private connection states. */
 
 #include <common/snr/block.h>
 #include <client/snr/hc.h>
@@ -20,6 +20,15 @@
 
 #include <fcntl.h>
 #include <sys/stat.h>
+#include <sys/socket.h>
+#include <sys/un.h>
+#include <poll.h>
+#include <signal.h>
+#include <cerrno>
+#include <atomic>
+#include <mutex>
+#include <set>
+#include <condition_variable>
 #include <unistd.h>
 #include <chrono>
 #include <cstdio>
@@ -36,14 +45,13 @@ static_assert(max_persistent_context <= attention::max_positions);
 /**
  * @brief The two stages of one block and its own state.
  *
- * A linear block uses mixer and state, a full-attention one full and cache.
+ * Stages own weights and graphs; the active connection supplies its mutable state.
  */
 
 struct BlockStages {
 	linear::RecurrentStage mixer = {};
-	linear::RecurrentState state = {};
 	attention::Stage full = {};
-	attention::Sequence cache;
+	struct BlockPrivate *sequence = nullptr;
 	bool cached = false;
 	moe::Stage mixture = {};
 	hc::HyperConnection attn_hc = {}, ffn_hc = {};
@@ -55,34 +63,57 @@ struct BlockCheckpoint {
 	attention::Snapshot full;
 };
 
+/** @brief Only mutable inference state belongs to a connection. */
+struct BlockPrivate {
+	linear::RecurrentState state = {};
+	linear::DeviceState device;
+	attention::Sequence cache;
+};
+
+struct ConnectionState {
+	std::deque<BlockPrivate> blocks;
+	std::array<std::vector<BlockCheckpoint>, rolling_slot + 1> saved;
+	std::array<size_t, rolling_slot + 1> saved_bytes = {};
+	uint32_t trial_position = 0;
+	uint32_t context = 0;
+	uint32_t capacity = 0;
+	uint64_t reserved = 0;
+	bool initialized = false;
+	bool shared = false;
+};
+
 /* Host-memory budget for the private checkpoint slots. */
 constexpr size_t grouped_hc_budget = size_t{1024} * 1024 * 1024;
 
 constexpr size_t checkpoint_budget = size_t{1024} * 1024 * 1024;
 
-/** @brief The stages of the blocks 0 to n - 1, for the sequence of the connection. */
+/** @brief The stages of blocks 0 to n - 1, shared by the admitted connections. */
 
 class BlockWorker final : public Stages
 {
 	/* A cache points to its stage, so the blocks must not move. */
 
 	std::deque<BlockStages> blocks;
-	std::array<std::vector<BlockCheckpoint>, rolling_slot + 1> saved;
-	std::array<size_t, rolling_slot + 1> saved_bytes = {};
+	ConnectionState *active = nullptr;
+	uint64_t state_budget = 0, state_reserved = 0, fixed_bytes = 0, cache_bytes = 0;
+	uint32_t model_context = 0, full_count = 0;
+	ggml_backend_t placement = NULL;
+	bool room(uint64_t bytes) const;
+	uint64_t estimate(uint32_t capacity) const;
+	int ensure_capacity(uint32_t rows);
 	moe::Result scratch;
 	bool device_graphs = false;
 	bool vector_prefill = false;
 	std::array<double, 5> prefill_ms = {};
 	size_t prefill_batches = 0;
 	uint32_t first_layer = 0;
-	uint32_t trial_position = 0;
 
 	int create_mixer(BlockStages *block, ggml_backend_t backend,
-			 const std::vector<std::string> &paths, uint32_t layer, uint32_t context);
+			 const std::vector<std::string> &paths, uint32_t layer);
 
 public:
 	/**
-	 * @brief Loads the stages and starts the sequence. Call close() even on failure.
+	 * @brief Loads the stages once. Open a connection state separately; close even on failure.
 	 *
 	 * @param plan     Blocks to load, from block 0, and the attention of each.
 	 * @param context  Size of the attention caches, in tokens.
@@ -95,9 +126,14 @@ public:
 	int create(ggml_backend_t backend, const std::vector<std::string> &paths,
 		   const BlockPlan &plan, uint32_t context, const std::string &hc_dir, bool first_on_client, bool vectorized, bool speculative);
 
-	/** @brief Releases the states and the weights, not the backend. */
+	/** @brief Releases the weights and graphs, not the backend or the private states. */
 
 	void close(void);
+	void shared_budget(const BlockPlan &plan, uint32_t context, uint64_t bytes);
+	int open_state(ConnectionState *state, uint32_t context, uint32_t initial, bool shared);
+	void release_state(ConnectionState *state);
+	void activate(ConnectionState *state);
+
 
 	int attention(uint32_t layer, const std::vector<float> &row,
 		      std::vector<float> *result) override;
@@ -111,7 +147,7 @@ public:
 };
 
 /**
- * @brief Loads the token mixer of a block and starts its state.
+ * @brief Loads the token mixer of a block, without opening a private state.
  *
  * The plan gives the kind of the block in cached. Each loader also refuses a block of the
  * other kind.
@@ -120,21 +156,19 @@ public:
  */
 
 int BlockWorker::create_mixer(BlockStages *block, ggml_backend_t backend,
-			      const std::vector<std::string> &paths, uint32_t layer,
-			      uint32_t context)
+			      const std::vector<std::string> &paths, uint32_t layer)
 {
 	if (block->cached) {
 		if (attention::Stage::create(&block->full, backend, paths, layer) < 0)
 			return -1;
 
-		return block->full.open(&block->cache, context);
+		return 0;
 	}
 
 	if (linear::RecurrentStage::create(&block->mixer, backend, paths, layer) < 0)
 		return -1;
 	if (!ggml_backend_is_cpu(backend) && block->mixer.enable_device_state() < 0)
 		return -1;
-	block->mixer.reset(&block->state);
 
 	return 0;
 }
@@ -151,6 +185,8 @@ int BlockWorker::create(ggml_backend_t backend, const std::vector<std::string> &
 	device_graphs = cuda;
 	vector_prefill = cuda && vectorized;
 	first_layer = first_on_client ? 1 : 0;
+	model_context = context;
+	placement = backend;
 
 	for (layer = 0; layer < plan.full.size(); layer++) {
 		BlockStages &block = blocks.emplace_back();
@@ -158,7 +194,8 @@ int BlockWorker::create(ggml_backend_t backend, const std::vector<std::string> &
 		if (layer < first_layer)
 			continue;
 		block.cached = plan.full[layer];
-		if (create_mixer(&block, backend, paths, layer, context) < 0 ||
+		full_count += block.cached;
+		if (create_mixer(&block, backend, paths, layer) < 0 ||
 		    moe::Stage::create(&block.mixture, backend, paths, layer) < 0)
 			return -1;
 
@@ -201,9 +238,130 @@ void BlockWorker::close(void)
 		block.attn_hc.close();
 		block.ffn_hc.close();
 		block.mixture.close();
-		block.cache.close();
 		block.full.close();
 	}
+}
+
+void BlockWorker::shared_budget(const BlockPlan &plan, uint32_t context, uint64_t bytes)
+{
+	state_budget = bytes;
+	fixed_bytes = plan.recurrent_states;
+	cache_bytes = plan.states - fixed_bytes;
+	model_context = context;
+}
+
+uint64_t BlockWorker::estimate(uint32_t capacity) const
+{
+	const uint64_t cells = (static_cast<uint64_t>(capacity) + 255) / 256;
+	const uint64_t maximum = (static_cast<uint64_t>(model_context) + 255) / 256;
+	return fixed_bytes + (cache_bytes * cells + maximum - 1) / maximum;
+}
+
+bool BlockWorker::room(uint64_t bytes) const
+{
+	if (device_graphs) {
+		size_t available = 0, total = 0;
+		ggml_backend_dev_memory(ggml_backend_get_device(placement), &available, &total);
+		return available >= device_margin && bytes <= available - device_margin;
+	}
+	return true;
+}
+
+int BlockWorker::open_state(ConnectionState *state, uint32_t context, uint32_t initial, bool shared)
+{
+	state->context = context;
+	state->capacity = initial;
+	state->shared = shared;
+	if (shared) {
+		const uint64_t bytes = estimate(initial);
+		if (bytes > state_budget - state_reserved || !room(bytes))
+			return SP_RAISE_INT(&MemoryError, "SNR shared session memory budget exhausted");
+		state_reserved += bytes;
+		state->reserved = bytes;
+	}
+	state->blocks.resize(blocks.size());
+	for (size_t i = first_layer; i < blocks.size(); i++) {
+		BlockStages &block = blocks[i];
+		BlockPrivate &seq = state->blocks[i];
+		if (block.cached) {
+			if (block.full.open(&seq.cache, initial) < 0)
+				return -1;
+		} else if (shared) {
+			block.mixer.init_state(&seq.state);
+			if (block.mixer.open_slot(&seq.device) < 0)
+				return -1;
+		}
+	}
+	return 0;
+}
+
+void BlockWorker::release_state(ConnectionState *state)
+{
+	if (active == state) {
+		active = nullptr;
+		for (BlockStages &block : blocks)
+			block.sequence = nullptr;
+	}
+	for (BlockPrivate &seq : state->blocks) {
+		seq.cache.close();
+		seq.device.close();
+	}
+	state_reserved -= state->reserved;
+	state->reserved = 0;
+	state->blocks.clear();
+}
+
+void BlockWorker::activate(ConnectionState *state)
+{
+	if (active == state)
+		return;
+	for (size_t i = first_layer; i < blocks.size(); i++) {
+		BlockStages &block = blocks[i];
+		BlockPrivate &seq = state->blocks[i];
+		if (!block.cached) {
+			if (active && active->shared)
+				block.mixer.copy_slot(&active->blocks[i].device, false);
+			if (state->shared)
+				block.mixer.copy_slot(&seq.device, true);
+			else if (!state->initialized)
+				block.mixer.reset(&seq.state);
+		}
+		block.sequence = &seq;
+	}
+	state->initialized = true;
+	active = state;
+}
+
+int BlockWorker::ensure_capacity(uint32_t rows)
+{
+	if (!active->shared)
+		return 0;
+	uint64_t end = 0;
+	for (size_t i = first_layer; i < blocks.size(); i++)
+		if (blocks[i].cached) {
+			end = static_cast<uint64_t>(blocks[i].sequence->cache.tokens) + rows;
+			break;
+		}
+	if (end <= active->capacity)
+		return 0;
+	if (end > active->context)
+		return SP_RAISE_INT(&ValueError, "shared SNR context exceeded");
+	const uint32_t capacity = static_cast<uint32_t>(std::min<uint64_t>(active->context,
+		std::max<uint64_t>(end, static_cast<uint64_t>(active->capacity) * 2)));
+	const uint64_t bytes = estimate(capacity);
+	const uint64_t transient = (active->reserved - fixed_bytes + full_count - 1) / full_count;
+	if (bytes - active->reserved + transient > state_budget - state_reserved ||
+	    !room(bytes - active->reserved + transient))
+		return SP_RAISE_INT(&MemoryError, "SNR shared cache growth exceeds memory budget");
+	state_reserved += bytes - active->reserved;
+	active->reserved = bytes;
+	for (size_t i = first_layer; i < blocks.size(); i++)
+		if (blocks[i].cached && blocks[i].full.grow(&blocks[i].sequence->cache, capacity) < 0)
+			return -1;
+	active->capacity = capacity;
+	fprintf(stderr, "SNBK shared cache capacity=%u reserved_bytes=%llu\n", capacity,
+		static_cast<unsigned long long>(state_reserved));
+	return 0;
 }
 
 int BlockWorker::attention(uint32_t layer, const std::vector<float> &row,
@@ -211,8 +369,8 @@ int BlockWorker::attention(uint32_t layer, const std::vector<float> &row,
 {
 	BlockStages &block = blocks[layer];
 
-	return block.cached ? block.full.run(row, &block.cache, result) :
-			      block.mixer.run(row, &block.state, result);
+	return block.cached ? block.full.run(row, &block.sequence->cache, result) :
+			      block.mixer.run(row, &block.sequence->state, result);
 }
 
 int BlockWorker::experts(uint32_t layer, const std::vector<float> &row,
@@ -233,6 +391,8 @@ int BlockWorker::grouped(const std::vector<std::vector<float>> &rows,
 {
 	if (blocks.size() != main_blocks || rows.empty())
 		return SP_RAISE_INT(&ValueError, "invalid grouped worker state");
+	if (ensure_capacity(static_cast<uint32_t>(rows.size())) < 0)
+		return -1;
 	*results = rows;
 	if (vector_prefill && rows.size() > 1)
 		prefill_batches++;
@@ -259,7 +419,7 @@ int BlockWorker::grouped(const std::vector<std::vector<float>> &rows,
 			if (block.cached) {
 				/* Bound the size of a mask to ~16M cells regardless of context.
 				 * A single row retains the already qualified decode path. */
-				const size_t limit = 16 * 1024 * 1024 / (static_cast<size_t>(block.cache.tokens) + count + 256);
+				const size_t limit = 16 * 1024 * 1024 / (static_cast<size_t>(block.sequence->cache.tokens) + count + 256);
 				const size_t chunk = std::max<size_t>(1, std::min(count, limit));
 				attended.reserve(count * hidden);
 				for (size_t i = 0; i < count; i += chunk) {
@@ -293,7 +453,7 @@ int BlockWorker::grouped(const std::vector<std::vector<float>> &rows,
 		for (auto &row : *results) {
 			std::vector<float> mixed, inject, result, middle;
 			if (device_graphs && !block.cached) {
-				if (block.mixer.run_mixed(row, &block.state, &inject, &result) < 0)
+				if (block.mixer.run_mixed(row, &block.sequence->state, &inject, &result) < 0)
 					return -1;
 			} else if (block.attn_hc.pre(row, &mixed, &inject) < 0 ||
 				   attention(layer, mixed, &result) < 0) {
@@ -317,14 +477,14 @@ int BlockWorker::checkpoint(uint32_t slot, uint32_t position)
 	for (size_t index = first_layer; index < blocks.size(); index++) {
 		const BlockStages &block = blocks[index];
 		if (block.cached) {
-			if (block.cache.tokens != position)
+			if (block.sequence->cache.tokens != position)
 				return SP_RAISE_INT(&ValueError, "misaligned full-attention state");
 			if (slot <= checkpoint_slots)
-				bytes += block.full.snapshot_bytes(block.cache);
+				bytes += block.full.snapshot_bytes(block.sequence->cache);
 		} else {
-			if (block.state.input.tokens != position)
+			if (block.sequence->state.input.tokens != position)
 				return SP_RAISE_INT(&ValueError, "misaligned recurrent state");
-			bytes += sizeof(float) * (block.state.input.history.size() + block.state.delta.size());
+			bytes += sizeof(float) * (block.sequence->state.input.history.size() + block.sequence->state.delta.size());
 		}
 	}
 	if (slot == trial_slot && device_graphs) {
@@ -333,34 +493,34 @@ int BlockWorker::checkpoint(uint32_t slot, uint32_t position)
 		for (size_t i = first_layer; i < blocks.size(); i++)
 			if (!blocks[i].cached && blocks[i].mixer.copy_trial(false) < 0)
 				return -1;
-		trial_position = position;
+		active->trial_position = position;
 		return 0;
 	}
 	for (uint32_t i = 1; i <= rolling_slot; i++)
 		if (i != slot)
-			others += saved_bytes[i];
+			others += active->saved_bytes[i];
 	if (bytes > checkpoint_budget - others)
 		return SP_RAISE_INT(&MemoryError, "SNR checkpoint memory budget exceeded");
 	try {
 		/* Release the old allocation first so replacement never exceeds the budget. */
-		std::vector<BlockCheckpoint>().swap(saved[slot]);
-		saved_bytes[slot] = 0;
-		saved[slot].resize(blocks.size());
+		std::vector<BlockCheckpoint>().swap(active->saved[slot]);
+		active->saved_bytes[slot] = 0;
+		active->saved[slot].resize(blocks.size());
 		for (size_t i = first_layer; i < blocks.size(); i++) {
 			const BlockStages &block = blocks[i];
-			BlockCheckpoint &state = saved[slot][i];
+			BlockCheckpoint &state = active->saved[slot][i];
 			if (block.cached) {
 				/* Trial and rolling slots are valid only on this live branch. */
 				if (slot > checkpoint_slots)
 					state.full.tokens = position;
-				else if (block.full.save(block.cache, &state.full) < 0)
+				else if (block.full.save(block.sequence->cache, &state.full) < 0)
 					return -1;
 			} else {
-				if (block.mixer.save(block.state, &state.linear) < 0)
+				if (block.mixer.save(block.sequence->state, &state.linear) < 0)
 					return -1;
 			}
 		}
-		saved_bytes[slot] = bytes;
+		active->saved_bytes[slot] = bytes;
 	} catch (const std::bad_alloc &) {
 		return SP_RAISE_INT(&MemoryError, "cannot allocate SNR checkpoint");
 	}
@@ -370,41 +530,41 @@ int BlockWorker::checkpoint(uint32_t slot, uint32_t position)
 int BlockWorker::restore(uint32_t slot, uint32_t position)
 {
 	if (slot == trial_slot && device_graphs) {
-		if (!position || trial_position != position)
+		if (!position || active->trial_position != position)
 			return SP_RAISE_INT(&ValueError, "invalid device trial position");
 		for (size_t i = first_layer; i < blocks.size(); i++) {
 			BlockStages &block = blocks[i];
 			if (block.cached) {
-				if (block.full.truncate(&block.cache, position) < 0)
+				if (block.full.truncate(&block.sequence->cache, position) < 0)
 					return -1;
 			} else {
 				if (block.mixer.copy_trial(true) < 0)
 					return -1;
-				block.state.input.tokens = position;
+				block.sequence->state.input.tokens = position;
 			}
 		}
-		trial_position = 0;
+		active->trial_position = 0;
 		return 0;
 	}
-	if (slot > rolling_slot || (slot && saved[slot].size() != blocks.size()) ||
+	if (slot > rolling_slot || (slot && active->saved[slot].size() != blocks.size()) ||
 	    (!slot && position))
 		return SP_RAISE_INT(&ValueError, "invalid checkpoint restore");
 	for (size_t i = first_layer; i < blocks.size(); i++) {
 		BlockStages &block = blocks[i];
 		if (block.cached) {
 			const attention::Snapshot empty;
-			const auto &state = slot ? saved[slot][i].full : empty;
+			const auto &state = slot ? active->saved[slot][i].full : empty;
 			if (state.tokens != position)
 				return SP_RAISE_INT(&ValueError, "invalid attention checkpoint position");
-			if ((slot > checkpoint_slots ? block.full.truncate(&block.cache, position) :
-			     block.full.restore(&block.cache, state)) < 0)
+			if ((slot > checkpoint_slots ? block.full.truncate(&block.sequence->cache, position) :
+			     block.full.restore(&block.sequence->cache, state)) < 0)
 				return -1;
 		} else if (slot) {
-			if (saved[slot][i].linear.input.tokens != position)
+			if (active->saved[slot][i].linear.input.tokens != position)
 				return SP_RAISE_INT(&ValueError, "invalid recurrent checkpoint position");
-			block.mixer.restore(saved[slot][i].linear, &block.state);
+			block.mixer.restore(active->saved[slot][i].linear, &block.sequence->state);
 		} else {
-			block.mixer.reset(&block.state);
+			block.mixer.reset(&block.sequence->state);
 		}
 	}
 	return 0;
@@ -426,6 +586,8 @@ struct Options {
 	Mode mode;
 	std::vector<std::string> paths;
 	std::string hc_dir;
+	std::string listen_path, connect_path;
+	unsigned max_sessions = 3, initial_context = 4096;
 };
 
 /** @brief Parses the worker arguments. @exception ValueError on invalid options. */
@@ -444,6 +606,16 @@ static int block_options(int argc, char **argv, Options *opts)
 		value = argv[i + 1];
 		if (!strcmp(key, "--shard")) {
 			opts->paths.emplace_back(value);
+		} else if (!strcmp(key, "--listen") && *value == '/' && opts->listen_path.empty()) {
+			opts->listen_path = value;
+		} else if (!strcmp(key, "--connect") && *value == '/' && opts->connect_path.empty()) {
+			opts->connect_path = value;
+		} else if (!strcmp(key, "--max-sessions")) {
+			if (ffn::FfnProtocol::number(value, 1, 32, &opts->max_sessions) < 0)
+				return -1;
+		} else if (!strcmp(key, "--initial-context")) {
+			if (ffn::FfnProtocol::number(value, 1, max_persistent_context, &opts->initial_context) < 0)
+				return -1;
 		} else if (!strcmp(key, "--hc-dir") && *value == '/' && opts->hc_dir.empty()) {
 			opts->hc_dir = value;
 		} else if (!strcmp(key, "--vectorized-prefill") && !strcmp(value, "1")) {
@@ -491,6 +663,10 @@ static int block_options(int argc, char **argv, Options *opts)
 		return SP_RAISE_INT(&ValueError, "SNBK v11 requires vectorized prefill");
 	if (opts->vectorized && (!grouped_version(opts->mode.version) || opts->mode.version == speculative_version))
 		return SP_RAISE_INT(&ValueError, "vectorized prefill needs SNBK v8, v9 or v11");
+	if ((!opts->listen_path.empty() || !opts->connect_path.empty()) &&
+	    (opts->mode.version != vector_prefill_version || !opts->memory_limit ||
+	     (!opts->listen_path.empty() && !opts->connect_path.empty())))
+		return SP_RAISE_INT(&ValueError, "shared SNR requires v11, a memory limit and one socket mode");
 	if (!opts->cuda)
 		return 0;
 	if (opts->mode.version == batch_version)
@@ -662,6 +838,297 @@ static void block_fallback(void)
 	sp_err_clear();
 }
 
+/** @brief A canonical private handshake binds a proxy to the exact daemon model. */
+static std::string shared_identity(const Options &opts)
+{
+	std::string result = std::to_string(opts.mode.version) + ":" +
+		std::to_string(opts.mode.blocks) + ":" + std::to_string(opts.mode.context) + ":" +
+		std::to_string(opts.threads) + ":" + std::to_string(opts.memory_limit) + ":" +
+		std::to_string(opts.device) + ":" + std::to_string(opts.cuda) + ":" +
+		std::to_string(opts.automatic) + ":" + std::to_string(opts.vectorized);
+	auto add = [&](const std::string &part) {
+		result += ":" + std::to_string(part.size()) + ":" + part;
+	};
+	add(opts.hc_dir);
+	for (const auto &path : opts.paths)
+		add(path);
+	return result;
+}
+
+/** @brief A FIFO ticket admits one frame's compute at a time; I/O stays concurrent. */
+class SharedGate {
+	std::mutex mutex;
+	std::condition_variable changed;
+	uint64_t next = 0, serving = 0;
+public:
+	class Guard {
+		SharedGate &gate;
+	public:
+		explicit Guard(SharedGate &g) : gate(g) {
+			std::unique_lock<std::mutex> lock(g.mutex);
+			const uint64_t ticket = g.next++;
+			g.changed.wait(lock, [&] { return ticket == g.serving; });
+		}
+		~Guard() {
+			std::lock_guard<std::mutex> lock(gate.mutex);
+			gate.serving++;
+			gate.changed.notify_all();
+		}
+		Guard(const Guard &) = delete;
+	};
+};
+
+struct SharedServer {
+	BlockWorker &worker;
+	const Options &opts;
+	uint32_t backend;
+	std::string identity;
+	SharedGate gate;
+	std::atomic<unsigned> count{0};
+	std::mutex connections_mutex;
+	std::set<int> connections;
+
+	SharedServer(BlockWorker &w, const Options &o, uint32_t b)
+		: worker(w), opts(o), backend(b), identity(shared_identity(o)) {}
+};
+
+class SharedConnection final : public Stages {
+public:
+	SharedServer &server;
+	int fd;
+	ConnectionState state;
+	SharedConnection(SharedServer &s, int socket) : server(s), fd(socket) {}
+
+	int attention(uint32_t, const std::vector<float> &, std::vector<float> *) override {
+		return SP_RAISE_INT(&ValueError, "shared worker requires grouped frames");
+	}
+	int experts(uint32_t, const std::vector<float> &, std::vector<float> *) override {
+		return SP_RAISE_INT(&ValueError, "shared worker requires grouped frames");
+	}
+	int grouped(const std::vector<std::vector<float>> &rows,
+		    std::vector<std::vector<float>> *results) override {
+		SharedGate::Guard guard(server.gate);
+		server.worker.activate(&state);
+		return server.worker.grouped(rows, results);
+	}
+	int checkpoint(uint32_t slot, uint32_t position) override {
+		SharedGate::Guard guard(server.gate);
+		server.worker.activate(&state);
+		return server.worker.checkpoint(slot, position);
+	}
+	int restore(uint32_t slot, uint32_t position) override {
+		SharedGate::Guard guard(server.gate);
+		server.worker.activate(&state);
+		return server.worker.restore(slot, position);
+	}
+};
+
+/** @brief Private socket handshake, with the same deadline as an SNBK frame. */
+static bool shared_check(int fd, const std::string &identity)
+{
+	uint8_t header[4];
+	if (ffn::FfnProtocol::transfer(fd, header, sizeof(header), false, false) < 0)
+		return false;
+	const uint32_t size = ffn::FfnProtocol::get32(header);
+	if (size != identity.size() || size > 65536)
+		return false;
+	std::string incoming(size, '\0');
+	if (ffn::FfnProtocol::read_body(fd, reinterpret_cast<uint8_t *>(incoming.data()), size) < 0)
+		return false;
+	return incoming == identity;
+}
+
+static void *shared_client(void *arg)
+{
+	auto *connection = static_cast<SharedConnection *>(arg);
+	SharedServer &server = connection->server;
+	const int fd = connection->fd;
+	int rc = -1;
+	try {
+		if (shared_check(fd, server.identity)) {
+			SharedGate::Guard guard(server.gate);
+			rc = server.worker.open_state(&connection->state, server.opts.mode.context,
+				std::min(server.opts.mode.context, server.opts.initial_context), true);
+		}
+		uint8_t ack = rc == 0 ? 0 : 1;
+		if (ffn::FfnProtocol::transfer(fd, &ack, 1, true, false) == 1 && !rc) {
+			fprintf(stderr, "SNBK shared session admitted active=%u\n", server.count.load());
+			rc = BlockProtocol::serve(fd, fd, server.backend, connection, server.opts.mode);
+		}
+	} catch (const std::bad_alloc &) {
+		rc = SP_RAISE_INT(&MemoryError, "SNR shared session allocation failed");
+	}
+	if (rc < 0)
+		fprintf(stderr, "SNBK shared session closed with error: %s\n", sp_err_msg());
+	{
+		SharedGate::Guard guard(server.gate);
+		server.worker.release_state(&connection->state);
+	}
+	{
+		std::lock_guard<std::mutex> lock(server.connections_mutex);
+		server.connections.erase(fd);
+		close(fd);
+	}
+	delete connection;
+	const unsigned remaining = --server.count;
+	fprintf(stderr, "SNBK shared session closed active=%u\n", remaining);
+	sp_err_clear();
+	return nullptr;
+}
+
+static int shared_address(const std::string &path, struct sockaddr_un *addr)
+{
+	if (path.size() >= sizeof(addr->sun_path))
+		return SP_RAISE_INT(&ValueError, "SNR socket path is too long");
+	addr->sun_family = AF_UNIX;
+	memcpy(addr->sun_path, path.c_str(), path.size() + 1);
+	return 0;
+}
+
+static volatile sig_atomic_t shared_stop = 0;
+
+static void shared_signal(int)
+{
+	shared_stop = 1;
+}
+
+static int shared_listen(BlockWorker &worker, const Options &opts, uint32_t backend)
+{
+	struct sockaddr_un addr = {};
+	if (shared_address(opts.listen_path, &addr) < 0)
+		return -1;
+	int listener = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
+	if (listener < 0)
+		return SP_RAISE_INT(&OSError, "cannot create SNR shared socket");
+	mode_t old = umask(0077);
+	const int bound = bind(listener, reinterpret_cast<const sockaddr *>(&addr), sizeof(addr));
+	umask(old);
+	if (bound < 0) {
+		close(listener);
+		return SP_RAISE_INT(&OSError, "cannot bind SNR shared socket (is another daemon running?)");
+	}
+	if (listen(listener, static_cast<int>(opts.max_sessions)) < 0) {
+		close(listener);
+		unlink(opts.listen_path.c_str());
+		return SP_RAISE_INT(&OSError, "cannot listen on SNR shared socket");
+	}
+	struct sigaction stop = {};
+	stop.sa_handler = shared_signal;
+	sigaction(SIGTERM, &stop, NULL);
+	sigaction(SIGINT, &stop, NULL);
+	signal(SIGPIPE, SIG_IGN);
+	SharedServer server(worker, opts, backend);
+	fprintf(stderr, "SNBK shared ready backend=%s sessions=%u context=%u initial=%u\n",
+		backend == backend_cuda ? "cuda" : "cpu", opts.max_sessions, opts.mode.context, opts.initial_context);
+	int result = 0;
+	while (!shared_stop) {
+		struct pollfd ready = {listener, POLLIN, 0};
+		const int available = poll(&ready, 1, 500);
+		if (available < 0 && errno != EINTR) {
+			result = SP_RAISE_INT(&OSError, "SNR shared listener failed");
+			break;
+		}
+		if (available <= 0)
+			continue;
+		const int fd = accept4(listener, nullptr, nullptr, SOCK_CLOEXEC);
+		if (fd < 0)
+			continue;
+		if (server.count.load() >= opts.max_sessions) {
+			fprintf(stderr, "SNBK shared session limit reached\n");
+			close(fd);
+			continue;
+		}
+		auto *connection = new (std::nothrow) SharedConnection(server, fd);
+		if (!connection) {
+			close(fd);
+			continue;
+		}
+		server.count++;
+		{
+			std::lock_guard<std::mutex> lock(server.connections_mutex);
+			server.connections.insert(fd);
+		}
+		unsigned long thread;
+		if (sp_thread_create(&thread, shared_client, connection)) {
+			std::lock_guard<std::mutex> lock(server.connections_mutex);
+			server.connections.erase(fd);
+			close(fd);
+			delete connection;
+			server.count--;
+			continue;
+		}
+		sp_thread_detach(thread);
+	}
+	close(listener);
+	unlink(opts.listen_path.c_str());
+	{
+		std::lock_guard<std::mutex> lock(server.connections_mutex);
+		for (int fd : server.connections)
+			shutdown(fd, SHUT_RDWR);
+	}
+	while (server.count.load())
+		usleep(10000);
+	return result;
+}
+
+/** @brief Relay an already authorized SSH stream without changing SNBK frames. */
+static int shared_proxy(const Options &opts, int out)
+{
+	struct sockaddr_un addr = {};
+	if (shared_address(opts.connect_path, &addr) < 0)
+		return -1;
+	int fd = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
+	if (fd < 0)
+		return SP_RAISE_INT(&OSError, "cannot create SNR proxy socket");
+	signal(SIGPIPE, SIG_IGN);
+	int rc = -1;
+	if (connect(fd, reinterpret_cast<const sockaddr *>(&addr), sizeof(addr)) < 0) {
+		close(fd);
+		return SP_RAISE_INT(&OSError, "SNR shared worker unavailable");
+	}
+	std::string identity = shared_identity(opts);
+	uint8_t header[4], ack = 1;
+	ffn::FfnProtocol::put32(header, static_cast<uint32_t>(identity.size()));
+	if (ffn::FfnProtocol::transfer(fd, header, 4, true, false) < 0 ||
+	    ffn::FfnProtocol::transfer(fd, reinterpret_cast<uint8_t *>(identity.data()), identity.size(), true, false) < 0 ||
+	    ffn::FfnProtocol::transfer(fd, &ack, 1, false, false) < 0 || ack) {
+		close(fd);
+		return SP_RAISE_INT(&RuntimeError, "SNR shared admission refused (capacity or configuration)");
+	}
+	/* FfnProtocol put the socket in non-blocking mode. Relay complete
+	 * available chunks with a bounded write deadline, one direction at a time. */
+	struct pollfd fds[] = {{STDIN_FILENO, POLLIN, 0}, {fd, POLLIN, 0}};
+	uint8_t buf[65536];
+	for (;;) {
+		const int ready = poll(fds, 2, -1);
+		if (ready < 0 && errno == EINTR)
+			continue;
+		if (ready <= 0)
+			break;
+		if (fds[0].revents) {
+			const ssize_t n = read(STDIN_FILENO, buf, sizeof(buf));
+			if (n <= 0) {
+				shutdown(fd, SHUT_WR);
+				fds[0].fd = -1;
+			} else if (ffn::FfnProtocol::transfer(fd, buf, static_cast<size_t>(n), true, false) < 0)
+				break;
+		}
+		if (fds[1].revents) {
+			const ssize_t n = read(fd, buf, sizeof(buf));
+			if (n == 0) { rc = 0; break; }
+			if (n < 0) {
+				if (errno == EAGAIN || errno == EINTR)
+					continue;
+				break;
+			}
+			if (ffn::FfnProtocol::transfer(out, buf, static_cast<size_t>(n), true, false) < 0)
+				break;
+		}
+	}
+	close(fd);
+	return rc;
+}
+
 /** @brief Loads the model, then serves the connection. Never retries after serving starts. */
 static int block_run(const Options &opts, int out)
 {
@@ -702,20 +1169,36 @@ static int block_run(const Options &opts, int out)
 		BlockWorker worker;
 		int rc = worker.create(backend, opts.paths, plan, opts.mode.context, opts.hc_dir, local_first(opts.mode.version), opts.vectorized,
 				       opts.mode.version == speculative_version);
+		ConnectionState single;
+		if (!rc && opts.listen_path.empty())
+			rc = worker.open_state(&single, opts.mode.context, opts.mode.context, false);
 		if (rc < 0 && selected.cuda && selected.automatic &&
 		    (sp_err_is(&MemoryError) || sp_err_is(&RuntimeError))) {
+			worker.release_state(&single);
 			worker.close();
 			ggml_backend_free(backend);
 			block_fallback();
 			selected.cuda = false;
 			continue;
 		}
-		if (!rc) {
+		if (!rc && !opts.listen_path.empty()) {
+			const uint64_t overhead = (selected.cuda ? needed : plan.total()) - plan.states +
+				plan.recurrent_states;
+			const uint64_t budget = static_cast<uint64_t>(opts.memory_limit) * mebibyte;
+			if (budget <= overhead)
+				rc = SP_RAISE_INT(&MemoryError, "SNR shared budget leaves no session memory");
+			else {
+				worker.shared_budget(plan, opts.mode.context, budget - overhead);
+				rc = shared_listen(worker, opts, selected.cuda ? backend_cuda : backend_cpu);
+			}
+		} else if (!rc) {
+			worker.activate(&single);
 			fprintf(stderr, "SNBK ready backend=%s version=%u blocks=%u context=%u\n",
 				selected.cuda ? "cuda" : "cpu", opts.mode.version, opts.mode.blocks, opts.mode.context);
 			rc = BlockProtocol::serve(STDIN_FILENO, out, selected.cuda ? backend_cuda : backend_cpu,
 					  &worker, opts.mode);
 		}
+		worker.release_state(&single);
 		worker.close();
 		ggml_backend_free(backend);
 		return rc;
@@ -734,14 +1217,16 @@ SP_PROGRAM int main(int argc, char **argv)
 	sp_init();
 	if (argc == 2 && !strcmp(argv[1], "--help")) {
 		printf("snr-block-server --shard FILE ... [--blocks N [--context N [--protocol 4|5|6|7|8|9|10]]] [--backend cpu|cuda|auto] "
-		       "[--hc-dir ABSOLUTE] [--device N] [--threads N] [--memory-limit MIB]\n");
+		       "[--hc-dir ABSOLUTE] [--device N] [--threads N] [--memory-limit MIB] "
+		       "[--listen SOCKET [--max-sessions N] [--initial-context N] | --connect SOCKET]\n");
 		return 0;
 	}
 
 	out = snr::block::block_output();
 	if (out >= 0) {
 		if (!snr::block::block_options(argc, argv, &opts))
-			rc = snr::block::block_run(opts, out);
+			rc = opts.connect_path.empty() ? snr::block::block_run(opts, out) :
+				snr::block::shared_proxy(opts, out);
 		close(out);
 	}
 	if (rc < 0) {

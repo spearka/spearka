@@ -243,6 +243,9 @@ public:
 
 	int open(Sequence *sequence, int64_t capacity) const;
 
+	/** @brief Grow a live cache without changing its valid rows. */
+	int grow(Sequence *sequence, int64_t capacity) const;
+
 	/** @brief Number of bytes needed to save the valid rows of an open sequence. */
 	size_t snapshot_bytes(const Sequence &sequence) const;
 

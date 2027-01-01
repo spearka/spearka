@@ -554,6 +554,21 @@ static void test_model(ggml_backend_t backend, const std::vector<std::string> &p
 	      "checkpoint exact empty restore");
 	snapshot.rows[0].pop_back();
 	check_rejected(stage.restore(&seq, snapshot), "checkpoint cache size", "bad checkpoint rejected");
+	/* A shared daemon grows each private cache independently. Preserve every
+	 * FP16 row, including a partial QSA pool, across a physical reallocation. */
+	Sequence growing;
+	snr::attention::Snapshot before, after;
+	check(!stage.open(&growing, 3) && !stage.run(slice(x, 0, 3), &growing, &part),
+	      "shared cache initial allocation");
+	check(!stage.save(growing, &before) && !stage.grow(&growing, count) &&
+	      !stage.save(growing, &after) && before.tokens == after.tokens &&
+	      before.rows == after.rows && growing.capacity == static_cast<int64_t>(count),
+	      "shared cache grows with exact stored rows");
+	check(!stage.restore(&cold, {}) && !stage.run(slice(x, 0, 3), &cold, &part) &&
+	      !stage.run(slice(x, 3, count - 3), &cold, &expected) &&
+	      !stage.run(slice(x, 3, count - 3), &growing, &warm) && warm == expected,
+	      "shared cache growth preserves continuation");
+	growing.close();
 	seq.close();
 	cold.close();
 	stage.close();

@@ -735,6 +735,47 @@ int RecurrentStage::enable_device_state(void)
 	return 0;
 }
 
+void DeviceState::close(void)
+{
+	if (buffer)
+		ggml_backend_buffer_free(buffer);
+	if (ctx)
+		ggml_free(ctx);
+	*this = {};
+}
+
+int RecurrentStage::open_slot(DeviceState *slot) const
+{
+	if (!resident_buffer)
+		return 0;
+	ggml_init_params params = {2 * ggml_tensor_overhead(), NULL, true};
+	slot->ctx = ggml_init(params);
+	if (!slot->ctx)
+		return SP_RAISE_INT(&MemoryError, "cannot allocate private recurrent context");
+	slot->history = ggml_dup_tensor(slot->ctx, resident_history);
+	slot->delta = ggml_dup_tensor(slot->ctx, resident_delta);
+	slot->buffer = ggml_backend_alloc_ctx_tensors(slot->ctx, input.backend);
+	if (!slot->buffer) {
+		slot->close();
+		return SP_RAISE_INT(&MemoryError, "cannot allocate private recurrent state");
+	}
+	ggml_backend_buffer_clear(slot->buffer, 0);
+	return 0;
+}
+
+void RecurrentStage::copy_slot(DeviceState *slot, bool restore) const
+{
+	if (!resident_buffer)
+		return;
+	if (restore) {
+		ggml_backend_tensor_copy(slot->history, resident_history);
+		ggml_backend_tensor_copy(slot->delta, resident_delta);
+	} else {
+		ggml_backend_tensor_copy(resident_history, slot->history);
+		ggml_backend_tensor_copy(resident_delta, slot->delta);
+	}
+}
+
 int RecurrentStage::enable_device_graph(size_t *remaining, ggml_tensor *residual,
 					ggml_tensor *mixed, ggml_tensor *scatter, bool speculative)
 {
@@ -809,10 +850,15 @@ void RecurrentStage::restore(const RecurrentState &snapshot, RecurrentState *sta
 	}
 }
 
-void RecurrentStage::reset(RecurrentState *state) const
+void RecurrentStage::init_state(RecurrentState *state) const
 {
 	input.reset(&state->input);
 	state->delta.assign(static_cast<size_t>(input.head_dim * input.value_dim()), 0.0f);
+}
+
+void RecurrentStage::reset(RecurrentState *state) const
+{
+	init_state(state);
 	if (resident_buffer) {
 		ggml_backend_tensor_set(resident_history, state->input.history.data(), 0, ggml_nbytes(resident_history));
 		ggml_backend_tensor_set(resident_delta, state->delta.data(), 0, ggml_nbytes(resident_delta));
