@@ -332,7 +332,7 @@ supported surface; anything else may change without notice.
 
 .. seealso::
 
-   :ref:`Model backends <backends>` · :ref:`Projects and corpora <projects>` ·
+   :ref:`Native SNR inference <backends>` · :ref:`Projects and corpora <projects>` ·
    Web research and the supervisor: :doc:`/using/web_research` and
    :doc:`/using/supervision`
 

@@ -557,8 +557,14 @@ started again without a bridge; none is started where none ran.
 
 ``spearka-session --auto``, which the operator runs, is neither stopped nor
 started. The session host of a container (``spearka --host-session``) ends with
-that container: the bridge keeps its socket and ``host_command`` runs nothing
-until ``spearka-connect restart --host-session`` gives it another.
+that container, so maintenance refuses to stop it while the bridge depends on
+that socket. Activate an independent host first, using ``spearka-connect
+restart --persistent-host-session``. The controller checks actual command
+execution through the existing socket both before stopping anything and after
+restarting the bridge; a listed but unreachable socket is not success.
+The probe is bounded. Run maintenance independently (for example through its
+user systemd unit), not synchronously inside a ``host_command`` request to the
+same single-command session host.
 
 The deployment is refused before anything stops when:
 

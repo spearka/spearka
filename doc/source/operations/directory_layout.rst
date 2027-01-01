@@ -161,7 +161,7 @@ classes are written.
      - Shared budgets, cancellation, compaction, failure policy, hooks,
        orchestration, planning and reviewer services.
    * - ``models/``
-     - Model backends, thinking policy and inference-service adapters.
+     - Native ModelInference, thinking policy and training-service control.
    * - ``retrieval/``
      - Embeddings and corpus indexing.
    * - ``standard/``
@@ -263,12 +263,12 @@ names one existing directory holding source files.
    * - Runtime Services
      - ``src/client/runtime/``
      -
-   * - Model Backend
+   * - ModelInference
      - ``src/client/models/``
-     - adapters, not weights
-   * - Inference Service
-     - ``server/inference/``
-     - SPEARKA Server side; not ``SpearkaHost``
+     - native SNR session integration, not weights
+   * - SNR block worker
+     - ``src/server/snr/``
+     - remote attention and MoE, not ``SpearkaHost``
    * - Embedding Worker
      - ``server/embed/``
      - SPEARKA Server side; not ``SpearkaHost``
@@ -350,16 +350,16 @@ names one existing directory holding source files.
        completion/                   verdict.cpp, agent_finalization.cpp
        state/                        session_store.cpp, tracing.cpp, workspace_knowledge.cpp
        training/                     training_controller.cpp, training_data.cpp
-       snr/                           experimental SNR client runtime (opt-in)
+       snr/                           native SNR client runtime
        spearka-chat/                   chat.cpp: the chat and its command groups
        spearka-network-watch/          network_watch.cpp
      src/server/                     SPEARKA Server (headers: src/include/server/)
        embed/                        worker.cpp
        spearka-embed-server/           embed_server.cpp
-       snr/                           experimental SNR C++20/GGML runtime (opt-in)
+       snr/                           native SNR C++20/GGML block worker
      src/common/                     sp_*.c: the common library (headers: src/include/common/)
      src/tools/                      image and documentation tools (spearka-tools/tools.cpp)
-     server/inference/               serve.sh, install-llamacpp.sh
+     server/inference/               migration notes for retired service
 
 The directory ``src/client/state/`` contains C++ source files; it
 must not be confused with the mounted persistent state volume (normally

@@ -386,8 +386,8 @@ static void show_host_bridge(const Plan &plan)
 		host.session.empty() ? "off" : "through ", host.session.c_str());
 
 	if (!plan.container.empty() && host.session.find("/spearka-sessions/") != std::string::npos)
-		std::fputs("Its session host is the one of a container and ends with it: host_command "
-			"runs nothing until the bridge is given another.\n", stderr);
+		std::fputs("Its session host ends with the container: maintenance requires "
+			"spearka-connect restart --persistent-host-session.\n", stderr);
 }
 
 /**

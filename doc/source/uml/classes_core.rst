@@ -6,7 +6,7 @@ Classes: coding core and models
 
 Three functional blocks: the Coding Core (``agent/``, with its nested
 ``agent/integration/`` runtime adapter and the copied ``agent/hermes/`` code),
-the Model Backend (``models/``) and Completion / Finalization
+ModelInference (``models/``) and Completion / Finalization
 (``completion/``). Headers are under ``src/include/client/<package>/``, the
 code under ``src/client/<package>/``. Classes of other packages appear as
 name-only boxes in a separate white frame. For the behaviour behind these
@@ -179,8 +179,8 @@ the allowed tools against the ``ToolRegistry``.
 
 .. _uml_classes_core_models_messages:
 
-Model Backend: messages and turns
----------------------------------
+ModelInference: messages and turns
+----------------------------------
 
 .. raw:: html
 
@@ -201,10 +201,10 @@ Model Backend: messages and turns
 
 *Provider-neutral conversation messages, tool definitions and model turns*
 
-The provider-neutral transcript (``models/model_backend.h``) is a list of
+The canonical transcript (``models/model_inference.h``) is a list of
 ``ConversationMessage`` objects, each made of ``ContentBlock`` subclasses
 tagged by ``content_block_kind``; ``ContentBlock`` has no virtual methods, the
-tag selects the subclass. A backend answers with a ``ModelTurn`` whose
+tag selects the subclass. ModelInference answers with a ``ModelTurn`` whose
 ``stop_reason`` drives the runtime: tool use, end of turn, truncation or
 refusal. ``RawTurn`` is the lower-level, OpenAI-shaped answer the coding core's
 loop consumes.
@@ -269,8 +269,8 @@ compatible requests; a divergent prefix invalidates that state.
 
 .. _uml_classes_core_models_service:
 
-Model Backend: inference service control
-----------------------------------------
+Training: external workload control
+-----------------------------------
 
 .. raw:: html
 

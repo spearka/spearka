@@ -29,7 +29,7 @@ Prerequisites
    * - Native embedding encoder
      - ``spearka-embed-native`` for retrieval and indexing
    * - SNR client and worker
-     - local tokenizer, embedding and head; remote block worker — see :ref:`Model backends <backends>`
+     - local tokenizer, embedding and head; remote block worker — see :ref:`Native SNR inference <backends>`
    * - Docker *(container path only)*
      - isolates the commands and bounds their privileges (:ref:`container`)
 
@@ -293,5 +293,5 @@ The test suite runs offline; :ref:`testing` gives the commands.
 
 .. seealso::
 
-   :ref:`Getting started <getting_started>` · :ref:`Model backends <backends>`
+   :ref:`Getting started <getting_started>` · :ref:`Native SNR inference <backends>`
    · :ref:`Configuration reference <configuration>`

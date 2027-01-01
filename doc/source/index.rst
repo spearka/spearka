@@ -90,7 +90,7 @@ The execution path
 The model and its weights
 *************************
 
-- :ref:`The model and its weights <model>`: :ref:`Setting up an inference host <inference_host>`, :ref:`Model serving <model_serving>`, :ref:`Model backends <backends>`, :ref:`Rebuilding the runtime <runtime_bootstrap>`, :ref:`Training and fine-tuning <training>`, :ref:`Model history and what it cost <model_history>`
+- :ref:`The model and its weights <model>`: :ref:`Setting up an inference host <inference_host>`, :ref:`Model serving <model_serving>`, :ref:`Native SNR inference <backends>`, :ref:`Rebuilding the runtime <runtime_bootstrap>`, :ref:`Training and fine-tuning <training>`, :ref:`Model history and what it cost <model_history>`
 
 .. rst-class:: left
 

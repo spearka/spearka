@@ -82,7 +82,7 @@ an operator's question or change request enters through ``spearka-chat`` and
 reaches the reasoning and :term:`control plane`, which draws on two sources of
 evidence kept apart on purpose — the authoritative, normative one (standards,
 in warm) and the implementation one (repositories, corpora, local tools and
-build outputs, in blue).  The model backends only reason; everything that
+build outputs, in blue).  The native SNR model only reasons; everything that
 touches a tree goes through the execution environment and its workspace
 and read/write authorization checks. Docker, not the command classifier,
 provides the physical isolation boundary.  What comes out on the right is either
@@ -92,7 +92,7 @@ refusal to answer when the evidence is insufficient.
 .. figure:: /img/SPEARKA-Infrastructure.svg
    :width: 100%
    :alt: SPEARKA infrastructure: user and session, normative and implementation
-         evidence, model backends, the runtime and control plane, the
+         evidence, native SNR inference, the runtime and control plane, the
          execution environment, and the outputs
 
    The SPEARKA infrastructure.  The two sources of truth — specification and

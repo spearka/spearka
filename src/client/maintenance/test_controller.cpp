@@ -76,6 +76,8 @@ public:
     std::string proc, run_dir;
     int lock = -1, host_attempts = 0;
     bool host_up = false, seize = false, session = false, supported = true;
+    bool session_ready = true, session_lost_on_first_restart = false;
+    int session_probes = 0;
     std::vector<std::string> host_started;
 
 	// A session of the bridge works, which only the bridge tells; the image of
@@ -299,6 +301,13 @@ private:
     bool act(const std::vector<std::string> &a, const std::string &line, std::string *out)
     {
         auto has = [&](const char *word) { return line.find(word) != std::string::npos; };
+        if (a[0] == "/usr/bin/timeout") {
+            require(a.size() == 10 && a[3].ends_with("/spearka-session") &&
+                a[4] == "--socket" && a[5] == p.host.session && a.back() == "true",
+                "bounded real host session probe");
+            session_probes++;
+            return session_ready && !(session_lost_on_first_restart && host_attempts == 1);
+        }
         if (a[0] == "/usr/bin/git") {
             if (a[1] == "--no-optional-locks") {
                 *out = dirty ? " M tracked\n" : "";
@@ -527,7 +536,7 @@ struct Fixture {
      * @param container  Whether a container runs beside it.
      */
 
-    void run_host_bridge(bool container)
+    void run_host_bridge(bool container, bool scoped = false)
     {
         std::string why;
         fs::create_directory(m.state() + "/connect");
@@ -536,7 +545,8 @@ struct Fixture {
         unsetenv("SPEARKA_BRIDGE_PORT");
         unsetenv("CONTROL_PLANE_API_KEY");
         m.host_bridge({"--spearka-arg=--auto", "--thinking=bounded", "--thinking-budget=4096",
-                       "--host-session=" + top + "/host.sock", "--root=" + m.p.parent + "/candidate",
+                       "--host-session=" + top + (scoped ? "/spearka-sessions/test/host.sock" : "/host.sock"),
+                       "--root=" + m.p.parent + "/candidate",
                        "--root=" + m.p.parent + "/spearka"}, true);
         m.running = container;
         if (!container)
@@ -939,6 +949,37 @@ static void test_find_host_bridge()
  *
  * @param container  Whether a container runs beside it.
  */
+
+static void test_host_session_continuity()
+{
+    {
+        Fixture f(IN_PLACE);
+        f.run_host_bridge(true, true);
+        std::string previous, why;
+        require(!preflight(f.m.p, f.m, previous, why) &&
+            why.find("--persistent-host-session") != std::string::npos,
+            "container-owned session rejected before stop");
+        require(f.m.running && f.m.host_up && f.m.session_probes == 0, "no changes on refusal");
+    }
+    {
+        Fixture f(IN_PLACE);
+        f.run_host_bridge(true);
+        f.m.session_ready = false;
+        require(!f.allowed() && f.m.session_probes > 0 && f.m.running && f.m.host_up,
+            "an unreachable independent socket cannot authorize deployment");
+    }
+    {
+        Fixture f(IN_PLACE);
+        std::string why;
+        f.run_host_bridge(true);
+        f.m.session_lost_on_first_restart = true;
+        require(!execute(f.j, f.m, why) && f.j.state == ROLLED_BACK,
+            "lost host session after restart must roll back: " + why);
+        require(f.m.session_probes >= 2, "probe both before and after restart");
+        f.check_host("session probe failure rollback");
+    }
+    unsetenv("SPEARKA_CONNECT_RUN");
+}
 
 static void test_host_bridge(bool container)
 {
@@ -2023,6 +2064,7 @@ int main()
     test_find_container();
     test_offline();
     test_find_host_bridge();
+    test_host_session_continuity();
     test_host_bridge(false);
     test_host_bridge(true);
     test_several_containers_checks();

@@ -546,6 +546,34 @@ bool needs_rename(const std::string &parent)
 }
 
 /**
+ * @brief Verify that the operator's existing host grant can actually run a command.
+ *
+ * A listed socket is not proof of a live session. Bound the whole exchange,
+ * including connection and authentication, so a busy host cannot hang maintenance.
+ * Never start or activate a session host here: its lifetime is the operator's.
+ */
+
+static bool host_session_ready(const Plan &p, Runner &r, std::string &why)
+{
+	const HostBridge &host = p.host;
+
+	if (host.session.empty())
+		return true;
+
+	const char *home = getenv("HOME");
+
+	if (!home || !path_ok(home) || !r.run({"/usr/bin/timeout", "--kill-after=1s", "8s",
+		    std::string(home) + "/.local/bin/spearka-session", "--socket", host.session,
+		    "--timeout", "2", "--", "true"})) {
+		why = "the host session does not answer: activate an independent session with "
+		      "spearka-connect restart --persistent-host-session";
+		return false;
+	}
+
+	return true;
+}
+
+/**
  * @brief Checks that the bridge is where the plan has it, and can be put back.
  *
  * @param p         The plan.
@@ -582,6 +610,15 @@ static bool check_bridge(const Plan &p, Runner &r, const std::string &previous, 
 		return true;
 	}
 
+	// The launcher owns these sockets and removes them when its container ends.
+	// An independent grant has to be activated explicitly, not by maintenance.
+	if ((!p.container.empty() || !p.others.empty()) &&
+	    p.host.session.find("/spearka-sessions/") != std::string::npos) {
+		why = "the host session belongs to a container that maintenance would stop: "
+		      "use spearka-connect restart --persistent-host-session";
+		return false;
+	}
+
 	if (p.rename) {
 		why = "a bridge runs on the host: stop it before the directories are renamed";
 		return false;
@@ -604,7 +641,7 @@ static bool check_bridge(const Plan &p, Runner &r, const std::string &previous, 
 		return false;
 	}
 
-	return true;
+	return host_session_ready(p, r, why);
 }
 
 /**
@@ -1365,9 +1402,11 @@ static bool verify_status(Context &c)
         Plan now = c.p();
         if (!host_connect(c, {"status"}) || !find_host_bridge(now, c.r, c.why))
             return false;
-        if (now.host != c.p().host)
+        if (now.host != c.p().host) {
             c.why = "the bridge of the host does not have its former settings";
-        return now.host == c.p().host;
+            return false;
+        }
+        return host_session_ready(now, c.r, c.why);
     }
     return launcher(c, {"--attach", "spearka-connect", "status"}) &&
         (!c.p().container.empty() || launcher(c, {"--stop"}));
