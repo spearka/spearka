@@ -1,4 +1,51 @@
-# SPEARKA Neural Runtime (SNR) — PoC 0.1 / 0.2
+# SNR — Secure & eNergy-aware Reasoning
+
+## Native worker in SPEARKA 0.8.0
+
+SNR is the sole inference mechanism of the harness. The native client on the
+laptop retains text, token IDs, the tokenizer, embeddings, hyper-connections,
+PLE, output head and sampling. The REDS worker executes the two numerical cuts
+(attention and MoE) **inside each of the 40 main Qwen4 Transformer blocks**;
+30 use recurrent linear attention and 10 full attention. The model weights
+are provisioned before inference, not uploaded by the client. The worker is
+not a conversation server and has no HTTP listener or tool execution API.
+
+Implementation map:
+
+- [`block_server.cpp`](block_server.cpp): one worker process per SSH connection,
+  GGUF loading, block allocation, execution and checkpoint lifetime.
+- [`block_plan.cpp`](block_plan.cpp): validate the supported fixed model graph and
+  weight roster. [`linear_attn.cpp`](linear_attn.cpp),
+  [`full_attn.cpp`](full_attn.cpp) and [`moe.cpp`](moe.cpp) implement the
+  attention and expert stages with the pinned GGML kernels.
+- [`block.h`](../../include/common/snr/block.h) and
+  [`block.cpp`](../../common/snr/block.cpp): bounded SNBK framing, handshake,
+  request order, dimensions, block/position and checkpoint validation.
+- [`snr_ssh.py`](../../client/snr/snr_ssh.py) and
+  [`generate_client.cpp`](../../client/snr/generate_client.cpp): local
+  orchestration, persistent SSH transport and exact prefix selection.
+
+SNBK v5 keeps the CPU worker alive for multiple requests. Attention and MoE
+receive and return FP32 rows (2048 elements, 8192 bytes per row), with one to
+eight consecutive rows per prefill batch. Decoding uses single rows. The client
+sends two such cuts per block; no prompt, token ID, local PLE history or output
+logit is transmitted. SSH encrypts the wire in both directions and verifies the
+remote host; numerical inputs remain visible to the authenticated worker.
+
+The worker retains each block's recurrent state or full-attention cache.
+CHECKPOINT captures their exact valid state in one of four connection-local
+slots under a shared 1 GiB checkpoint budget. RESTORE selects a saved prefix
+or slot zero (empty); invalid suffix rows are cleared. The client restores its
+local PLE state separately. The checkpoints are in memory and do not survive
+connection loss. This is not persistent-to-disk storage or privacy protection
+against the worker operator.
+
+See the [current integration, protocol and measured qualification](../../../doc/source/model/backends.rst),
+[client build and run instructions](../../client/snr/README.md), and the
+[validation record](docs/VALIDATION.md). All 40 blocks are qualified on CPU;
+the full CUDA worker remains experimental. No llama-server is deployed by SPEARKA.
+
+## Historical PoC 0.1 / 0.2 (retained for reproduction)
 
 An experimental Linux C++20 client/server component in the SPEARKA repository under `src/server/snr/`, with its own optional CMake build and GGML dependency. The server supports only an immutable synthetic 1024 × 1024 linear graph. The client uses a persistent binary connection, sends synthetic vectors, checks every returned value against an independent reference and measures request/response latency.
 

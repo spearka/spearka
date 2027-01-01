@@ -5,7 +5,7 @@ Running the images
 ==================
 
 This chapter is for a colleague who has **never built SPEARKA** and wants to use
-it: pull the image, give it your checkouts and a model endpoint, and start
+it: pull the image, configure SNR and your checkouts, and start
 asking.  How the image is made is in :ref:`container`; nothing here needs it.
 At the institute, skip to `Running the institute images`_: they bring their
 own trees and index.
@@ -65,8 +65,9 @@ Running the institute images
 
 The institute images carry the trees, their index and the rules, so there is
 nothing to lay out and nothing to index: the steps below are all of it.  What
-it does not carry is a model, which the institute serves on its GPU host; the
-container reaches it through an SSH tunnel you open on your machine.
+it does not carry is the SNR model packages. Provision the local packages
+and a compatible block worker on the institute host (:ref:`snr_backend`);
+the client establishes its own authenticated SSH channel.
 
 1. **Access.** Be on the HEIG-VD VPN, and have an SSH key authorised on the
    inference host's account (ask whoever administers it, giving them your
@@ -77,7 +78,7 @@ container reaches it through an SSH tunnel you open on your machine.
 2. **Pull** the image, as above.
 
 3. **Get the launcher.** ``spearka`` needs only docker, ssh and curl; it
-   opens the tunnel, mounts your state and runs the image.  It is in the
+   maps the configured SNR packages, mounts your state and runs the image.  It is in the
    repository under ``scripts/docker/``, and inside the image; ``--install``
    copies it to ``~/.local/bin`` and writes ``~/.config/spearka/local.conf``
    with the image's name, so that ``spearka`` alone is enough afterwards:
@@ -117,9 +118,8 @@ container reaches it through an SSH tunnel you open on your machine.
       $ spearka --image beta
 
    A project's own settings sit in its ``spearka-private/local.conf``, read
-   by the project's launcher after the personal file: ``REDS_HOST`` there
-   names the project's inference host, ``SPEARKA_REDS_KEY`` (set with
-   ``:=``) only a default key that a personal one overrides, and
+   by the project's launcher after the personal file: ``SPEARKA_SNR_HOST``
+   names the authorized worker account and host, and
    ``SPEARKA_IMAGE`` an image other than the one ``spearka-private/image.env``
    names.  The registry's ``registry-ca.crt`` sits beside them when the
    certificate is a site's own, so that a clone of the project is all it

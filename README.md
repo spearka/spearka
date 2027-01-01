@@ -59,15 +59,15 @@ configured compute worker over SSH; it does not send the prompt or token IDs.
 
 ## Quick start
 
-With Docker and an OpenAI-compatible model endpoint:
+With Docker, an authorized SNR worker over SSH and the local model packages ([native SNR configuration](https://spearka.org/doc/model/backends.html)):
 
 ```sh
 git clone https://github.com/spearka/spearka ~/spearka
 cd ~/spearka
-scripts/docker/build.sh          # spearka:<version>-public: the harness, llama.cpp, the embedding model
+scripts/docker/build.sh          # spearka:<version>-public: the harness, native SNR client and embedding model
 ```
 
-Then run the image against your endpoint and your checkouts as
+Then configure SNR and run the image with your checkouts as
 [Running the images](https://spearka.org/doc/start/container_run.html)
 shows: its `docker run` line drops every capability and bounds memory and
 processes — the assistant's commands run directly in that container, which is
@@ -102,7 +102,7 @@ lists the packages and the rest.
 | configure a project and its conformance checks | [Projects](https://spearka.org/doc/using/projects.html) |
 | use it day to day | [spearka-chat](https://spearka.org/doc/using/usage.html) |
 | understand the confinement | [Security model](https://spearka.org/doc/harness/security_model.html) |
-| serve or fine-tune a model | [The model](https://spearka.org/doc/model/model.html) |
+| configure native SNR or fine-tune a model | [The model](https://spearka.org/doc/model/model.html) |
 
 The documentation builds locally too:
 
@@ -132,7 +132,8 @@ and the [Releases page](https://github.com/spearka/spearka/releases).
 
 | Line | Branch | Latest release | Status |
 |------|--------|----------------|--------|
-| 0.7  | [`release/v0.7`](https://github.com/spearka/spearka/tree/release/v0.7) | [v0.7.1](https://github.com/spearka/spearka/releases/tag/v0.7.1) | Current stable |
+| 0.8  | [`develop`](https://github.com/spearka/spearka/tree/develop) | [v0.8.0](https://github.com/spearka/spearka/releases/tag/v0.8.0) | Current stable (CPU SNR) |
+| 0.7  | [`release/v0.7`](https://github.com/spearka/spearka/tree/release/v0.7) | [v0.7.1](https://github.com/spearka/spearka/releases/tag/v0.7.1) | Superseded |
 | 0.6  | [`release/v0.6`](https://github.com/spearka/spearka/tree/release/v0.6) | [v0.6.4](https://github.com/spearka/spearka/releases/tag/v0.6.4) | Superseded |
 | 0.5  | [`release/v0.5`](https://github.com/spearka/spearka/tree/release/v0.5) | [v0.5.1](https://github.com/spearka/spearka/releases/tag/v0.5.1) | Superseded |
 | 0.4  | not published here | v0.4.0 | Superseded |

@@ -79,7 +79,12 @@ and development on top of ``v0.3.0-rc1`` both report ``0.3.0-rc1``; the
 ``-rcN`` suffix is kept. A tree without git metadata — a tarball, a container
 image — reports the constant.
 ``spearkaversion.sh`` can also be run on its own. The documentation derives its
-version from the same helper.
+version from the same helper. The Docker launcher resolves the helper through
+installed symbolic links. Standalone copies of ``spearka`` carry
+``LAUNCHER_VERSION``; the release commit must keep that constant identical to
+``SPEARKA_VERSION``. The terminal regression checks both paths. When promoting
+a local image to a new release tag, update its configured ``SPEARKA_IMAGE``
+after the image has been validated; do not silently rewrite a custom image.
 
 Branch layout
 *************

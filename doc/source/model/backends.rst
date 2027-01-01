@@ -59,8 +59,82 @@ the mode allows; ModelInference adds nothing, searches nothing and looks nothing
    never be widened past the derived threshold. A prompt that fits is answered,
    its tool calls included, instead of being dropped for a summary before they
    run. Replays keep the historical rule, half of
-   what the reservation leaves. The form of the tool calls was tested with mock
-   programs only, not with the real model: this is not a PASS of the real loop.
+   what the reservation leaves. Mock tests exercise the malformed-call cases. The real 0.8.0 CPU
+   qualification additionally checks an executed read_file call and its final
+   answer in the project image; it is not a claim about all possible tools.
+
+Client–worker data path
+=======================
+
+The deployed Qwen4 model is partitioned at two cuts **inside each of its 40
+main Transformer blocks**, not into one client prefix and one server suffix.
+There are 30 linear-attention blocks and 10 full-attention blocks. The
+client orchestrates the sequence; the worker never drives generation.
+
+.. list-table::
+   :header-rows: 1
+   :widths: 30 70
+
+   * - Component
+     - Placement and responsibility
+   * - ``ModelInference`` and harness
+     - Client: compose context, local request pipe, interpret structured tool
+       calls, execute approved tools and integrate their results.
+   * - ``snr-generate-client``
+     - Client: template, tokenization, embedding lookup, hyper-connections,
+       PLE, output normalization and projection, sampling and decoding.
+       Owns the exact token sequence, local weights and PLE history.
+   * - ``snr_ssh.py``
+     - Client: bind the native client's binary stream to one authenticated
+       encrypted SSH session, separately from the text request pipe.
+   * - ``snr-block-server``
+     - Server: load the fixed GGUF shards, execute attention and MoE stages
+       with GGML, own per-block recurrent state and full-attention caches.
+       One worker process serves one connection; there is no HTTP listener.
+
+For each new prompt position (or batch of up to eight consecutive positions),
+local embedding lookup starts the graph. For every block in order, the
+client applies the attention hyper-connection, sends the FP32 input row to
+attention, receives the result and applies the local post-attention
+hyper-connection. It then applies the MoE hyper-connection, sends the MoE
+input row, receives the result, combines the streams and applies the local
+PLE stage as required by the model. After all blocks the local output head
+produces logits; the local sampler selects the next token. Autoregressive
+decode advances one position at a time. RAG embeddings and retrieval stay
+local and are not requests to the block worker.
+
+Native model responses preserve Qwen tool-call delimiters for the harness
+parser. The harness computes its context-compression threshold against the
+actual native generation limit and its response cap, not a larger generic
+output reservation. The resulting structured calls still pass through the
+normal tool router, argument validation and permission policy. Tool
+execution and its results are local; subsequent model turns encode the
+results as ordinary local prompt tokens.
+
+SNBK wire contract
+------------------
+
+SNBK v5 identifies the graph and protocol at HELLO and agrees on the
+configured block count, backend and context. Each frame has a 32-byte
+header (magic, version, operation, payload size, request ID, block index,
+position). ATTENTION and MOE transfer one or more FP32 rows of width 2048;
+each row is 8192 bytes. In the 40-block configuration, two cuts per block
+mean 640 KiB of activation payload in each direction per newly evaluated
+position (1.25 MiB total), excluding headers, SSH overhead and control
+frames. Batching amortizes request latency; cached positions need no such
+activation transfer. The worker checks the expected operation, monotonic
+request ID, bounds, sequence position, dimensions and finite values;
+incompatible or malformed exchanges fail rather than falling back.
+CHECKPOINT and RESTORE control frames address a bounded slot and position,
+not a text or token sequence. Slot zero is the empty state.
+
+The SSH transport uses strict host-key checking, batch mode and disables
+port forwardings. The worker receives numerical values after SSH decrypts
+them; transport encryption is not encryption-in-use. The server can see
+activations, positions, lengths, timing and its own intermediate states.
+Although prompt text, token identifiers and logits are not serialized to
+SNBK, semantic reconstruction from activations has not been ruled out.
+Trust the worker accordingly; this is not a cryptographic privacy claim.
 
 State persistence
 =================
@@ -95,7 +169,8 @@ loading the worker weights.
 
 The first two-turn real harness trial (40 blocks, CPU v4) did not establish
 an end-to-end speedup: its completed coding-core calls had zero cached
-tokens. Branch-aware reuse in the complete harness remains to be qualified.
+tokens. The subsequent v5 real harness session qualified branch-aware reuse; see
+the measured complete tasks below.
 
 
 The text-only chat
@@ -127,8 +202,9 @@ and no stored conversation, offers no tool, and never runs what the model writes
   closed terminal end the chat, with status 130.
 - Control characters in an answer are replaced before they reach the terminal.
 
-Compatible append-only turns reuse the worker state. A reset or token-prefix
-divergence starts a fresh sequence. ``SPEARKA_SNR_CONTEXT`` holds the template, the system
+Compatible append-only turns reuse the worker state. With SNBK v5, a
+divergent prefix can restore a matching checkpoint; otherwise the client
+resets to an empty sequence. An explicit reset forgets the conversation. ``SPEARKA_SNR_CONTEXT`` holds the template, the system
 text, the history and the answer: 64 tokens are enough for a trial only.
 
 One raw prompt
@@ -236,9 +312,14 @@ is no new key mount and strict host-key checking stays enabled. The bundled
 client is CPU-only; CUDA needs an explicitly configured compatible build and
 a device already available in the container.
 
-This package and agentic integration are not yet a qualified 0.8.0 release:
-real model tool calls and context, streaming, multi-turn performance and the
-REDS CUDA path still need their end-to-end validation.
+The native CPU integration has been qualified in real ``spearka-chat`` sessions
+and the deployed project image. Two completed turns on all 40 blocks restored
+4096 of 4982 positions on the second request (886 evaluated). Observed prefill
+was 1629.08 s then 285.25 s (5.71x); complete task wall time was
+1701.84 s then 340.65 s (5.00x). These are two different requests in the
+same session, not a matched-prompt numerical comparison. A real ``read_file``
+call and its final answer passed in the isolated project image. The full CUDA
+worker remains experimental.
 
 CUDA
 ====

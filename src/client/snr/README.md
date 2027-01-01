@@ -809,6 +809,21 @@ Without this option, v3 remains compatible. The local head now projects only nee
 unless the caller explicitly requests every logit, and SSH opens only after local validation and
 an initial protocol byte. See the [real measurements](../../server/snr/docs/QWEN4_FFN.md#observed-batched-prefill-2026-12-30).
 
+### Persistent branch-aware generation (SNBK v5)
+
+`--checkpoints` selects the CPU v5 session protocol (harness:
+`SPEARKA_SNR_CHECKPOINTS=1`). At complete prefill boundaries the client saves
+geometric prefixes (about 64, 256, 1024 and 4096 positions) and local PLE
+history. On each request it compares exact locally tokenized prefixes, restores
+the longest available match and computes only the suffix. The worker keeps
+per-block recurrent and full-attention state; no token IDs cross the wire.
+Four connection-local slots share a 1 GiB worker-memory budget. No checkpoints
+survive worker loss. v4 only reuses append-only prefixes. The released 40-block
+CPU session restored 4096 of 4982 positions and completed a second task in
+340.65 s versus 1701.84 s for the first. See the [complete data path and
+qualification](../../../doc/source/model/backends.rst) for exact measurements,
+configuration and limits.
+
 ### Conversations (`--chat`)
 
 With `--chat`, for the client and for `snr_ssh.py --mode generate`, the prompt file is a JSON conversation:
@@ -860,7 +875,7 @@ Both recorded generations pass, with 12 generated tokens of 12 each and all valu
 
 ### Use from SPEARKA
 
-SPEARKA's model dispatch selects this generation by default (`src/client/models/snr_backend.cpp`).
+SPEARKA uses native SNR exclusively through `src/client/models/model_inference.cpp`.
 SPEARKA starts `snr_ssh.py` as a separate program: its own build needs none of the libraries above, and
 no inference server is contacted, even after an error.
 
@@ -877,7 +892,7 @@ All need a client built from this version, for `--worker-backend` and [`--chat`]
 older one answers `invalid client option`.
 
 The settings, a full example and the limits are in
-[the model backends page](../../../doc/source/model/backends.rst), section "The SNR backend".
+[the model backends page](../../../doc/source/model/backends.rst), section "The SNR mechanism".
 
 ## Reproducing the tests
 
@@ -928,7 +943,12 @@ It compares every value with its own Q8_0 reader of the package. The token IDs c
 `llama-tokenize`, which must be from the same llama.cpp build as the client: they are not an
 independent reference. Record the llama.cpp revision and the package digest with the result.
 
-## Not demonstrated
+## Historical qualification gaps (30 December 2026)
+
+The following is the retained historical record, not the 0.8.0 status. The current CPU
+agentic and persistence results are in the [native inference documentation](../../../doc/source/model/backends.rst).
+Full CUDA and activation confidentiality remain unqualified.
+
 
 The path from local text through local embeddings to the REDS worker and back has run from the laptop
 with the worker's CPU backend: see the

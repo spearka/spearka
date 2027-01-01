@@ -72,3 +72,28 @@ Qualification evidence recorded for this state:
 - REDS CUDA runtime remains blocked by naturally occupied VRAM and an explicit PolicyKit refusal to stop the existing SPEARKA inference service. No service was stopped and no REDS CUDA runtime pass is claimed.
 
 SNR transports activations and associated metadata needed for computation. It is not cryptographic confidentiality: a cooperating or compromised endpoint may reconstruct information from activations, shapes, timing, masks, and repeated observations. Validation data is synthetic only; no client prompts or identifiers are sent on the wire.
+
+## Release 0.8.0 — 2027-01-01
+
+The preceding sections preserve earlier PoC qualification snapshots, including
+historical options and gaps that no longer describe the release. SNR is now the
+sole inference mechanism. The full 40-block CPU graph is qualified; the full
+CUDA worker and confidentiality against activation reconstruction are not.
+
+- Independent append-only reuse: 80/91 positions retained, prefill 26.45 s to
+  3.52 s (7.52x), identical tokens and logits.
+- Independent divergent prefix: 64/89 positions restored, prefill 30.50 s to
+  8.11 s (3.76x), all 248,320 logits identical (max absolute error and RMS 0).
+- Local native RAG: three 1024-element embeddings, cosine similarity 1 against
+  the recorded reference.
+- Real spearka-chat: both tasks completed. The second request restored
+  4096 of 4982 positions. Prefill 1629.08 s to 285.25 s
+  (5.71x), wall time 1701.84 s to 340.65 s (5.00x). Different prompts
+  in the same session, not a controlled identical-prompt benchmark.
+- Isolated project image: 1 successful real read_file event(s),
+  completed task and exact fixture response, unchanged fixture digest.
+- Candidate CI: 233/233; actual Maintenance Controller replacement and
+  persistent host_command continuity verified; project image native embedding
+  smoke passed, legacy SPEARKA inference service retired on REDS.
+
+See the [current architecture and configuration](../../../../doc/source/model/backends.rst).

@@ -1,5 +1,7 @@
 # SPEARKA Neural Runtime (SNR)
-## Architecture specification — draft 0.1 • 2026-12-27
+## Historical architecture proposal — draft 0.1 • 2026-12-27
+
+This preserved design proposal describes the original PoC and future research, not the deployed 0.8.0 protocol. For the implemented client–worker split, SNBK v5 and security boundary see the [current architecture and integration](../../../../doc/source/model/backends.rst) and [worker README](../README.md).
 
 **Purpose:** a client-controlled, heterogeneous neuronal runtime, delivering verifiable inference and minimizing the sensitive material exposed to remote compute nodes. This is a design proposal and initial PoC, not a certified privacy-preserving product.
 

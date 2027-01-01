@@ -177,7 +177,8 @@ building again, or setting ``SPEARKA_ROOT``.
 Container installation
 **********************
 
-If you have an inference endpoint and only want to use SPEARKA, Docker is enough:
+If you have the native SNR packages and an authorized compatible SSH worker,
+Docker is enough to run SPEARKA (:ref:`snr_backend`):
 
 .. code-block:: console
 
@@ -229,7 +230,7 @@ What ends up where
    * - ``src/``
      - the code: chat, agent runtime, retrieval, execution harness, server
    * - ``server/``
-     - the inference server component
+     - native worker provisioning and embedding services
    * - ``doc/``
      - this documentation
    * - ``docker/``

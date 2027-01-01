@@ -49,37 +49,32 @@ collection embedded with another model cannot be queried with it.  ``/reindex``
 in a session on that corpus, or ``spearka-chat corpus reindex <name>``, rebuilds
 it.
 
-Backend unavailable
--------------------
+SNR connection unavailable
+--------------------------
 
 *Symptom* — the session starts and the first turn never returns, or fails with
 a connection error.
 
-Check the endpoint directly:
+Check the native SNR configuration (:ref:`snr_backend`):
 
 .. code-block:: console
 
-   $ curl -s "$SPEARKA_API_BASE/models"
+   $ ssh -o BatchMode=yes -o StrictHostKeyChecking=yes "$SPEARKA_SNR_HOST" true
 
-``SPEARKA_API_BASE`` is the endpoint the session talks to, ending in ``/v1``;
-the port each backend listens on is in :doc:`/model/backends`.  The banner
-names the backend the session is talking to. If it names one you did
-not expect, look for ``SPEARKA_CHAT_PROVIDER`` in the environment or in
-``local.conf``, or pass the backend flag explicitly. The default, ``snr``, uses no
-endpoint (:ref:`snr_backend`).
-
-Where the backend is reached over an SSH tunnel, the flag opens the tunnel but
-does not start the server on the far side.
+Confirm the local package paths are readable, the remote worker and shards
+match the configured version, and the requested backend and context are
+supported. The client launches the worker within its SSH connection; there
+is no chat HTTP endpoint and no provider fallback.
 
 Requests refused whole
 ----------------------
 
 *Symptom* — a turn fails with an error from the server rather than a bad answer.
 
-Usually the context window. ``--ctx`` is what the client budgets against, not a
-request to the server; setting it above what the server serves produces
-requests the server rejects entirely. Lower it to the server's real window, or
-lower ``--max-tokens``.
+Usually the context window. ``SPEARKA_SNR_CONTEXT`` is negotiated with the
+worker; the configured 40-block CPU qualification uses 8192 positions. A
+request that exceeds the window fails explicitly. Reduce the context content
+or ``--max-tokens``; do not select another provider.
 
 No standard bound
 -----------------

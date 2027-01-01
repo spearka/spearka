@@ -290,7 +290,15 @@ if [ -n "$PROJECT_PRIVATE" ]; then
     unset _old
 fi
 
-VERSION="$("$HERE/../spearkaversion.sh" 2>/dev/null || echo 0.7.0)"
+# Resolve the version helper relative to the actual launcher, not a symlink
+# in ~/.local/bin. A standalone copy carries the release's version itself.
+LAUNCHER_VERSION="0.8.0"
+VERSION_HELPER="$(dirname "$(readlink -f -- "$0")")/../spearkaversion.sh"
+if [ -x "$VERSION_HELPER" ]; then
+    VERSION="$("$VERSION_HELPER")" || die "cannot read the SPEARKA release version"
+else
+    VERSION="$LAUNCHER_VERSION"
+fi
 # With no image configured, the base image of this release: from the registry
 # the checkout publishes to, else as built locally.
 

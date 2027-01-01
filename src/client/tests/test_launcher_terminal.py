@@ -12,6 +12,7 @@ import os
 import pty
 import select
 import shutil
+import subprocess
 import signal
 import sys
 import tempfile
@@ -195,6 +196,32 @@ class Fixture(unittest.TestCase):
 
 
 class LauncherTest(Fixture):
+    def test_version_banner_symlink_and_standalone(self):
+        """An installed symlink uses the actual helper; a portable copy agrees with the release."""
+        version = subprocess.check_output([str(REPO / "scripts/spearkaversion.sh")], text=True).strip()
+        source = self.top / "checkout/scripts/docker/spearka"
+        source.parent.mkdir(parents=True)
+        shutil.copy2(REPO / "scripts/docker/spearka", source)
+        helper = source.parent.parent / "spearkaversion.sh"
+        helper.write_text("#!/bin/sh\necho 9.8.7\n")
+        helper.chmod(0o755)
+        link = self.top / "bin/spearka-link"
+        link.symlink_to(source)
+        copy = self.top / "bin/spearka-copy"
+        shutil.copy2(source, copy)
+        for launcher, expected in ((link, "9.8.7"), (copy, version)):
+            with self.subTest(launcher=launcher.name):
+                (self.top / "count").unlink(missing_ok=True)
+                self.session(1, "exit 0")
+                image = "spearka:%s-project" % expected
+                terminal = Terminal(["/bin/bash", str(launcher)], self.work,
+                                    {**self.env, "SPEARKA_IMAGE": image})
+                self.assertEqual(terminal.end(), 0, terminal.output)
+                self.assertIn("SPEARKA " + expected + " ", terminal.output)
+                self.assertTrue(any("HEIG-VD/REDS" in line and image in line
+                                    for line in terminal.output.splitlines()), terminal.output)
+                self.assert_clean()
+
     def test_ordinary_ends(self):
         """Exit, Ctrl-D, a crash and a refusal end the launcher, whatever journals say."""
 

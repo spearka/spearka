@@ -1,10 +1,14 @@
-Unreleased - SNR qualification
+v0.8.0 (1 jan 2027)
 
-- Make native SNR the exclusive inference mechanism for spearka-chat, task classification, supervisor review and bounded repair; remove alternate inference providers and the ModelBackend/SnrBackend abstraction.
-- Package the split client and the native embedding encoder without llama-server; retrieval keeps its local native embeddings and existing index format.
-- Retain Transformer state across requests; SNBK v5 adds opt-in bounded CPU checkpoints and exact longest-prefix restore, including local PLE state.
-- On the real 40-block CPU model, append-only prefill improved from 26.45 s to 3.52 s (7.52x); a diverging request restored 64 of 89 tokens and improved from 30.50 s to 8.11 s (3.76x), with identical tokens and logits in both comparisons.
-- Preserve native context limits in recorded/live sessions. Complete release qualification is pending the real agentic, container and automated maintenance checks; the full REDS CUDA path remains experimental.
+- Native SNR is the sole inference mechanism for SPEARKA, including task classification, supervisor review and bounded repair. Remove ModelBackend/SnrBackend and alternate inference providers.
+- Native local RAG and the split client ship without llama-server. Historical SPEARKA inference and embedding services are retired; other projects are unchanged.
+- Persist all 40 Transformer blocks across requests. SNBK v5 adds bounded exact-prefix CPU checkpoints and local PLE restoration. On independent numerical comparisons, append-only prefill improved from 26.45 s to 3.52 s (7.52x) and divergent-prefix restore from 30.50 s to 8.11 s (3.76x), with identical tokens and logits.
+- Real spearka-chat, two completed turns on the 40-block CPU worker: 4096 of 4982 positions restored, 886 prefetched; prefill 1629.08 s to 285.25 s (5.71x), full task 1701.84 s to 340.65 s (5.00x). Real read_file tool execution and final response verified in the isolated project image.
+- Preserve generated Qwen tool-call control delimiters while suppressing unrelated control tokens.
+- Reserve the actual native SNR output budget when computing context-compression thresholds, so a structured call that fits the worker reaches the tool router.
+- Document the embedded-systems specialization, detailed client/worker partition, SNBK wire contract, checkpoint semantics and actual qualification. Resolve the launcher version through installed symbolic links and keep standalone launchers aligned with the release.
+- Preserve native context thresholds during recording and replay. Qualify Docker code migration, the native embedding endpoint, and actual automatic container replacement with persistent host_command. Maintenance refuses container-owned/unreachable host grants and checks command continuity before and after redeployment.
+- CPU runtime qualified with the configured 8192-token window; the full REDS CUDA worker remains experimental. Activations travel over SSH but are not cryptographic protection against a worker inferring the input.
 
 v0.7.1 (21 dec 2026)
 

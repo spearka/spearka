@@ -476,12 +476,10 @@ Local Supervisor: reviewers and repairers
 
 ``local_supervisor_review.h`` produces the two function types the
 supervisor calls. A reviewer is a ``local_supervisor_review_evaluate_fn`` and
-a repairer is a ``local_supervisor_review_repair_fn``. Each comes either from
-a local OpenAI-compatible endpoint (``model_reviewer``, ``local_repairer``)
-or from OpenAI (``openai_reviewer``, ``openai_repairer``), configured by the
-corresponding options struct. All of them send a
-``local_supervisor_review_request`` through an injectable
-``local_supervisor_review_opener_fn``. The function types are drawn as
+a repairer is a ``local_supervisor_review_repair_fn``. The
+``local_supervisor_review_native_judges`` function wires both to the
+configured ``ModelInference`` instance, using native SNR. There is no
+external chat provider or HTTP endpoint. The function types are drawn as
 classes stereotyped ``typedef``.
 
 Runtime Services: budgets and failures

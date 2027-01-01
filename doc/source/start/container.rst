@@ -8,7 +8,7 @@ The container exists to hand the assistant to someone else: the :term:`harness`,
 dependencies and the embedder in one image, with — in a ``private`` image —
 the building host's retrieval index, normative store and team knowledge as
 well (:ref:`image-profiles`).  The recipient mounts their own checkouts and points it
-at a model endpoint.
+at a compatible SNR worker, with the local model packages (:ref:`snr_backend`).
 
 This chapter is for whoever **builds** the images: what goes in, how a
 deployment's content gets there, and how an image is published.  To run a
@@ -70,7 +70,7 @@ in ``local.conf`` in the configuration directory (``~/.config/spearka``,
 .. code-block:: console
 
    $ spearka-image get base            # pull from the registry, else load the shared tarball
-   $ spearka-image run base --reds     # start a session against the model endpoint
+   $ spearka-image run base            # start with configured native SNR
    $ spearka-image update base         # rebuild from local.conf, refresh the tarball, try to push
    $ spearka-image update base --private DIR   # the same, with a base spearka-private's knowledge
    $ spearka-image get project         # base + a project's spearka-private
@@ -192,7 +192,7 @@ configuration. No personal credentials are copied. Distribute those files
 with the project (only non-secret project settings).
 
 A colleague needs Docker, the project checkout and access to the registry
-and inference endpoint, not the SPEARKA source checkout:
+and the configured SNR worker and packages, not the SPEARKA source checkout:
 
 .. code-block:: sh
 
@@ -370,11 +370,10 @@ Daily use
 
 .. code-block:: sh
 
-   spearka-docker --reds --auto        # what `spearka-chat --reds --auto` does
+   spearka-docker --auto               # use configured native SNR
 
 ``spearka-docker`` is ``scripts/docker/spearka-docker.sh`` linked onto ``PATH``
-beside ``spearka-chat``.  Its own options are ``--reds``, ``--endpoint URL``,
-``--state DIR`` and ``--mount DIR``; everything else is passed to the harness
+beside ``spearka-chat``.  Its own options are ``--state DIR`` and ``--mount DIR``; everything else is passed to the harness
 unchanged.  It runs the ``private`` image of this machine,
 ``spearka:<version>-private`` (``SPEARKA_IMAGE`` names another), and needs the
 native installation beside it.  It reads the registry from the configuration
@@ -384,12 +383,11 @@ on this machine (``SPEARKA_DOCKER_REGISTRY_MOUNTS=0`` binds it read-only).
 Three things the runner does that the
 native launcher does not have to:
 
-**The SSH tunnel stays on the host.** ``--reds`` opens it exactly as
-``spearka-chat.sh`` does, reading the same ``REDS_*`` settings of ``local.conf``, then hands the
-container ``SPEARKA_API_BASE=http://127.0.0.1:8082/v1``.  Putting the tunnel
-inside would mean shipping the keys and ``~/.ssh/config`` into an image meant
-to be handed around; ``--network host`` makes ``127.0.0.1`` the same thing on
-both sides anyway.
+**Native SNR uses a dedicated SSH session.** The launcher maps the configured
+local packages and the authorized SSH agent and read-only known hosts. The
+client starts the compatible block worker over SSH, with strict host-key
+checking and no port forwarding. Keys are not shipped in the image. The
+former HTTP endpoint and its command-line selectors are not supported.
 
 **Every tree is bound at its own absolute path.**  The harness runs its tools
 in the cwd, whatever the corpus (:doc:`/using/retrieval`), and build systems
@@ -461,9 +459,9 @@ What is baked, and what is not
      - **mounted**
      - working copies that change daily; an image would be stale the next
        morning
-   * - model weights
-     - **neither**
-     - the harness talks to an endpoint, it does not host a model
+   * - SNR model weights
+     - local mounted packages and remote worker shards
+     - the image contains the native runtime, not the model weights
 
 Two build contexts
 ==================
