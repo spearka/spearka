@@ -613,6 +613,20 @@ int HyperConnection::post(const std::vector<float> &residual, const std::vector<
 	if (block_tokens != tokens || inject_tokens != tokens)
 		return SP_RAISE_INT(&ValueError, "HC inputs hold different token counts");
 
+	/* CUDA pre-mixers return raw scatter weights. Keep the same FP32 sigmoid
+	 * and multiply/add order as GGML's ungated CPU post, without allocating
+	 * and executing a second host graph for every residual stream. */
+	if (device && tokens == 1 && out != &block && out != &inject) {
+		out->resize(residual.size());
+		for (size_t j = 0; j < inject.size(); j++) {
+			const float weight = 2.0f * (1.0f / (1.0f + std::exp(-inject[j])));
+			const size_t offset = j * block.size();
+			for (size_t i = 0; i < block.size(); i++)
+				(*out)[offset + i] = block[i] * weight + residual[offset + i];
+		}
+		return hc_tokens(*out, hidden * streams) < 0 ? -1 : 0;
+	}
+
 	ctx = hc_context(this, tokens);
 	if (!ctx)
 		return -1;

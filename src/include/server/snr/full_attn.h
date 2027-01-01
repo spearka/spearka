@@ -245,6 +245,9 @@ public:
 
 	/** @brief Number of bytes needed to save the valid rows of an open sequence. */
 	size_t snapshot_bytes(const Sequence &sequence) const;
+
+	/** @brief Drop speculative rows without copying the accepted prefix. */
+	int truncate(Sequence *sequence, int64_t position) const;
 	/** @brief Copies only valid rows, including completed QSA pools. */
 	int save(const Sequence &sequence, Snapshot *snapshot) const;
 	/** @brief Restores exact rows and clears all padding and discarded suffix rows. */

@@ -736,6 +736,22 @@ void Stage::wipe(const Sequence &sequence, const Span &span) const
 	}
 }
 
+int Stage::truncate(Sequence *sequence, int64_t position) const
+{
+	if (sequence->owner != this || position < 0 || position > sequence->tokens)
+		return SP_RAISE_INT(&ValueError, "invalid attention truncation");
+	Span excess = {};
+	excess.first = position;
+	excess.tokens = sequence->tokens - position;
+	if (ratio) {
+		excess.old_pools = position / ratio;
+		excess.pools = sequence->tokens / ratio;
+	}
+	wipe(*sequence, excess);
+	sequence->tokens = position;
+	return 0;
+}
+
 /** @brief Tells whether all the values are finite. */
 
 static bool attention_finite(const std::vector<float> &values)

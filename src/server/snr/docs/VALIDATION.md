@@ -218,3 +218,37 @@ Evidence: build/qualification-20270101-gpu/grouped/{benchmark,vector-clean,
 local-first,local-first-vector,local-first-warm,local-first-cpu-fallback}.
 Isolated native benchmarking only: no claim of qualified Docker, real
 harness tool calls or production deployment for this candidate.
+
+### Fused worker, lookup trials and native tool result (2027-01-01)
+
+On REDS, compile the worker with `-DCMAKE_BUILD_TYPE=Release`. The earlier
+isolated build had an empty build type. With the same 97/32 fixture the
+original v9 worker delivered 18.71 generated tokens/s. Release alone
+delivered 27.22, the contiguous FP32 scatter loop 28.16 and the combined
+HC/recurrent CUDA graph 28.60. Final logits matched byte for byte. These
+single-run steps include network and host variance.
+
+| Evaluation | Ordinary v9 | Initial lookup | Two-token lookup, device rollback |
+| --- | ---: | ---: | ---: |
+| 3 x 128 responses, aggregate tok/s | 27.43 | 24.74 | 27.15 |
+| Separate 479-token embedded C set, tok/s | 27.51 | n/a | 26.06 |
+
+The older worker on the second set, with the same updated client, achieved
+22.43 tok/s. Lookup retained 30/40 proposed tokens on the first set and
+40/92 on the second. All three responses in each set had byte-identical
+tokens, text and final logits compared with ordinary v9. Keep speculation
+disabled by default. These rates use the session's generated count, including
+the first selection from prefill. The 479-token v9 set gives 27.34 tok/s
+when counting only the 476 subsequent decoding steps.
+
+Native spearka-chat, automatic CUDA placement, 40 blocks, 8192 context:
+the live transport initially checked the grouped block count before deriving
+it from the HC packages. The corrected path executed read_file in a private
+fixture and returned its unique first line. The first turn evaluated 6011
+prompt tokens in 113.555 s and produced 26 tokens in 0.825 s. The second
+restored 4096 out of 6134, evaluated the other 2038 in 34.997 s and produced
+44 in 1.397 s. The log records a successful tool result and completed turn.
+For v10, deliberately selecting absent CUDA device 63 on both endpoints
+resulted in a CPU/CPU session and a completed two-token response.
+Evidence is under build/qualification-20270101-gpu/grouped, including
+chat-fused-fixed, cpu-trial, fusion-long, spec-device and the holdout runs.

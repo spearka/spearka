@@ -97,6 +97,18 @@ public:
 
 	virtual int step(int32_t token, uint32_t position, std::vector<float> *logits) = 0;
 
+	/** @brief Maximum draft length. A trial verifies the pending token plus
+	 * proposed successors. Rollback keeps only the pending token evaluated. */
+	virtual unsigned draft_limit() const { return 0; }
+	virtual int verify(const std::vector<int32_t> &, uint32_t, std::vector<std::vector<float>> *)
+	{
+		return SP_RAISE_INT(&ValueError, "this engine cannot verify a draft");
+	}
+	virtual int rollback(uint32_t)
+	{
+		return SP_RAISE_INT(&ValueError, "this engine cannot roll back a draft");
+	}
+
 	/** @brief Largest prefill batch supported by this engine (one by default). */
 
 	virtual unsigned prefill_batch(void) const { return 1; }

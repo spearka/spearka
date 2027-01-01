@@ -43,7 +43,8 @@ int Session::accept(const Header &header)
 		const uint32_t slot = header.layer;
 		/* Control frames occur only between complete tokens and have no body. */
 		if (phase != Phase::ATTENTION || layer || header.version != mode.version ||
-		    header.id != last + 1 || header.size || slot > checkpoint_slots ||
+		    header.id != last + 1 || header.size || slot > trial_slot ||
+		    (slot == trial_slot && (mode.version != speculative_version || header.op != restore_op)) ||
 		    header.position > mode.context ||
 		    (header.op == checkpoint_op ? (!slot || !position || header.position != position) :
 			(slot ? (!saved[slot] || header.position != saved[slot]) : header.position != 0))) {
@@ -54,6 +55,7 @@ int Session::accept(const Header &header)
 			saved[slot] = position;
 		else
 			position = header.position;
+		saved[trial_slot] = 0;
 		last = header.id;
 		return 0;
 	}
@@ -65,7 +67,9 @@ int Session::accept(const Header &header)
 		break;
 
 	case Phase::ATTENTION:
-		expected = mode.version == local_first_version ? grouped_op : attention_op;
+		expected = local_first(mode.version) ? grouped_op : attention_op;
+		if (mode.version == speculative_version && header.op == trial_op)
+			expected = trial_op;
 		break;
 
 	case Phase::MOE:
@@ -87,7 +91,7 @@ int Session::accept(const Header &header)
 		phase = Phase::FAILED;
 		return SP_RAISE_INT(&ValueError, "SNBK context full: %u tokens", mode.context);
 	}
-	const uint32_t expected_layer = mode.version == local_first_version && expected == grouped_op ? 1 : layer;
+	const uint32_t expected_layer = local_first(mode.version) && residual_op(expected) ? 1 : layer;
 	if (header.layer != expected_layer || header.position != token) {
 		phase = Phase::FAILED;
 		return SP_RAISE_INT(&ValueError, "SNBK request for block %u at position %u, "
@@ -96,11 +100,12 @@ int Session::accept(const Header &header)
 	}
 
 	if (batched_version(mode.version) && expected != hello_op) {
-		const size_t width = expected == grouped_op ? grouped_row_size : row_size;
+		const size_t width = residual_op(expected) ? grouped_row_size : row_size;
 		const uint32_t rows = static_cast<uint32_t>(header.size / width);
 
 		if (!rows || rows > batch_capacity(mode.version) || header.size % width ||
 		    rows > mode.context - position ||
+		    (expected == trial_op && (rows < 2 || rows > max_trial_rows)) ||
 		    ((layer || expected == moe_op) && rows != batch_rows)) {
 			phase = Phase::FAILED;
 			return SP_RAISE_INT(&ValueError, "invalid SNBK batch size or context");
@@ -110,7 +115,8 @@ int Session::accept(const Header &header)
 
 	last = header.id;
 	phase = expected == attention_op ? Phase::MOE : Phase::ATTENTION;
-	if (expected == grouped_op) {
+	if (residual_op(expected)) {
+		saved[trial_slot] = expected == trial_op ? position + 1 : 0;
 		layer = 0;
 		position += batch_rows;
 	} else if (expected == moe_op) {
@@ -162,6 +168,12 @@ int BlockProtocol::body_size(uint32_t op, uint32_t version)
 		if (checkpointed_version(version))
 			return 0;
 		return SP_RAISE_INT(&ValueError, "SNBK checkpoint requires version 5, 6 or 7");
+	case trial_op:
+	case trial_op | response_bit:
+		if (version == speculative_version)
+			return static_cast<int>(grouped_row_size);
+		return SP_RAISE_INT(&ValueError, "trial frame requires SNBK v10");
+
 	case grouped_op:
 	case grouped_op | response_bit:
 		if (grouped_version(version))
@@ -225,12 +237,14 @@ static int block_check(const Header &header)
 
 	if (size < 0)
 		return -1;
-	const size_t width = op == grouped_op ? grouped_row_size : row_size;
+	const size_t width = residual_op(op) ? grouped_row_size : row_size;
 	if (!header.id || (batched ? (!header.size || header.size % width ||
 	    header.size > batch_capacity(header.version) * width) : header.size != static_cast<uint32_t>(size)))
 		return SP_RAISE_INT(&ValueError, "invalid SNBK id or body size");
 	if (control) {
-		if (header.layer > checkpoint_slots || header.position > max_batch_context ||
+		if (header.layer > trial_slot ||
+		    (header.layer == trial_slot && (header.version != speculative_version || op != restore_op)) ||
+		    header.position > max_batch_context ||
 		    (op == checkpoint_op && (!header.layer || !header.position)) ||
 		    (op == restore_op && !header.layer && header.position))
 			return SP_RAISE_INT(&ValueError, "invalid SNBK checkpoint frame");
@@ -388,7 +402,8 @@ static std::vector<uint8_t> block_caps(const Mode &mode, uint32_t backend)
 	uint32_t graph = graph_id;
 
 	if (block_located(mode.version))
-		graph = mode.version == local_first_version ? local_first_graph_id :
+		graph = mode.version == speculative_version ? speculative_graph_id :
+			mode.version == local_first_version ? local_first_graph_id :
 			(mode.version == grouped_checkpoint_version ? grouped_checkpoint_graph_id :
 			(mode.version == large_checkpoint_version ? large_checkpoint_graph_id :
 			(mode.version == wide_checkpoint_version ? wide_checkpoint_graph_id :
@@ -458,10 +473,23 @@ int BlockProtocol::serve(int in, int out, uint32_t backend, Stages *stages, cons
 			continue;
 		}
 
-		if (header.op == grouped_op) {
-			if (receive_rows(in, static_cast<uint32_t>(header.size / grouped_row_size), &rows, grouped_streams) < 0 ||
-			    stages->grouped(rows, &results) < 0 || results.size() != rows.size() ||
-			    block_encode_rows(results, &body, grouped_streams) < 0 || send(out, answer, body) < 0)
+		if (residual_op(header.op)) {
+			if (receive_rows(in, static_cast<uint32_t>(header.size / grouped_row_size), &rows, grouped_streams) < 0)
+				return -1;
+			if (header.op == trial_op) {
+				/* Only row zero is certain. The snapshot is independent of all
+				 * regular prefix slots, and usable only directly after this trial. */
+				std::vector<std::vector<float>> first;
+				if (stages->grouped({rows.front()}, &first) < 0 || first.size() != 1 ||
+				    stages->checkpoint(trial_slot, header.position + 1) < 0)
+					return -1;
+				rows.erase(rows.begin());
+				if (stages->grouped(rows, &results) < 0 || results.size() != rows.size())
+					return -1;
+				results.insert(results.begin(), std::move(first.front()));
+			} else if (stages->grouped(rows, &results) < 0 || results.size() != rows.size())
+				return -1;
+			if (block_encode_rows(results, &body, grouped_streams) < 0 || send(out, answer, body) < 0)
 				return -1;
 			continue;
 		}
@@ -628,7 +656,7 @@ int BlockClient::exchange_rows(uint32_t op, uint32_t layer, uint32_t position,
 		session.fail();
 		return SP_RAISE_INT(&ValueError, "SNBK batch requires version 4 or later");
 	}
-	const uint32_t streams = op == grouped_op ? grouped_streams : 1;
+	const uint32_t streams = residual_op(op) ? grouped_streams : 1;
 	if (block_encode_rows(rows, &body, streams) < 0) {
 		session.fail();
 		return -1;

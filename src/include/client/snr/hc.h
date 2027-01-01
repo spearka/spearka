@@ -24,6 +24,13 @@ constexpr int64_t max_tokens = 512;
 
 /** @brief Result of the pre-mixer: the block input and the raw scatter weights. */
 
+/** @brief Device graph nodes borrowed until the HC is unplaced. */
+struct DeviceMix {
+	ggml_tensor *input;
+	ggml_tensor *mixed;
+	ggml_tensor *scatter;
+};
+
 struct Mix {
 	ggml_tensor *mixed;
 	ggml_tensor *inject;
@@ -88,6 +95,8 @@ public:
 
 	/** @brief Releases the device copy but keeps the CPU weights. */
 	void unplace(void);
+
+	DeviceMix device_mix() const { return {device_input, device_mixed, device_scatter}; }
 
 	/** @brief Adds hc_init: identical copies of rows [hidden, tokens]. */
 

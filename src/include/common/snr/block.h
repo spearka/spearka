@@ -66,9 +66,18 @@ constexpr uint32_t grouped_checkpoint_graph_id = 0x51424c37;
 /* v9 keeps all of block 0 on the client. */
 constexpr uint32_t local_first_version = 9;
 constexpr uint32_t local_first_graph_id = 0x51424c38;
+/* v10 verifies a bounded local draft, retaining the first committed row for rollback. */
+constexpr uint32_t speculative_version = 10;
+constexpr uint32_t speculative_graph_id = 0x51424c39;
+constexpr uint32_t trial_slot = checkpoint_slots + 1;
+constexpr uint32_t max_trial_rows = 5;
+constexpr bool local_first(uint32_t version)
+{
+	return version == local_first_version || version == speculative_version;
+}
 constexpr bool grouped_version(uint32_t version)
 {
-	return version == grouped_checkpoint_version || version == local_first_version;
+	return version == grouped_checkpoint_version || local_first(version);
 }
 constexpr bool checkpointed_version(uint32_t version)
 {
@@ -100,6 +109,8 @@ constexpr uint32_t moe_op = 3;
 constexpr uint32_t checkpoint_op = 4;
 constexpr uint32_t restore_op = 5;
 constexpr uint32_t grouped_op = 6;
+constexpr uint32_t trial_op = 7;
+constexpr bool residual_op(uint32_t op) { return op == grouped_op || op == trial_op; }
 constexpr uint32_t response_bit = 0x80000000;
 
 constexpr uint32_t backend_cpu = 1;
@@ -162,7 +173,7 @@ class Session
 	uint32_t layer = 0;
 	uint32_t position = 0;
 	uint32_t batch_rows = 1;
-	std::array<uint32_t, checkpoint_slots + 1> saved = {};
+	std::array<uint32_t, trial_slot + 1> saved = {};
 
 public:
 	/** @brief Starts a connection. The mode must be a valid one. */

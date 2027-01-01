@@ -50,6 +50,7 @@ struct ClientOptions {
 	const char *head_memory_limit = NULL;
 	const char *session = NULL;	/* Private session directory, with --session. */
 	bool hc_cuda = false;
+	bool speculative = false;
 	bool checkpoints = false; /* Explicit SNBK v5 negotiation. */
 	bool session_live = false; /* Frames carry a per-request reply cap. */
 	int session_control = -1;	/* The descriptor of the requests, with --session. */
@@ -80,6 +81,7 @@ class SplitEngine final : public generation::Engine
 {
 	text::TextModel vocabulary = {};
 	block::ModelRunner runner;
+	block::TrialState trial;
 	head::OutputHead output = {};
 	std::optional<block::BlockClient> client;
 	block::Mode mode;
@@ -131,6 +133,13 @@ public:
 
 	int begin(void) override;
 	int step(int32_t token, uint32_t position, floats *logits) override;
+	unsigned draft_limit() const override
+	{
+		return mode.version == block::speculative_version && backend == block::backend_cuda ?
+			2u : 0;
+	}
+	int verify(const std::vector<int32_t> &draft, uint32_t position, std::vector<floats> *logits) override;
+	int rollback(uint32_t position) override;
 	unsigned prefill_batch(void) const override { return batch; }
 	unsigned prefill_limit(uint32_t position) const override
 	{
@@ -179,7 +188,7 @@ int SplitEngine::check_model(void) const
 int SplitEngine::create(const ClientOptions &opts)
 {
 	batch = opts.batch;
-	mode = {opts.packages.local_block ? block::local_first_version : opts.packages.grouped ? block::grouped_checkpoint_version : opts.checkpoints ? (batch > block::max_wide_batch_rows ? block::large_checkpoint_version :
+	mode = {opts.speculative ? block::speculative_version : opts.packages.local_block ? block::local_first_version : opts.packages.grouped ? block::grouped_checkpoint_version : opts.checkpoints ? (batch > block::max_wide_batch_rows ? block::large_checkpoint_version :
 		(batch > block::max_batch_rows ? block::wide_checkpoint_version : block::checkpoint_version)) :
 		(batch > 1 ? block::batch_version : block::prefix_version),
 		static_cast<uint32_t>(opts.packages.hc.size()),
@@ -275,6 +284,30 @@ int SplitEngine::step(int32_t token, uint32_t position, floats *logits)
 		return -1;
 
 	return output.run(residual, head_threads, NULL, logits);
+}
+
+int SplitEngine::verify(const std::vector<int32_t> &draft, uint32_t position,
+			std::vector<floats> *logits)
+{
+	std::vector<floats> rows(draft.size()), residuals;
+	for (size_t i = 0; i < draft.size(); i++)
+		if (vocabulary.embed(draft[i], &rows[i]) < 0)
+			return -1;
+	if (runner.run_batch(&*client, position, draft, rows, &residuals, &trial) < 0)
+		return -1;
+	logits->assign(draft.size(), {});
+	for (size_t i = 0; i < draft.size(); i++)
+		if (output.run(residuals[i], head_threads, NULL, &(*logits)[i]) < 0)
+			return -1;
+	return 0;
+}
+
+int SplitEngine::rollback(uint32_t position)
+{
+	if (client->control(block::restore_op, block::trial_slot, position) < 0)
+		return -1;
+	runner.restore(&trial.history, &trial.local);
+	return 0;
 }
 
 int SplitEngine::prepare(const std::vector<int32_t> &fresh, std::vector<int32_t> *kept)
@@ -734,6 +767,11 @@ static int client_options(int argc, char **argv, ClientOptions *opts)
 			continue;
 		}
 
+		if (!strcmp(argv[i], "--speculative")) {
+			opts->speculative = true;
+			i++;
+			continue;
+		}
 		if (!strcmp(argv[i], "--grouped")) {
 			opts->packages.grouped = true;
 			i++;
@@ -812,6 +850,8 @@ static int client_options(int argc, char **argv, ClientOptions *opts)
 				    "one --hc-package for each block are required");
 	if (opts->chat && opts->run.parse_special)
 		return SP_RAISE_INT(&ValueError, "--chat and --parse-special are incompatible");
+	if (opts->speculative && !opts->packages.local_block)
+		return SP_RAISE_INT(&ValueError, "--speculative needs --local-block");
 	if (opts->packages.local_block && !opts->packages.grouped)
 		return SP_RAISE_INT(&ValueError, "--local-block requires --grouped");
 	if (opts->packages.grouped && (!opts->checkpoints || opts->packages.hc.size() != block::main_blocks))

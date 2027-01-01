@@ -587,6 +587,69 @@ size_t common_prefix(const std::vector<int32_t> &kept, const std::vector<int32_t
 	return i;
 }
 
+/** @brief Copy continuations of the longest recent suffix, entirely on the client.
+ * Include the pending token in the verification batch. Never draft an EOG. */
+static std::vector<int32_t> lookup(Engine *engine, const std::vector<int32_t> &history, size_t limit)
+{
+	const size_t n = history.size();
+	for (size_t k = std::min<size_t>(12, n / 2); k >= 5; --k) {
+		for (size_t end = n - 1; end >= k; --end) {
+			if (!std::equal(history.end() - k, history.end(), history.begin() + (end - k)))
+				continue;
+			std::vector<int32_t> draft = {history.back()};
+			for (size_t i = end; i < n && draft.size() <= limit; i++) {
+				if (engine->is_eog(history[i]))
+					break;
+				draft.push_back(history[i]);
+			}
+			if (draft.size() > 1)
+				return draft;
+		}
+	}
+	return {};
+}
+
+/** @brief Only commit a draft when every prediction agrees with normal sampling.
+ * On rejection restore both peers after the first evaluated input, including
+ * the local random generator, and emit just the target's first selection. */
+static int verify_draft(const std::vector<int32_t> &draft, Engine *engine, size_t position,
+			std::vector<int32_t> &history, ResumeResult *result,
+			bool sampled, double temperature, std::mt19937 &random)
+{
+	std::vector<std::vector<float>> rows;
+	if (engine->verify(draft, static_cast<uint32_t>(position), &rows) < 0)
+		return -1;
+	if (rows.size() != draft.size())
+		return SP_RAISE_INT(&ValueError, "invalid verification batch size");
+	std::mt19937 after_first;
+	const size_t initial = history.size();
+	for (size_t i = 0; i < rows.size(); i++) {
+		int32_t next;
+		if (sampled) {
+			const double uniform = (static_cast<double>(random()) + 0.5) / 4294967296.0;
+			if (harness_sample(rows[i], history, temperature, uniform, &next) < 0)
+				return -1;
+			if (!i)
+				after_first = random;
+		} else if (greedy(rows[i], &next) < 0) {
+			return -1;
+		}
+		history.push_back(next);
+		if (i + 1 < rows.size() && next != draft[i + 1]) {
+			if (engine->rollback(static_cast<uint32_t>(position + 1)) < 0)
+				return -1;
+			history.resize(initial + 1);
+			if (sampled)
+				random = after_first;
+			break;
+		}
+	}
+	const size_t count = history.size() - initial;
+	result->chosen.insert(result->chosen.end(), history.begin() + initial, history.end());
+	result->last_logits.swap(rows[count - 1]);
+	return static_cast<int>(count);
+}
+
 int resume(const Options &opts, Engine *engine, const std::vector<int32_t> &kept,
            const std::vector<int32_t> &fresh, ResumeResult *result, int progress)
 {
@@ -626,6 +689,7 @@ int resume(const Options &opts, Engine *engine, const std::vector<int32_t> &kept
 		}
 	}
 
+	size_t cooldown = 0, trials = 0, proposed = 0, accepted = 0;
 	while (result->stop == Stop::NONE) {
 		const bool prefill = position < fresh.size();
 		const size_t count = prefill ? std::min(static_cast<size_t>(engine->prefill_limit(static_cast<uint32_t>(position))),
@@ -636,6 +700,35 @@ int resume(const Options &opts, Engine *engine, const std::vector<int32_t> &kept
 		if (!count || position >= opts.context || count > opts.context - position ||
 		    position + count > history.size())
 			return SP_RAISE_INT(&ValueError, "invalid resumed position");
+
+		if (!prefill && engine->draft_limit() && position >= cooldown) {
+			const size_t capacity = std::min<size_t>(opts.context - position,
+							       opts.max_new_tokens - result->chosen.size());
+			const size_t limit = std::min<size_t>(capacity - 1, engine->draft_limit());
+			const auto draft = lookup(engine, history, limit);
+			if (!draft.empty()) {
+				const int verified = verify_draft(draft, engine, position, history, result,
+								  sampled, temperature, random);
+				if (verified < 0)
+					return -1;
+				trials++;
+				proposed += draft.size() - 1;
+				accepted += static_cast<size_t>(verified - 1);
+				position += static_cast<size_t>(verified);
+				result->evaluated = position;
+				if (verified == 1)
+					cooldown = position + 8;
+				if (progress >= 0 && sp_fd_write_all(progress, std::string(verified, '.').data(), verified) < 0)
+					return -1;
+				if (engine->is_eog(history.back()))
+					result->stop = Stop::EOG;
+				else if (result->chosen.size() == opts.max_new_tokens)
+					result->stop = Stop::MAX_TOKENS;
+				else if (position == opts.context)
+					result->stop = Stop::CONTEXT;
+				continue;
+			}
+		}
 
 		if (prefill) {
 			const std::vector<int32_t> batch(history.begin() + position,
@@ -690,6 +783,8 @@ int resume(const Options &opts, Engine *engine, const std::vector<int32_t> &kept
 	result->resumed = true;
 	result->prefill_ms = decoding - start;
 	result->decode_ms = generation_now() - decoding;
+	if (engine->draft_limit())
+		fprintf(stderr, "SNR lookup trials=%zu proposed=%zu accepted=%zu\n", trials, proposed, accepted);
 
 	return 0;
 }

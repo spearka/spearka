@@ -426,7 +426,7 @@ int ModelRunner::run(BlockClient *client, uint32_t position, int32_t token, cons
 }
 
 int ModelRunner::run_batch(BlockClient *client, uint32_t position, const std::vector<int32_t> &tokens,
-			   const std::vector<floats> &rows, std::vector<floats> *residuals)
+			   const std::vector<floats> &rows, std::vector<floats> *residuals, TrialState *trial)
 {
 	const size_t n = rows.size();
 	ple::SequenceState advanced = history;
@@ -434,7 +434,7 @@ int ModelRunner::run_batch(BlockClient *client, uint32_t position, const std::ve
 	double start = now_ms();
 	double mark = start;
 
-	if (!n || n > max_large_batch_rows || tokens.size() != n || position >= max_batch_context ||
+	if ((trial && (!local_path || n < 2 || n > max_trial_rows)) || !n || n > max_large_batch_rows || tokens.size() != n || position >= max_batch_context ||
 	    n > max_batch_context - position)
 		return SP_RAISE_INT(&ValueError, "invalid SNR prefill batch");
 
@@ -447,24 +447,30 @@ int ModelRunner::run_batch(BlockClient *client, uint32_t position, const std::ve
 		if (layer == ple_layer) {
 			mark = now_ms();
 			next.assign(n, {});
-			for (size_t i = 0; i < n; i++)
+			for (size_t i = 0; i < n; i++) {
 				if (memory.run({tokens[i]}, position + static_cast<uint32_t>(i),
 					       current[i], &advanced, &next[i]) < 0)
 					return -1;
+				if (!i && trial)
+					trial->history = advanced;
+			}
 			current.swap(next);
 			batch_lap(&batch_ple_ms, &mark);
 		}
 		if (layer == ple_layer && client->grouped_mode()) {
-			if (client->exchange_rows(grouped_op, layer, position, current, &next) < 0)
+			if (client->exchange_rows(trial ? trial_op : grouped_op, layer, position, current, &next) < 0)
 				return -1;
 			current.swap(next);
 			break;
 		}
 		if (!layer && local_path) {
 			next.assign(n, {});
-			for (size_t i = 0; i < n; i++)
+			for (size_t i = 0; i < n; i++) {
 				if (blocks[0].run_local(local_mixer, &local_state, local_mixture, current[i], &next[i]) < 0)
 					return -1;
+				if (!i && trial && save_local(&trial->local) < 0)
+					return -1;
+			}
 		} else if (blocks[layer].run_batch(client, position, current, &next) < 0)
 			return -1;
 		current.swap(next);

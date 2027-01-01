@@ -324,6 +324,7 @@ static int add_local(Strv *command)
 	const char *remote_hc = sp_strip(sp_env_get("SPEARKA_SNR_REMOTE_HC_DIR", ""));
 	const char *local_block = sp_strip(sp_env_get("SPEARKA_SNR_LOCAL_BLOCK", ""));
 	const char *vectorized = sp_strip(sp_env_get("SPEARKA_SNR_VECTORIZED_PREFILL", "0"));
+	const char *speculative = sp_strip(sp_env_get("SPEARKA_SNR_SPECULATIVE", "0"));
 	int64_t blocks;
 	int64_t i;
 
@@ -348,6 +349,12 @@ static int add_local(Strv *command)
 			return SP_RAISE_INT(&ModelInferenceConfigurationError, "SPEARKA_SNR_LOCAL_BLOCK requires grouped SNR");
 		if (add_file(command, "--local-block", local_block, "SPEARKA_SNR_LOCAL_BLOCK") < 0)
 			return -1;
+	}
+	if (!sp_streq(speculative, "0")) {
+		if (!sp_streq(speculative, "1") || sp_empty(local_block) || !sp_streq(vectorized, "0"))
+			return SP_RAISE_INT(&ModelInferenceConfigurationError,
+				"SPEARKA_SNR_SPECULATIVE=1 requires local block 0 and scalar prefill");
+		command->push("--speculative");
 	}
 	if (!sp_streq(vectorized, "0")) {
 		if (!sp_streq(vectorized, "1") || sp_empty(remote_hc))

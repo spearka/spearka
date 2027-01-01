@@ -41,3 +41,7 @@ target_link_libraries(snrgeneration PUBLIC snrffnprotocol)
 add_executable(snr-generation-test EXCLUDE_FROM_ALL tests/generation_test.cpp)
 target_compile_options(snr-generation-test PRIVATE -Wall -Wextra)
 target_link_libraries(snr-generation-test PRIVATE snrgeneration)
+
+add_executable(snr-speculative-test EXCLUDE_FROM_ALL tests/speculative_test.cpp)
+target_compile_options(snr-speculative-test PRIVATE -Wall -Wextra)
+target_link_libraries(snr-speculative-test PRIVATE snrgeneration snrblockprotocol)

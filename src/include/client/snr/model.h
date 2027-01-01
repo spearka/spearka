@@ -157,6 +157,11 @@ public:
  * sequence cannot go on.
  */
 
+struct TrialState {
+	linear::RecurrentState local;
+	ple::SequenceState history;
+};
+
 class ModelRunner
 {
 	BlockRunner blocks[main_blocks];
@@ -223,7 +228,7 @@ public:
 
 	int run_batch(BlockClient *client, uint32_t position, const std::vector<int32_t> &tokens,
 		      const std::vector<std::vector<float>> &rows,
-		      std::vector<std::vector<float>> *residuals);
+		      std::vector<std::vector<float>> *residuals, TrialState *trial = nullptr);
 
 	/** @brief Local PLE history, kept entirely on the client. */
 	const ple::SequenceState &sequence() const { return history; }

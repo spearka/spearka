@@ -66,12 +66,13 @@ class BlockWorker final : public Stages
 	/* A cache points to its stage, so the blocks must not move. */
 
 	std::deque<BlockStages> blocks;
-	std::array<std::vector<BlockCheckpoint>, checkpoint_slots + 1> saved;
-	std::array<size_t, checkpoint_slots + 1> saved_bytes = {};
+	std::array<std::vector<BlockCheckpoint>, trial_slot + 1> saved;
+	std::array<size_t, trial_slot + 1> saved_bytes = {};
 	moe::Result scratch;
 	bool device_graphs = false;
 	bool vector_prefill = false;
 	uint32_t first_layer = 0;
+	uint32_t trial_position = 0;
 
 	int create_mixer(BlockStages *block, ggml_backend_t backend,
 			 const std::vector<std::string> &paths, uint32_t layer, uint32_t context);
@@ -89,7 +90,7 @@ public:
 	 */
 
 	int create(ggml_backend_t backend, const std::vector<std::string> &paths,
-		   const BlockPlan &plan, uint32_t context, const std::string &hc_dir, bool local_first, bool vectorized);
+		   const BlockPlan &plan, uint32_t context, const std::string &hc_dir, bool first_on_client, bool vectorized, bool speculative);
 
 	/** @brief Releases the states and the weights, not the backend. */
 
@@ -136,7 +137,7 @@ int BlockWorker::create_mixer(BlockStages *block, ggml_backend_t backend,
 }
 
 int BlockWorker::create(ggml_backend_t backend, const std::vector<std::string> &paths,
-			const BlockPlan &plan, uint32_t context, const std::string &hc_dir, bool local_first, bool vectorized)
+			const BlockPlan &plan, uint32_t context, const std::string &hc_dir, bool first_on_client, bool vectorized, bool speculative)
 {
 	uint32_t layer;
 	int64_t width;
@@ -146,7 +147,7 @@ int BlockWorker::create(ggml_backend_t backend, const std::vector<std::string> &
 	const bool cuda = !ggml_backend_is_cpu(backend);
 	device_graphs = cuda;
 	vector_prefill = cuda && vectorized;
-	first_layer = local_first ? 1 : 0;
+	first_layer = first_on_client ? 1 : 0;
 
 	for (layer = 0; layer < plan.full.size(); layer++) {
 		BlockStages &block = blocks.emplace_back();
@@ -160,8 +161,6 @@ int BlockWorker::create(ggml_backend_t backend, const std::vector<std::string> &
 
 		if (cuda && block.mixture.enable_device_graph(&device_graph_budget) < 0)
 			return -1;
-		if (cuda && !block.cached && block.mixer.enable_device_graph(&device_graph_budget) < 0)
-			return -1;
 		if (layer && !hc_dir.empty()) {
 			const std::string package = hc_dir + "/" + std::to_string(layer) + ".gguf";
 			if (hc::HyperConnection::create(&block.attn_hc, package.c_str(), "attn", layer) < 0 ||
@@ -172,6 +171,11 @@ int BlockWorker::create(ggml_backend_t backend, const std::vector<std::string> &
 				return SP_RAISE_INT(&ValueError, "invalid grouped HC shape");
 			if (cuda && (block.attn_hc.place(backend, &hc_remaining) < 0 ||
 			    block.ffn_hc.place(backend, &hc_remaining) < 0))
+				return -1;
+		}
+		if (cuda && !block.cached) {
+			const auto mix = block.attn_hc.device_mix();
+			if (block.mixer.enable_device_graph(&device_graph_budget, mix.input, mix.mixed, mix.scatter, speculative) < 0)
 				return -1;
 		}
 		width = block.cached ? block.full.hidden : block.mixer.stage().hidden;
@@ -187,12 +191,12 @@ int BlockWorker::create(ggml_backend_t backend, const std::vector<std::string> &
 void BlockWorker::close(void)
 {
 	for (BlockStages &block : blocks) {
+		block.mixer.close();
 		block.attn_hc.close();
 		block.ffn_hc.close();
 		block.mixture.close();
 		block.cache.close();
 		block.full.close();
-		block.mixer.close();
 	}
 }
 
@@ -268,9 +272,14 @@ int BlockWorker::grouped(const std::vector<std::vector<float>> &rows,
 		}
 		for (auto &row : *results) {
 			std::vector<float> mixed, inject, result, middle;
-			if (block.attn_hc.pre(row, &mixed, &inject) < 0 ||
-			    attention(layer, mixed, &result) < 0 ||
-			    block.attn_hc.post(row, result, inject, &middle) < 0 ||
+			if (device_graphs && !block.cached) {
+				if (block.mixer.run_mixed(row, &block.state, &inject, &result) < 0)
+					return -1;
+			} else if (block.attn_hc.pre(row, &mixed, &inject) < 0 ||
+				   attention(layer, mixed, &result) < 0) {
+				return -1;
+			}
+			if (block.attn_hc.post(row, result, inject, &middle) < 0 ||
 			    block.ffn_hc.pre(middle, &mixed, &inject) < 0 ||
 			    experts(layer, mixed, &result) < 0 ||
 			    block.ffn_hc.post(middle, result, inject, &row) < 0)
@@ -283,7 +292,7 @@ int BlockWorker::grouped(const std::vector<std::vector<float>> &rows,
 int BlockWorker::checkpoint(uint32_t slot, uint32_t position)
 {
 	size_t bytes = 0, others = 0;
-	if (!slot || slot > checkpoint_slots)
+	if (!slot || slot > trial_slot)
 		return SP_RAISE_INT(&ValueError, "invalid checkpoint slot");
 	for (size_t index = first_layer; index < blocks.size(); index++) {
 		const BlockStages &block = blocks[index];
@@ -297,7 +306,16 @@ int BlockWorker::checkpoint(uint32_t slot, uint32_t position)
 			bytes += sizeof(float) * (block.state.input.history.size() + block.state.delta.size());
 		}
 	}
-	for (uint32_t i = 1; i <= checkpoint_slots; i++)
+	if (slot == trial_slot && device_graphs) {
+		/* Attention only appends to the cache. Save recurrent tensors on
+		 * device within the reusable graph budget, without a host snapshot. */
+		for (size_t i = first_layer; i < blocks.size(); i++)
+			if (!blocks[i].cached && blocks[i].mixer.copy_trial(false) < 0)
+				return -1;
+		trial_position = position;
+		return 0;
+	}
+	for (uint32_t i = 1; i <= trial_slot; i++)
 		if (i != slot)
 			others += saved_bytes[i];
 	if (bytes > checkpoint_budget - others)
@@ -327,7 +345,24 @@ int BlockWorker::checkpoint(uint32_t slot, uint32_t position)
 
 int BlockWorker::restore(uint32_t slot, uint32_t position)
 {
-	if (slot > checkpoint_slots || (slot && saved[slot].size() != blocks.size()) ||
+	if (slot == trial_slot && device_graphs) {
+		if (!position || trial_position != position)
+			return SP_RAISE_INT(&ValueError, "invalid device trial position");
+		for (size_t i = first_layer; i < blocks.size(); i++) {
+			BlockStages &block = blocks[i];
+			if (block.cached) {
+				if (block.full.truncate(&block.cache, position) < 0)
+					return -1;
+			} else {
+				if (block.mixer.copy_trial(true) < 0)
+					return -1;
+				block.state.input.tokens = position;
+			}
+		}
+		trial_position = 0;
+		return 0;
+	}
+	if (slot > trial_slot || (slot && saved[slot].size() != blocks.size()) ||
 	    (!slot && position))
 		return SP_RAISE_INT(&ValueError, "invalid checkpoint restore");
 	for (size_t i = first_layer; i < blocks.size(); i++) {
@@ -399,8 +434,8 @@ static int block_options(int argc, char **argv, Options *opts)
 			if (ffn::FfnProtocol::number(value, 1, max_batch_context, &context) < 0)
 				return -1;
 		} else if (!strcmp(key, "--protocol")) {
-			if (protocol || ffn::FfnProtocol::number(value, batch_version, local_first_version, &protocol) < 0)
-				return SP_RAISE_INT(&ValueError, "--protocol explicitly selects SNBK version 4, 5, 6, 7 or 8");
+			if (protocol || ffn::FfnProtocol::number(value, batch_version, speculative_version, &protocol) < 0)
+				return SP_RAISE_INT(&ValueError, "--protocol explicitly selects SNBK version 4 through 10");
 		} else if (!strcmp(key, "--threads")) {
 			if (ffn::FfnProtocol::number(value, 1, 32, &opts->threads) < 0)
 				return -1;
@@ -419,18 +454,20 @@ static int block_options(int argc, char **argv, Options *opts)
 	if (context && !blocks)
 		return SP_RAISE_INT(&ValueError, "--context needs --blocks");
 	if (protocol && !context)
-		return SP_RAISE_INT(&ValueError, "--protocol 4..8 needs --blocks and --context");
+		return SP_RAISE_INT(&ValueError, "--protocol 4..10 needs --blocks and --context");
 	if (blocks)
 		opts->mode = {protocol ? protocol : (context ? prefix_version : chain_version), blocks, context};
 
 	if (BlockProtocol::check_mode(opts->mode) < 0)
 		return -1;
 	if ((grouped_version(opts->mode.version)) != !opts->hc_dir.empty())
-		return SP_RAISE_INT(&ValueError, "SNBK v8/v9 requires --hc-dir; other versions refuse it");
+		return SP_RAISE_INT(&ValueError, "SNBK v8..10 requires --hc-dir; other versions refuse it");
+	if (opts->vectorized && (!grouped_version(opts->mode.version) || opts->mode.version == speculative_version))
+		return SP_RAISE_INT(&ValueError, "vectorized prefill needs SNBK v8 or v9");
 	if (!opts->cuda)
 		return 0;
 	if (opts->mode.version == batch_version)
-		return SP_RAISE_INT(&ValueError, "CUDA batched prefill needs SNBK version 5..8");
+		return SP_RAISE_INT(&ValueError, "CUDA batched prefill needs SNBK version 5..10");
 
 	return DevicePreflight::check_options(opts->mode, opts->memory_limit,
 					      getenv("GGML_CUDA_ENABLE_UNIFIED_MEMORY"));
@@ -636,7 +673,8 @@ static int block_run(const Options &opts, int out)
 			return -1;
 
 		BlockWorker worker;
-		int rc = worker.create(backend, opts.paths, plan, opts.mode.context, opts.hc_dir, opts.mode.version == local_first_version, opts.vectorized);
+		int rc = worker.create(backend, opts.paths, plan, opts.mode.context, opts.hc_dir, local_first(opts.mode.version), opts.vectorized,
+				       opts.mode.version == speculative_version);
 		if (rc < 0 && selected.cuda && selected.automatic &&
 		    (sp_err_is(&MemoryError) || sp_err_is(&RuntimeError))) {
 			worker.close();
@@ -668,7 +706,7 @@ SP_PROGRAM int main(int argc, char **argv)
 
 	sp_init();
 	if (argc == 2 && !strcmp(argv[1], "--help")) {
-		printf("snr-block-server --shard FILE ... [--blocks N [--context N [--protocol 4|5|6|7|8]]] [--backend cpu|cuda|auto] "
+		printf("snr-block-server --shard FILE ... [--blocks N [--context N [--protocol 4|5|6|7|8|9|10]]] [--backend cpu|cuda|auto] "
 		       "[--hc-dir ABSOLUTE] [--device N] [--threads N] [--memory-limit MIB]\n");
 		return 0;
 	}

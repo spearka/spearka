@@ -207,6 +207,7 @@ def parse_options():
 	parser.add_argument("--rounds", type=int, help="ffn: synthetic requests (default: 20)")
 	parser.add_argument("--verify", action="store_true", help="ffn only")
 	parser.add_argument("--local-block", metavar="FILE", help="local block 0 GGUF; requires grouped mode")
+	parser.add_argument("--speculative", action="store_true", help="verify local prompt continuations (v10)")
 	parser.add_argument("--vectorized-prefill", action="store_true", help="experimental batched server prefill")
 	parser.add_argument("--remote-hc-dir", metavar="DIR", help="explicit grouped v8 placement: remote HC packages of blocks 1..39")
 	parser.add_argument("--hc-package", metavar="FILE", action="append",
@@ -273,11 +274,13 @@ def parse_options():
 			    help="generate, with --session: one prompt per line, read in order; "
 				"its end ends the session")
 	options = parser.parse_args()
+	if options.speculative and (not options.local_block or options.vectorized_prefill):
+		parser.error("--speculative needs --local-block and scalar prefill")
 	if (options.local_block or options.vectorized_prefill) and not options.remote_hc_dir:
 		parser.error("local block and vectorized prefill require grouped mode")
 	if options.remote_hc_dir is not None and (options.mode != "generate" or not options.checkpoints or
-	    options.blocks != 40 or not os.path.isabs(options.remote_hc_dir)):
-		parser.error("--remote-hc-dir needs an absolute path, generate checkpoints and --blocks 40")
+	    not os.path.isabs(options.remote_hc_dir)):
+		parser.error("--remote-hc-dir needs an absolute path and generate checkpoints")
 	if options.checkpoints and (options.mode != "generate" or options.session is None):
 		parser.error("--checkpoints needs a generation session")
 
@@ -294,6 +297,9 @@ def parse_options():
 		if options.session is not None and options.session_requests is None:
 			parser.error("--session needs --session-requests")
 		check_generation(parser, options)
+		# The harness omits --blocks. Generation infers it from HC packages.
+		if options.remote_hc_dir is not None and options.blocks != MAX_BLOCKS:
+			parser.error("grouped SNR needs all 40 blocks")
 	elif options.mode == "block":
 		if options.rounds is not None or options.verify:
 			parser.error("--rounds and --verify do not exist in block mode")
@@ -546,7 +552,9 @@ def run_session(options, worker, client):
 	if options.progress_file is not None:
 		client.extend(("--session-progress", options.progress_file))
 	if options.remote_hc_dir is not None:
-		worker.extend(("--protocol", "9" if options.local_block else "8", "--hc-dir", options.remote_hc_dir))
+		worker.extend(("--protocol", "10" if options.speculative else "9" if options.local_block else "8", "--hc-dir", options.remote_hc_dir))
+		if options.speculative:
+			client.append("--speculative")
 		if options.local_block:
 			client.extend(("--local-block", options.local_block))
 		if options.vectorized_prefill:

@@ -706,6 +706,8 @@ void RecurrentStage::close(void)
 		ggml_free(device_ctx);
 	device_buffer = NULL;
 	device_ctx = NULL;
+	mix_input = mix_scatter = nullptr;
+	trial_history = trial_delta = nullptr;
 
 	if (resident_buffer)
 		ggml_backend_buffer_free(resident_buffer);
@@ -733,13 +735,25 @@ int RecurrentStage::enable_device_state(void)
 	return 0;
 }
 
-int RecurrentStage::enable_device_graph(size_t *remaining)
+int RecurrentStage::enable_device_graph(size_t *remaining, ggml_tensor *residual,
+					ggml_tensor *mixed, ggml_tensor *scatter, bool speculative)
 {
 	ggml_init_params params = {80 * ggml_tensor_overhead() + ggml_graph_overhead(), NULL, true};
 	device_ctx = ggml_init(params);
 	if (!device_ctx)
 		return SP_RAISE_INT(&MemoryError, "cannot allocate the recurrent device graph context");
-	device_source = ggml_new_tensor_2d(device_ctx, GGML_TYPE_F32, input.hidden, 1);
+	if ((residual || mixed || scatter) && (!residual || !mixed || !scatter ||
+	    ggml_nelements(mixed) != input.hidden || ggml_nelements(residual) != input.hidden * ggml_nelements(scatter)))
+		return SP_RAISE_INT(&ValueError, "invalid recurrent HC inputs");
+	if (speculative) {
+		if (!resident_buffer)
+			return SP_RAISE_INT(&ValueError, "trial buffer needs resident state");
+		trial_history = ggml_dup_tensor(device_ctx, resident_history);
+		trial_delta = ggml_dup_tensor(device_ctx, resident_delta);
+	}
+	mix_input = residual;
+	mix_scatter = scatter;
+	device_source = mixed ? mixed : ggml_new_tensor_2d(device_ctx, GGML_TYPE_F32, input.hidden, 1);
 	device_result = build(device_ctx, device_source, resident_history, resident_delta);
 	device_graph = ggml_new_graph(device_ctx);
 	for (ggml_tensor *tensor : {device_result.output, device_result.history, device_result.delta})
@@ -748,6 +762,8 @@ int RecurrentStage::enable_device_graph(size_t *remaining)
 	device_delta_check = ggml_sum(device_ctx, ggml_abs(device_ctx, device_result.delta));
 	ggml_build_forward_expand(device_graph, device_history_check);
 	ggml_build_forward_expand(device_graph, device_delta_check);
+	if (mix_scatter)
+		ggml_build_forward_expand(device_graph, mix_scatter);
 	for (int i = 0; i < ggml_graph_n_nodes(device_graph); i++)
 		if (!ggml_backend_supports_op(input.backend, ggml_graph_node(device_graph, i)))
 			return SP_RAISE_INT(&RuntimeError, "recurrent device cannot compute %s", ggml_op_desc(ggml_graph_node(device_graph, i)));
@@ -758,6 +774,20 @@ int RecurrentStage::enable_device_graph(size_t *remaining)
 	if (!device_buffer)
 		return SP_RAISE_INT(&MemoryError, "cannot allocate the recurrent device graph");
 	*remaining -= bytes;
+	return 0;
+}
+
+int RecurrentStage::copy_trial(bool restore) const
+{
+	if (!device_buffer || !trial_history || !trial_delta)
+		return SP_RAISE_INT(&RuntimeError, "missing recurrent trial slot");
+	if (restore) {
+		ggml_backend_tensor_copy(trial_history, resident_history);
+		ggml_backend_tensor_copy(trial_delta, resident_delta);
+	} else {
+		ggml_backend_tensor_copy(resident_history, trial_history);
+		ggml_backend_tensor_copy(resident_delta, trial_delta);
+	}
 	return 0;
 }
 
@@ -919,13 +949,36 @@ int RecurrentStage::compute(ggml_context *run, const std::vector<float> &rows,
 	return rc;
 }
 
+int RecurrentStage::run_mixed(const std::vector<float> &residual, RecurrentState *state,
+			      std::vector<float> *scatter, std::vector<float> *out) const
+{
+	if (!mix_input || !device_buffer || residual.size() * sizeof(float) != ggml_nbytes(mix_input) ||
+	    !linear_finite(residual) || state->input.layer != input.layer ||
+	    state->delta.size() != static_cast<size_t>(input.head_dim * input.value_dim()) ||
+	    state->input.history.size() != static_cast<size_t>((input.kernel - 1) * input.channels()))
+		return SP_RAISE_INT(&ValueError, "invalid fused HC recurrent input");
+	ggml_backend_tensor_set(mix_input, residual.data(), 0, ggml_nbytes(mix_input));
+	if (ggml_backend_graph_compute(input.backend, device_graph) != GGML_STATUS_SUCCESS)
+		return SP_RAISE_INT(&RuntimeError, "fused HC recurrent device graph failed");
+	if (linear_output(mix_scatter, scatter) < 0)
+		return -1;
+	return finish_device(state, out);
+}
+
 int RecurrentStage::run_device(const std::vector<float> &rows, RecurrentState *state,
 			       std::vector<float> *out) const
 {
-	std::vector<float> checked;
+	if (mix_input)
+		return SP_RAISE_INT(&ValueError, "fused graph needs HC residuals");
 	ggml_backend_tensor_set(device_source, rows.data(), 0, ggml_nbytes(device_source));
 	if (ggml_backend_graph_compute(input.backend, device_graph) != GGML_STATUS_SUCCESS)
 		return SP_RAISE_INT(&RuntimeError, "recurrent device graph failed");
+	return finish_device(state, out);
+}
+
+int RecurrentStage::finish_device(RecurrentState *state, std::vector<float> *out) const
+{
+	std::vector<float> checked;
 	if (linear_output(device_result.output, out) < 0 ||
 	    linear_output(device_history_check, &checked) < 0 ||
 	    linear_output(device_delta_check, &checked) < 0)

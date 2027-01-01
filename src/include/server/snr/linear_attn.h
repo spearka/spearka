@@ -200,6 +200,11 @@ class RecurrentStage
 	ggml_backend_buffer_t device_buffer = NULL;
 	ggml_cgraph *device_graph = NULL;
 	ggml_tensor *device_source = NULL;
+	ggml_tensor *trial_history = NULL;
+	ggml_tensor *trial_delta = NULL;
+	ggml_tensor *mix_input = NULL;
+	ggml_tensor *mix_scatter = NULL;
+	int finish_device(RecurrentState *state, std::vector<float> *out) const;
 	ggml_tensor *device_history_check = NULL;
 	ggml_tensor *device_delta_check = NULL;
 	RecurrentTensors device_result = {};
@@ -237,7 +242,16 @@ public:
 	int enable_device_state(void);
 
 	/** @brief Allocates a reusable one-token graph, with the same resident state. */
-	int enable_device_graph(size_t *remaining);
+	int enable_device_graph(size_t *remaining, ggml_tensor *residual = nullptr,
+				ggml_tensor *mixed = nullptr, ggml_tensor *scatter = nullptr,
+				bool speculative = false);
+
+	/** @brief Copy the resident tensors to or from the temporary verification slot. */
+	int copy_trial(bool restore) const;
+
+	/** @brief Run the borrowed HC pre-mixer and recurrent stage in one GPU graph. */
+	int run_mixed(const std::vector<float> &residual, RecurrentState *state,
+		      std::vector<float> *scatter, std::vector<float> *out) const;
 
 	/** @brief Copies the live state to a host checkpoint. */
 	int save(const RecurrentState &state, RecurrentState *snapshot) const;
