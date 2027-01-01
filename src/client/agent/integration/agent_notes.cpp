@@ -655,8 +655,18 @@ bool agent_notes_wants_write(AgentContext *context, const char *question)
 		 * change the answer is a call not worth making.
 		 */
 
+		/* This call can load a worker and prefill before the main turn. */
+		auto *activity = context->observer->model_activity("Thinking… (classifying request)");
+
+		if (!activity)
+			return false;
+
 		model = request_intent_judge(context->backend, question, context->budget_manager,
-					     BUDGET_KIND_AUXILIARY_MODEL_CALLS);
+					     BUDGET_KIND_AUXILIARY_MODEL_CALLS, activity->tick,
+					     activity->tick_ctx);
+		auto *saved = sp_err_fetch();
+		context->observer->model_activity_end(activity);
+		sp_err_restore(saved);
 
 		if (model) {
 			context->observer->notice("intent_judged",

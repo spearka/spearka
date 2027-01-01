@@ -134,12 +134,15 @@ bool request_intent_answered(const Vec *conversation);
  *                        debit nothing.
  * @param budget_kind     Counter to debit; unused when `budget_manager` is
  *                        NULL.
+ * @param tick            Optional progress callback during classification.
+ * @param tick_ctx        Context for the callback.
  * @return A bool value, true for WRITE and false for ASK; NULL when unknown.
  * @exception KeyboardInterrupt when the call was interrupted.
  */
 
 sp_val *request_intent_judge(ModelInference *backend, const char *question,
-			     BudgetManager *budget_manager, enum budget_kind budget_kind);
+			     BudgetManager *budget_manager, enum budget_kind budget_kind,
+			     void (*tick)(void *) = nullptr, void *tick_ctx = nullptr);
 
 /**
  * @brief Raises the pattern's floor by the model's reading.

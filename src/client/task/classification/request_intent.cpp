@@ -363,12 +363,15 @@ static sp_val *verdict(const char *text)
  *                        debit nothing.
  * @param budget_kind     Counter to debit; unused when `budget_manager` is
  *                        NULL.
+ * @param tick            Optional progress callback during classification.
+ * @param tick_ctx        Context for the callback.
  * @return A bool value, true for WRITE and false for ASK; NULL when unknown.
  * @exception KeyboardInterrupt when the call was interrupted.
  */
 
 sp_val *request_intent_judge(ModelInference *backend, const char *question,
-			     BudgetManager *budget_manager, enum budget_kind budget_kind)
+			     BudgetManager *budget_manager, enum budget_kind budget_kind,
+			     void (*tick)(void *), void *tick_ctx)
 {
 	ConversationMessage *message;
 	Vec *conversation;
@@ -398,7 +401,7 @@ sp_val *request_intent_judge(ModelInference *backend, const char *question,
 	conversation = Vec::create();
 	conversation->push(message);
 	turn = backend->complete(REQUEST_INTENT_SYSTEM, conversation, Vec::create(),
-				      false, NULL, NULL);
+				      false, tick, tick_ctx);
 
 	if (!turn) {
 		if (sp_err_is(&Exception))
