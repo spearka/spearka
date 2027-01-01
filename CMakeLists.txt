@@ -60,6 +60,10 @@ if(SPEARKA_BUILD_TESTS)
     COMMAND bash ${CMAKE_CURRENT_SOURCE_DIR}/src/client/tests/test_snr_docker_cuda.sh
             ${CMAKE_CURRENT_SOURCE_DIR})
 
+  add_test(NAME shell_standard_startup
+    COMMAND bash ${CMAKE_CURRENT_SOURCE_DIR}/src/client/tests/test_standard_startup.sh
+            $<TARGET_FILE:spearka-chat> ${CMAKE_CURRENT_SOURCE_DIR})
+
   add_test(NAME shell_image_launcher
     COMMAND bash ${CMAKE_CURRENT_SOURCE_DIR}/src/client/tests/test_image_launcher.sh
             ${CMAKE_CURRENT_SOURCE_DIR})

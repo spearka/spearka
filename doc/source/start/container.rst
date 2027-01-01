@@ -636,9 +636,12 @@ licensed.
 
    The active binding travels only if the document it names travelled. A
    binding pointing at an absent store is worse than none: the session opens
-   looking bound and answers from nothing. Where the image carries exactly one
-   document, the entrypoint binds it at startup — through the harness, so the
-   fingerprints are computed rather than fabricated.
+   looking bound and answers from nothing. On first use, the harness binds a
+   sole document and computes its fingerprints. On subsequent starts,
+   ``standard check --startup`` reports existing selections. The chat checks
+   the canonical documents for applicable projects. Unbound trees can open
+   without reading the full manuals. To verify the active standard explicitly,
+   run ``spearka-chat standard check`` inside the container.
 
 Baking the trees
 ================

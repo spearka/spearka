@@ -31,7 +31,7 @@ public:
 	 * unavailable.
 	 *
 	 * @param argc  Argument count.
-	 * @param argv  Argument vector; no argument is read.
+	 * @param argv  Argument vector, optionally with --startup for the container.
 	 * @return 0.
 	 */
 

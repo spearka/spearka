@@ -34,7 +34,7 @@ static const char *take_error_name(void)
  * unavailable.
  *
  * @param argc  Argument count.
- * @param argv  Argument vector; no argument is read.
+ * @param argv  Argument vector, optionally with --startup for the container.
  * @return 0.
  */
 
@@ -47,9 +47,10 @@ int StandardCheck::main(int argc, char **argv)
 	size_t i;
 
 	if (sp_app_help(argc, argv,
-			"\n"
-			"Reports which standards the image carries and which one is bound, at\n"
-			"container start."))
+			"[--startup]\n\n"
+			"Checks the active standard against its canonical source. At container\n"
+			"startup, report existing selections and let the chat verify them\n"
+			"when they apply to its workspace."))
 		return 0;
 
 	operator_ = chat_settings_standard_operator();
@@ -64,6 +65,30 @@ int StandardCheck::main(int argc, char **argv)
 		printf("standards: none in this image — normative answers are unavailable\n");
 
 		return 0;
+	}
+
+	/*
+	 * The separate startup process has no session workspace. Do not read
+	 * a whole manual just to display its selection. The session checks
+	 * the canonical source for applicable bindings, including companions.
+	 * A first binding still goes through use() below.
+	 */
+
+	if (argc == 2 && sp_streq(argv[1], "--startup")) {
+		Vec *names = operator_->bound_names();
+
+		if (!names) {
+			printf("standards: selection unavailable (%s)\n", take_error_name());
+
+			return 0;
+		}
+
+		if (names->len) {
+			printf("standards: %zu configured, checked by the session where applicable\n",
+			       names->len);
+
+			return 0;
+		}
 	}
 
 	bound = operator_->active_binding();

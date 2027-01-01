@@ -406,8 +406,8 @@ these mounts (including symlinks escaping them), and does not add a bind.
 The worker path and shards are paths on REDS and are not translated.
 The existing SSH agent forwarding and read-only known hosts are used; there
 is no new key mount and strict host-key checking stays enabled. The bundled
-client is CPU-only; CUDA needs an explicitly configured compatible build and
-a device already available in the container.
+client is CPU-only. To probe a matching CUDA companion automatically, use
+:ref:`snr_docker_auto`.
 
 The native CPU integration has been qualified in real ``spearka-chat`` sessions
 and the deployed project image. Two completed turns on all 40 blocks restored
@@ -415,8 +415,10 @@ and the deployed project image. Two completed turns on all 40 blocks restored
 was 1629.08 s then 285.25 s (5.71x); complete task wall time was
 1701.84 s then 340.65 s (5.00x). These are two different requests in the
 same session, not a matched-prompt numerical comparison. A real ``read_file``
-call and its final answer passed in the isolated project image. The isolated CUDA candidate has since passed the numerical persistence qualification;
-GPU deployment of the project image remains pending.
+call and its final answer passed in the isolated project image. The CUDA candidate passed the numerical persistence qualification. With a
+matched pair of external clients and an updated chat executable, the local
+project image also generated tokens on both GPUs and with either side on
+CPU. These measurements describe the local installation.
 
 CUDA
 ====

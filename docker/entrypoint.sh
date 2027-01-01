@@ -45,15 +45,9 @@ fi
 printf '%s\n' '  Checking corpora and indexes...' >&2
 "$BIN/spearka-chat" corpus check
 
-# The normative store. An image that carries a standard nothing is bound to
-# opens looking capable and answers every normative question from the source
-# tree -- which is the failure this platform exists to prevent. So say what is
-# there, and bind it when there is no ambiguity about which one is meant.
-#
-# The binding is computed by the harness, never written by hand: it carries
-# fingerprints of the corpus and of the retrieval configuration, and a
-# fabricated one passes inspection and fails later.
-"$BIN/spearka-chat" standard check
+# Bind a sole standard on first use. The chat knows which standards apply
+# to the workspace and verifies those against the canonical store.
+"$BIN/spearka-chat" standard check --startup
 
 # 2. The embedding endpoint every search goes through: the operator's
 #    SPEARKA_EMBED_URL, or the image's native embedding encoder started on loopback.

@@ -36,7 +36,7 @@ opt SPEARKA_PROJECT_PRIVATE is set
     end
   end
 end
-Entry -> Entry : spearka-chat corpus check; spearka-chat standard check
+Entry -> Entry : spearka-chat corpus check\nspearka-chat standard check --startup
 Entry -> Entry : . embed-endpoint.sh (SPEARKA_EMBED_URL)
 Entry -> Chat : exec $BIN/spearka-chat
 Chat -> Chat : knowledge layers: /opt/spearka/client/knowledge,\nthen spearka-private/client/knowledge above the session
