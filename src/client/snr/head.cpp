@@ -269,6 +269,11 @@ int OutputHead::place(const Placement &placement)
 	return placement.cuda ? CudaProjection::create(&device, projection, placement) : 0;
 }
 
+void OutputHead::unplace(void)
+{
+	device.close();
+}
+
 size_t OutputHead::device_bytes(void) const
 {
 	return device.bytes();

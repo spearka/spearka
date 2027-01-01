@@ -270,6 +270,7 @@ struct Options {
 	unsigned memory_limit = 0;
 	unsigned device = 0;
 	bool cuda = false;
+	bool automatic = false;
 	Mode mode;
 	std::vector<std::string> paths;
 };
@@ -291,7 +292,8 @@ static int block_options(int argc, char **argv, Options *opts)
 		if (!strcmp(key, "--shard")) {
 			opts->paths.emplace_back(value);
 		} else if (!strcmp(key, "--backend") &&
-			   (!strcmp(value, "cpu") || !strcmp(value, "cuda"))) {
+			   (!strcmp(value, "cpu") || !strcmp(value, "cuda") || !strcmp(value, "auto"))) {
+			opts->automatic = !strcmp(value, "auto");
 			opts->cuda = !strcmp(value, "cuda");
 		} else if (!strcmp(key, "--blocks")) {
 			if (ffn::FfnProtocol::number(value, 1, main_blocks, &blocks) < 0)
@@ -452,13 +454,12 @@ static int block_output(void)
 }
 
 /**
- * @brief Reads the plan of the blocks, prints it and checks its memory, without the device.
+ * @brief Reads and prints the plan of the blocks without allocating a device.
  *
- * @param needed  Receives the device memory of the plan in bytes, for CUDA only.
- * @return 0, or -1 with pending error. The errors are those of BlockPlan and DevicePreflight.
+ * @return 0, or -1 with pending error. The errors are those of BlockPlan.
  */
 
-static int block_prepare(const Options &opts, BlockPlan *plan, uint64_t *needed)
+static int block_prepare(const Options &opts, BlockPlan *plan)
 {
 	size_t full = 0;
 
@@ -473,44 +474,73 @@ static int block_prepare(const Options &opts, BlockPlan *plan, uint64_t *needed)
 		static_cast<unsigned long long>(plan->states),
 		static_cast<unsigned long long>(plan->total()));
 
-	if (opts.cuda)
-		return DevicePreflight::check_plan(*plan, opts.memory_limit, needed);
-
-	return plan->check_memory(opts.memory_limit);
+	return 0;
 }
 
-/** @brief Loads the model, then serves the connection. @return 0, or -1 with pending error. */
+/** @brief Reports a failed CUDA placement before using the CPU. */
+static void block_fallback(void)
+{
+	fprintf(stderr, "SNBK auto fallback to CPU: %s\n", sp_err_msg());
+	sp_err_clear();
+}
 
+/** @brief Loads the model, then serves the connection. Never retries after serving starts. */
 static int block_run(const Options &opts, int out)
 {
-	ggml_backend_t backend;
+	Options selected = opts;
 	BlockPlan plan;
-	BlockWorker worker;
 	uint64_t needed = 0;
-	int rc;
-
-	/* A run that cannot succeed must not take the memory of the host or of the device first. */
-
-	if (block_prepare(opts, &plan, &needed) < 0)
+	if (block_prepare(opts, &plan) < 0)
 		return -1;
 
-	backend = block_backend(opts, needed);
-	if (!backend)
-		return -1;
-
-	rc = worker.create(backend, opts.paths, plan, opts.mode.context);
-	if (!rc) {
-		fprintf(stderr, "SNBK ready backend=%s version=%u blocks=%u context=%u\n",
-			opts.cuda ? "cuda" : "cpu", opts.mode.version, opts.mode.blocks,
-			opts.mode.context);
-		rc = BlockProtocol::serve(STDIN_FILENO, out, opts.cuda ? backend_cuda : backend_cpu,
-					  &worker, opts.mode);
+	if (selected.automatic) {
+		selected.cuda = true;
+		if (selected.mode.version == batch_version) {
+			selected.cuda = false;
+			fprintf(stderr, "SNBK auto fallback to CPU: version 4 is CPU-only\n");
+		} else if (DevicePreflight::check_options(selected.mode, selected.memory_limit,
+				getenv("GGML_CUDA_ENABLE_UNIFIED_MEMORY")) < 0) {
+			block_fallback();
+			selected.cuda = false;
+		}
 	}
 
-	worker.close();
-	ggml_backend_free(backend);
+	for (;;) {
+		ggml_backend_t backend = NULL;
+		if (selected.cuda) {
+			if (!DevicePreflight::check_plan(plan, selected.memory_limit, &needed))
+				backend = block_backend(selected, needed);
+			if (!backend && selected.automatic) {
+				block_fallback();
+				selected.cuda = false;
+				continue;
+			}
+		} else if (!plan.check_memory(selected.memory_limit)) {
+			backend = block_backend(selected, 0);
+		}
+		if (!backend)
+			return -1;
 
-	return rc;
+		BlockWorker worker;
+		int rc = worker.create(backend, opts.paths, plan, opts.mode.context);
+		if (rc < 0 && selected.cuda && selected.automatic &&
+		    (sp_err_is(&MemoryError) || sp_err_is(&RuntimeError))) {
+			worker.close();
+			ggml_backend_free(backend);
+			block_fallback();
+			selected.cuda = false;
+			continue;
+		}
+		if (!rc) {
+			fprintf(stderr, "SNBK ready backend=%s version=%u blocks=%u context=%u\n",
+				selected.cuda ? "cuda" : "cpu", opts.mode.version, opts.mode.blocks, opts.mode.context);
+			rc = BlockProtocol::serve(STDIN_FILENO, out, selected.cuda ? backend_cuda : backend_cpu,
+					  &worker, opts.mode);
+		}
+		worker.close();
+		ggml_backend_free(backend);
+		return rc;
+	}
 }
 
 }
@@ -524,7 +554,7 @@ SP_PROGRAM int main(int argc, char **argv)
 
 	sp_init();
 	if (argc == 2 && !strcmp(argv[1], "--help")) {
-		printf("snr-block-server --shard FILE ... [--blocks N [--context N [--protocol 4|5|6]]] [--backend cpu|cuda] "
+		printf("snr-block-server --shard FILE ... [--blocks N [--context N [--protocol 4|5|6]]] [--backend cpu|cuda|auto] "
 		       "[--device N] [--threads N] [--memory-limit MIB]\n");
 		return 0;
 	}

@@ -92,13 +92,13 @@ def has_generation_options(options):
 
 def check_devices(parser, options):
 	"""Check the devices of the worker and of the local head. Each one needs its cuda backend."""
-	if options.device is not None and options.backend != "cuda":
-		parser.error("--device needs --backend cuda")
-	if options.head_backend != "cuda" and \
+	if options.device is not None and options.backend not in ("cuda", "auto"):
+		parser.error("--device needs --backend cuda or auto")
+	if options.head_backend not in ("cuda", "auto") and \
 	   (options.head_device is not None or options.head_memory_limit is not None):
-		parser.error("--head-device and --head-memory-limit need --head-backend cuda")
-	if options.hc_cuda and options.head_backend != "cuda":
-		parser.error("--hc-cuda needs --head-backend cuda")
+		parser.error("--head-device and --head-memory-limit need --head-backend cuda or auto")
+	if options.hc_cuda and options.head_backend not in ("cuda", "auto"):
+		parser.error("--hc-cuda needs --head-backend cuda or auto")
 	for device in (options.device, options.head_device):
 		if device is not None and not 0 <= device <= MAX_DEVICE:
 			parser.error(f"a device is 0 to {MAX_DEVICE}")
@@ -197,7 +197,7 @@ def parse_options():
 	parser.add_argument("--client", required=True)
 	parser.add_argument("--worker", required=True, help="absolute path on REDS")
 	parser.add_argument("--shard", action="append", required=True)
-	parser.add_argument("--backend", choices=("cpu", "cuda"),
+	parser.add_argument("--backend", choices=("cpu", "cuda", "auto"),
 			    help="worker backend (default: cuda for ffn, cpu for the others); in the "
 			    "block and generate modes, the client stops if the worker runs on another one")
 	parser.add_argument("--worker-threads", type=int, metavar="N",
@@ -240,7 +240,7 @@ def parse_options():
 			    help="generate: local output head; never sent")
 	parser.add_argument("--hc-cuda", action="store_true",
 			    help="generate: run local HC pre-mixers on the head CUDA device")
-	parser.add_argument("--head-backend", choices=("cpu", "cuda"),
+	parser.add_argument("--head-backend", choices=("cpu", "cuda", "auto"),
 			    help="generate: where this machine computes the output projection "
 			    "(default: cpu)")
 	parser.add_argument("--head-device", type=int, metavar="N",
@@ -278,6 +278,8 @@ def parse_options():
 
 	if (options.input_f32 is None) != (options.output_f32 is None):
 		parser.error("--input-f32 and --output-f32 go together")
+	if options.mode == "ffn" and options.backend == "auto":
+		parser.error("auto placement needs the native block worker")
 	if options.mode != "generate" and has_generation_options(options):
 		parser.error("the prompt, its outputs and the client and head packages need --mode generate")
 	if options.mode == "generate":
@@ -302,8 +304,8 @@ def parse_options():
 		options.backend = "cuda" if options.mode == "ffn" else "cpu"
 	check_devices(parser, options)
 	if options.worker_threads is not None and (options.mode == "ffn" or
-						 options.backend != "cpu" or not 1 <= options.worker_threads <= 8):
-		parser.error("--worker-threads needs a CPU block or generate worker, 1 to 8")
+						 options.backend == "cuda" or not 1 <= options.worker_threads <= 8):
+		parser.error("--worker-threads needs a CPU or auto block or generate worker, 1 to 8")
 	if options.input_f32 is not None:
 		if options.rounds is not None:
 			parser.error("--rounds is incompatible with --input-f32")

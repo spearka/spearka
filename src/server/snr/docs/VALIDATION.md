@@ -135,3 +135,23 @@ project); do not interpret these as isolated per-process utilization averages.
 The client waits for the remote stages; the 32-row frames amortize SSH latency.
 The CPU image remains unchanged. Native GPU `spearka-chat` tool qualification
 and GPU-ready Docker delivery are separate deployment gates.
+
+
+### Automatic CPU fallback (2027-01-01)
+
+Isolated worker/client builds and the harness configuration test passed.
+The native v6 40-block workflow was exercised with the same 89-token
+fixture and CPU reference, without replacing the deployed worker.
+
+| Requested placement | Actual client / worker | Outcome |
+| --- | --- | --- |
+| auto, nonexistent device 63 | CPU / CPU | Exact warm/cold tokens, text and 248,320 logits; exact prior CPU logits |
+| auto, head limit 1 MiB, worker limit 35,000 MiB | CPU / CPU | Exact prior CPU logits |
+| auto, valid device 0 and adequate limits | CUDA / CUDA | Three-token prompt, one generated token, successful v6 session |
+
+In the first case the restored prefix was 64 tokens (25 newly evaluated),
+with prefill 36.8925 s cold and 9.85064 s restored (3.745x). The second
+case refused the 773 MiB head plan and the 35,665 MiB CUDA worker plan; the
+CPU plan fit. These are deliberately constrained placement budgets, not
+measurements of a smaller physical GPU. Automatic selection is fixed before
+the first activation and never changes the placement of a live checkpoint.

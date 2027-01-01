@@ -375,7 +375,7 @@ SP_PROGRAM int main(int argc, char **argv)
 		       "--output-f32 FILE [--block1-hc-package FILE --ple-package FILE]\n"
 		       "    [--blocks 1..%u --context 1..%u [--block2-hc-package FILE "
 		       "[--block3-hc-package FILE]]]\n"
-		       "    [--worker-backend cpu|cuda]\n"
+		       "    [--worker-backend cpu|cuda|auto]\n"
 		       "Instead of the --blockN-hc-package options, --hc-package may be repeated, once "
 		       "for each block, in order.\n"
 		       "The client stops if the worker does not run on --worker-backend (default: cpu).\n",

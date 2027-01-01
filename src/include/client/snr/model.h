@@ -103,6 +103,7 @@ public:
 
 	/** @brief Places the two pre-mixers on a shared device. */
 	int place(ggml_backend_t backend, size_t *remaining);
+	void unplace(void);
 
 	/** @brief Releases the weights. */
 
@@ -175,6 +176,12 @@ public:
 	 */
 
 	int create(const Packages &packages);
+
+	/** @brief Places HC pre-mixers after loading the CPU weights. */
+	int place_hc(int device);
+
+	/** @brief Drops all HC device copies without losing the CPU weights. */
+	void unplace_hc(void);
 
 	/** @brief Releases the weights. */
 

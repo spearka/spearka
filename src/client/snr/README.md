@@ -693,8 +693,18 @@ for the worker, `--head-backend cuda --head-device 0 --head-memory-limit 2048
 The equivalent harness settings are `SPEARKA_SNR_CHECKPOINTS=1`,
 `SPEARKA_SNR_BACKEND=cuda`, `SPEARKA_SNR_HEAD_BACKEND=cuda`,
 `SPEARKA_SNR_HC_CUDA=1` and `SPEARKA_SNR_PREFILL_BATCH=32`. The worker and
-client must be built from compatible sources. No fallback or protocol downgrade
-is performed. The 8-row v5 contract remains unchanged.
+client must be built from compatible sources. Explicit CUDA is strict and no
+protocol downgrade is performed. The 8-row v5 contract remains unchanged.
+
+For portable deployments set both `SPEARKA_SNR_BACKEND=auto` and
+`SPEARKA_SNR_HEAD_BACKEND=auto` (native options `--backend auto` and
+`--head-backend auto`). Each endpoint prefers CUDA; an unavailable device,
+unsupported placement or insufficient GPU memory falls back to CPU before
+any activation. The head and HC pre-mixers roll back together. The worker
+checks the same memory limit for its CPU plan and may use `--worker-threads`.
+The actual backend is logged and confirmed in the hello. CPU/GPU state is
+not switched during a session; a fatal CUDA runtime error ends that session.
+Explicit `cpu` and `cuda` remain deterministic policies.
 
 All 80 HC pre-mixers keep their weights and a reusable one-token graph on one
 local CUDA device (531,870,720 bytes on the tested model), separately from the
@@ -784,9 +794,10 @@ python3 src/server/snr/reference/compare_generation.py reference.tokens client.t
   packages whose PLE EOS or dimensions differ from those of the client package, and a tied head.
 - **Worker**: the block worker, unchanged, over SNBK version 3. `snr_ssh.py` starts it with the number
   of HC packages and the same context.
-- **Backends**: `snr_ssh.py --backend cpu|cuda` selects that of the worker, `cpu` by default, and `--device N`
+- **Backends**: `snr_ssh.py --backend cpu|cuda|auto` selects that of the worker, `cpu` by default, and `--device N`
   its CUDA device. The client gets it as `--worker-backend`, compares it with the hello response, and stops
-  before any activation if they differ. `snr-block-client` does the same. `--head-backend cpu|cuda`,
+  before any activation if a forced backend differs; `auto` accepts the actual CPU or CUDA placement.
+  `snr-block-client` does the same. `--head-backend cpu|cuda|auto`,
   `--head-device N` and `--head-memory-limit MIB` select the
   [local projection](#projection-on-a-local-gpu), on the CPU by default. They are never sent to the worker.
 

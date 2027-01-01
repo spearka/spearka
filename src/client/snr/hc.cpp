@@ -287,7 +287,7 @@ int HyperConnection::create(HyperConnection *self, const char *path, const char 
 	return rc < 0 ? -1 : self->load(module, layer);
 }
 
-void HyperConnection::close(void)
+void HyperConnection::unplace(void)
 {
 	if (device_buffer)
 		ggml_backend_buffer_free(device_buffer);
@@ -296,7 +296,15 @@ void HyperConnection::close(void)
 	device_buffer = NULL;
 	device_ctx = NULL;
 	device = NULL;
+	device_input = NULL;
+	device_mixed = NULL;
+	device_scatter = NULL;
+	device_graph = NULL;
+}
 
+void HyperConnection::close(void)
+{
+	unplace();
 	if (meta)
 		gguf_free(meta);
 	if (weights)

@@ -22,6 +22,7 @@
 #include <unistd.h>
 #include <cinttypes>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <optional>
 #include <string>
@@ -174,15 +175,40 @@ int SplitEngine::create(const ClientOptions &opts)
 	chat = opts.chat;
 	worker_backend = opts.worker_backend;
 
+	block::Packages packages = opts.packages;
+	packages.hc_device = -1;
+
 	/* Without an embedding, the head refuses a model with a tied output. */
 
 	if (block::BlockProtocol::check_mode(mode) < 0 ||
 	    text::TextModel::create(&vocabulary, opts.client) < 0 ||
-	    runner.create(opts.packages) < 0 ||
+	    runner.create(packages) < 0 ||
 	    head::OutputHead::create(&output, opts.head, NULL) < 0 || check_model() < 0)
 		return -1;
 
-	return output.place(opts.placement);
+	/* Only placement itself can trigger auto fallback. Model/package errors above stay fatal. */
+	int rc = 0;
+	if (opts.packages.hc_device >= 0)
+		rc = runner.place_hc(opts.packages.hc_device);
+	if (!rc && opts.placement.cuda) {
+		const char *unified = std::getenv("GGML_CUDA_ENABLE_UNIFIED_MEMORY");
+		if (unified && *unified && strcmp(unified, "0"))
+			rc = SP_RAISE_INT(&RuntimeError, "unset GGML_CUDA_ENABLE_UNIFIED_MEMORY for the head");
+		else
+			rc = output.place(opts.placement);
+	}
+	if (opts.head_backend && !strcmp(opts.head_backend, "auto")) {
+		if (rc < 0 && (sp_err_is(&MemoryError) || sp_err_is(&RuntimeError))) {
+			fprintf(stderr, "SNR local auto fallback to CPU: %s\n", sp_err_msg());
+			runner.unplace_hc();
+			output.unplace();
+			sp_err_clear();
+			rc = 0;
+		}
+		if (!rc)
+			fprintf(stderr, "SNR local auto selected %s\n", output.device_bytes() ? "cuda" : "cpu");
+	}
+	return rc;
 }
 
 void SplitEngine::connect(int in, int out)
@@ -779,11 +805,13 @@ static int client_options(int argc, char **argv, ClientOptions *opts)
 		return SP_RAISE_INT(&ValueError, "--session-control needs --session");
 	if (opts->session_progress && !opts->session)
 		return SP_RAISE_INT(&ValueError, "--session-progress needs --session");
-	if (opts->placement.parse(opts->head_backend, opts->head_device, opts->head_memory_limit) < 0)
+	const char *placement_backend = opts->head_backend && !strcmp(opts->head_backend, "auto") ?
+		"cuda" : opts->head_backend;
+	if (opts->placement.parse(placement_backend, opts->head_device, opts->head_memory_limit) < 0)
 		return -1;
 	if (opts->hc_cuda) {
 		if (!opts->placement.cuda)
-			return SP_RAISE_INT(&ValueError, "--hc-cuda needs --head-backend cuda");
+			return SP_RAISE_INT(&ValueError, "--hc-cuda needs --head-backend cuda or auto");
 		opts->packages.hc_device = static_cast<int>(opts->placement.device);
 	}
 
@@ -847,8 +875,8 @@ SP_PROGRAM int main(int argc, char **argv)
 	if (argc == 2 && !strcmp(argv[1], "--help")) {
 		printf("snr-generate-client --stdio --client-package FILE --ple-package FILE "
 		       "--head-package FILE\n    --hc-package FILE (once for each main block, in order)\n"
-		       "    [--chat] [--prefill-batch 2..32] [--worker-backend cpu|cuda]\n"
-		       "    [--head-backend cpu|cuda [--head-device N] [--head-memory-limit MIB]] %s\n"
+		       "    [--chat] [--prefill-batch 2..32] [--worker-backend cpu|cuda|auto]\n"
+		       "    [--head-backend cpu|cuda|auto [--head-device N] [--head-memory-limit MIB]] %s\n"
 		       "--chat: the prompt file is a JSON conversation, for the chat template of the model\n"
 		       "--worker-backend: the client stops if the worker runs on another one (default: cpu)\n"
 		       "--head-backend cuda: the output projection runs on a local device (default: cpu)\n"

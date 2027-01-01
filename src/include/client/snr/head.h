@@ -99,6 +99,9 @@ public:
 
 	int place(const Placement &placement);
 
+	/** @brief Drops the device projection while keeping the CPU package. */
+	void unplace(void);
+
 	/** @brief Gives the size of the device buffer, 0 if the projection runs on the CPU. */
 
 	size_t device_bytes(void) const;

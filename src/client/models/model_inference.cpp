@@ -188,7 +188,7 @@ static int add_file_setting(Strv *command, const char *option, const char *name)
  * @brief Reads an optional backend setting.
  *
  * @param name     Name of the variable.
- * @param backend  Receives "cpu", the default, or "cuda".
+ * @param backend  Receives "cpu", the default, "cuda" or "auto".
  * @return 0, or -1 with a pending error.
  * @exception ModelInferenceConfigurationError on another value.
  */
@@ -200,8 +200,8 @@ static int backend_setting(const char *name, const char **backend)
 	if (sp_empty(*backend))
 		*backend = "cpu";
 
-	if (!sp_streq(*backend, "cpu") && !sp_streq(*backend, "cuda"))
-		return SP_RAISE_INT(&ModelInferenceConfigurationError, "%s must be cpu or cuda", name);
+	if (!sp_streq(*backend, "cpu") && !sp_streq(*backend, "cuda") && !sp_streq(*backend, "auto"))
+		return SP_RAISE_INT(&ModelInferenceConfigurationError, "%s must be cpu, cuda or auto", name);
 
 	return 0;
 }
@@ -228,8 +228,8 @@ static int add_cuda_number(Strv *command, const char *option, const char *name, 
 	if (sp_empty(text))
 		return 0;
 
-	if (!sp_streq(backend, "cuda"))
-		return SP_RAISE_INT(&ModelInferenceConfigurationError, "%s needs the cuda backend", name);
+	if (sp_streq(backend, "cpu"))
+		return SP_RAISE_INT(&ModelInferenceConfigurationError, "%s needs the cuda or auto backend", name);
 
 	if (bounded(name, text, min, max, &value) < 0)
 		return -1;
@@ -281,9 +281,9 @@ static int add_remote(Strv *command)
 		return -1;
 
 	if (!sp_empty(thread_setting)) {
-		if (!sp_streq(backend, "cpu"))
+		if (sp_streq(backend, "cuda"))
 			return SP_RAISE_INT(&ModelInferenceConfigurationError,
-					    "SPEARKA_SNR_WORKER_THREADS needs a CPU worker");
+					    "SPEARKA_SNR_WORKER_THREADS needs a CPU or auto worker");
 		if (bounded("SPEARKA_SNR_WORKER_THREADS", thread_setting, 1, 8, &threads) < 0)
 			return -1;
 		command->extend(Strv::of("--worker-threads", sp_fmt("%lld", (long long)threads), NULL));
@@ -345,8 +345,8 @@ static int add_local(Strv *command)
 	if (!sp_empty(hc_cuda) && !sp_streq(hc_cuda, "0") && !sp_streq(hc_cuda, "1"))
 		return SP_RAISE_INT(&ModelInferenceConfigurationError, "SPEARKA_SNR_HC_CUDA must be 0 or 1");
 	if (sp_streq(hc_cuda, "1")) {
-		if (!sp_streq(head, "cuda"))
-			return SP_RAISE_INT(&ModelInferenceConfigurationError, "SPEARKA_SNR_HC_CUDA=1 needs SPEARKA_SNR_HEAD_BACKEND=cuda");
+		if (sp_streq(head, "cpu"))
+			return SP_RAISE_INT(&ModelInferenceConfigurationError, "SPEARKA_SNR_HC_CUDA=1 needs SPEARKA_SNR_HEAD_BACKEND=cuda or auto");
 		command->push("--hc-cuda");
 	}
 

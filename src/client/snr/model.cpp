@@ -54,15 +54,17 @@ int hello_backend(BlockClient *client, const char *expected, uint32_t *backend)
 {
 	if (!expected)
 		expected = backend_name(backend_cpu);
-	if (strcmp(expected, backend_name(backend_cpu)) && strcmp(expected, backend_name(backend_cuda)))
-		return SP_RAISE_INT(&ValueError, "the worker backend is cpu or cuda");
+	if (strcmp(expected, "auto") && strcmp(expected, backend_name(backend_cpu)) && strcmp(expected, backend_name(backend_cuda)))
+		return SP_RAISE_INT(&ValueError, "the worker backend is cpu, cuda or auto");
 
 	if (client->hello(setup_seconds, backend) < 0)
 		return -1;
-	if (strcmp(expected, backend_name(*backend)))
+	if (strcmp(expected, "auto") && strcmp(expected, backend_name(*backend)))
 		return SP_RAISE_INT(&ValueError, "the worker runs on %s, but %s was requested",
 				    backend_name(*backend), expected);
 
+	if (!strcmp(expected, "auto"))
+		fprintf(stderr, "SNR worker auto selected %s\n", backend_name(*backend));
 	return 0;
 }
 
@@ -119,6 +121,12 @@ int BlockRunner::create(const char *package, uint32_t index)
 int BlockRunner::place(ggml_backend_t backend, size_t *remaining)
 {
 	return attn.place(backend, remaining) < 0 || ffn.place(backend, remaining) < 0 ? -1 : 0;
+}
+
+void BlockRunner::unplace(void)
+{
+	attn.unplace();
+	ffn.unplace();
 }
 
 void BlockRunner::close(void)
@@ -225,30 +233,8 @@ int ModelRunner::create(const Packages &packages)
 	for (layer = 0; layer < count; layer++)
 		if (blocks[layer].create(packages.hc[layer], layer) < 0)
 			return -1;
-	if (packages.hc_device >= 0) {
-#ifdef SNR_HC_CUDA
-		const char *unified = std::getenv("GGML_CUDA_ENABLE_UNIFIED_MEMORY");
-		if (unified && *unified && strcmp(unified, "0"))
-			return SP_RAISE_INT(&ValueError, "unset GGML_CUDA_ENABLE_UNIFIED_MEMORY for HC");
-		if (packages.hc_device >= ggml_backend_cuda_get_device_count())
-			return SP_RAISE_INT(&ValueError, "invalid HC CUDA device");
-		hc_backend = ggml_backend_cuda_init(packages.hc_device);
-		if (!hc_backend)
-			return SP_RAISE_INT(&RuntimeError, "cannot open HC CUDA device");
-		constexpr size_t budget = size_t{1024} * 1024 * 1024;
-		size_t remaining = budget, available = 0, total = 0;
-		ggml_backend_dev_memory(ggml_backend_get_device(hc_backend), &available, &total);
-		/* Keep another GiB free for the output head and device working space. */
-		if (available < 2 * budget)
-			return SP_RAISE_INT(&MemoryError, "HC CUDA needs at least two GiB free");
-		for (layer = 0; layer < count; layer++)
-			if (blocks[layer].place(hc_backend, &remaining) < 0)
-				return -1;
-		fprintf(stderr, "SNR HC backend=cuda device_bytes=%zu modules=%u\n", budget - remaining, count * 2);
-#else
-		return SP_RAISE_INT(&RuntimeError, "this program was built without CUDA for HC");
-#endif
-	}
+	if (packages.hc_device >= 0 && place_hc(packages.hc_device) < 0)
+		return -1;
 	if (count <= ple_layer)
 		return 0;
 
@@ -264,14 +250,49 @@ int ModelRunner::create(const Packages &packages)
 	return 0;
 }
 
-void ModelRunner::close(void)
+int ModelRunner::place_hc(int device)
+{
+#ifdef SNR_HC_CUDA
+	const char *unified = std::getenv("GGML_CUDA_ENABLE_UNIFIED_MEMORY");
+	if (unified && *unified && strcmp(unified, "0"))
+		return SP_RAISE_INT(&RuntimeError, "unset GGML_CUDA_ENABLE_UNIFIED_MEMORY for HC");
+	if (device >= ggml_backend_cuda_get_device_count())
+		return SP_RAISE_INT(&RuntimeError, "invalid HC CUDA device");
+	hc_backend = ggml_backend_cuda_init(device);
+	if (!hc_backend)
+		return SP_RAISE_INT(&RuntimeError, "cannot open HC CUDA device");
+	constexpr size_t budget = size_t{1024} * 1024 * 1024;
+	size_t remaining = budget, available = 0, total = 0;
+	ggml_backend_dev_memory(ggml_backend_get_device(hc_backend), &available, &total);
+	/* Keep another GiB free for the output head and device working space. */
+	if (available < 2 * budget)
+		return SP_RAISE_INT(&MemoryError, "HC CUDA needs at least two GiB free");
+	for (uint32_t layer = 0; layer < count; layer++)
+		if (blocks[layer].place(hc_backend, &remaining) < 0)
+			return -1;
+	fprintf(stderr, "SNR HC backend=cuda device_bytes=%zu modules=%u\n", budget - remaining, count * 2);
+	return 0;
+#else
+	(void) device;
+	return SP_RAISE_INT(&RuntimeError, "this program was built without CUDA for HC");
+#endif
+}
+
+void ModelRunner::unplace_hc(void)
 {
 	for (BlockRunner &block : blocks)
-		block.close();
-	memory.close();
+		block.unplace();
 	if (hc_backend)
 		ggml_backend_free(hc_backend);
 	hc_backend = NULL;
+}
+
+void ModelRunner::close(void)
+{
+	unplace_hc();
+	for (BlockRunner &block : blocks)
+		block.close();
+	memory.close();
 }
 
 int32_t ModelRunner::ple_eos(void) const

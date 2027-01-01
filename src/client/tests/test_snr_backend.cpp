@@ -522,7 +522,7 @@ static void test_configuration(void)
 	refuse_setting("SPEARKA_SNR_MAX_NEW_TOKENS", "many");
 	refuse_setting("SPEARKA_SNR_TIMEOUT", "0");
 	refuse_setting("SPEARKA_SNR_BACKEND", "gpu");
-	refuse_setting("SPEARKA_SNR_HEAD_BACKEND", "auto");
+	refuse_setting("SPEARKA_SNR_HEAD_BACKEND", "gpu");
 	refuse_setting("SPEARKA_SNR_HC_CUDA", "2");
 	refuse_setting("SPEARKA_SNR_HC_CUDA", "1");
 
@@ -676,6 +676,26 @@ static void test_backends(void)
 	turn = turn_on(PROMPT);
 	SP_EXPECT_STR(turn ? turn->error : "pending", NULL);
 	SP_EXPECT(sp_contains(text_of("client.args"), "--prefill-batch\n32\n"));
+	SP_EXPECT(sp_contains(text_of("ssh.args"), "--protocol 6"));
+	expect_clean();
+
+	configure();
+	sp_env_set("SPEARKA_SNR_BACKEND", "auto");
+	sp_env_set("SPEARKA_SNR_HEAD_BACKEND", "auto");
+	sp_env_set("SPEARKA_SNR_HC_CUDA", "1");
+	sp_env_set("SPEARKA_SNR_DEVICE", "0");
+	sp_env_set("SPEARKA_SNR_HEAD_DEVICE", "0");
+	sp_env_set("SPEARKA_SNR_HEAD_MEMORY_LIMIT", "64");
+	sp_env_set("SPEARKA_SNR_WORKER_THREADS", "8");
+	sp_env_set("SPEARKA_SNR_CHECKPOINTS", "1");
+	sp_env_set("SPEARKA_SNR_PREFILL_BATCH", "32");
+	sp_env_set("SPEARKA_SNR_CONTEXT", "8192");
+	turn = turn_on(PROMPT);
+	SP_EXPECT_STR(turn ? turn->error : "pending", NULL);
+	SP_EXPECT(sp_contains(text_of("client.args"), "--worker-backend\nauto\n"));
+	SP_EXPECT(sp_contains(text_of("client.args"), "--head-backend\nauto\n"));
+	SP_EXPECT(sp_contains(text_of("client.args"), "--hc-cuda\n"));
+	SP_EXPECT(sp_contains(text_of("ssh.args"), "--backend auto --device 0 --threads 8"));
 	SP_EXPECT(sp_contains(text_of("ssh.args"), "--protocol 6"));
 	expect_clean();
 

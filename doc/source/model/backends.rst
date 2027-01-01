@@ -280,14 +280,14 @@ any connection.
    * - ``SPEARKA_SNR_TRANSPORT``
      - another ``snr_ssh.py`` than the bundled transport or the one of this checkout
    * - ``SPEARKA_SNR_BACKEND``
-     - ``cpu`` (default) or ``cuda``, for the worker
+     - ``cpu`` (default), ``cuda`` (strict) or ``auto``, for the worker
    * - ``SPEARKA_SNR_DEVICE``
      - CUDA device of the worker, 0 to 63 (default 0)
    * - ``SPEARKA_SNR_HEAD_BACKEND``
-     - ``cpu`` (default) or ``cuda``, for the output projection on this machine
+     - ``cpu`` (default), ``cuda`` (strict) or ``auto``, for the output projection on this machine
    * - ``SPEARKA_SNR_HC_CUDA``
      - optional ``1`` places all HC pre-mixers on the same local CUDA device as the head.
-       Requires ``SPEARKA_SNR_HEAD_BACKEND=cuda``; the pre-mixer weights and reusable graphs
+       Requires ``SPEARKA_SNR_HEAD_BACKEND=cuda`` or ``auto``; the pre-mixer weights and reusable graphs
        have a separate 1 GiB allocation budget. Unset or ``0`` keeps CPU HC.
    * - ``SPEARKA_SNR_HEAD_DEVICE``
      - local CUDA device, 0 to 63 (default 0)
@@ -332,12 +332,21 @@ CUDA
 The worker and the local output head select their backend separately. Both use
 the CPU by default.
 
-- **There is no fallback.** If a program was built without CUDA, or if the device
-  or its memory is missing, the turn fails with the reason.
-- The client compares the backend that the worker announces with
-  ``SPEARKA_SNR_BACKEND``. If they differ, it stops before it sends any
-  activation.
-- A device or a memory limit without ``cuda`` is refused.
+- ``cpu`` forces CPU execution. ``cuda`` requires CUDA and fails before
+  inference if placement is unavailable. ``auto`` prefers CUDA and falls back
+  to CPU independently on the worker and the local client if the device is
+  unavailable, unsupported or its memory budget is insufficient.
+- Automatic placement checks the budget and cleans up failed allocations
+  before the first activation. The worker announces the actual backend in
+  the hello response; the client checks it against the requested policy.
+  On the client the head and optional HC pre-mixers fall back together.
+- ``SPEARKA_SNR_MEMORY_LIMIT`` must also accommodate the CPU model if the
+  worker falls back. An insufficient CPU budget fails explicitly. Device
+  settings require ``cuda`` or ``auto``. No mid-session backend switch is
+  attempted: a fatal CUDA runtime error terminates the session.
+- To enable automatic placement at both ends, set
+  ``SPEARKA_SNR_BACKEND=auto``, ``SPEARKA_SNR_HEAD_BACKEND=auto`` and optionally
+  ``SPEARKA_SNR_HC_CUDA=1``. Both native programs must support this policy.
 - SNBK v5/v6 supports all 40 blocks on CUDA with an explicit device memory limit;
   older protocols retain their four-block limit. The 30 recurrent states and ten
   attention caches stay on the worker device. Checkpoints transfer exact state to

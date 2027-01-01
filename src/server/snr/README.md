@@ -153,3 +153,17 @@ Run comparisons via CPU and CUDA and record p50/p95 and error. If the selected p
 ## Stop the worker
 
 Ctrl+C in the foreground session; for scripted runs, the benchmark script automatically terminates only the process it started.
+
+
+## Automatic native block placement
+
+The native `snr-block-server` supports `--backend cpu` (default), `cuda`
+(strict), and `auto`. With `auto` it checks CUDA device availability, protocol
+support, model/graph/state memory and free VRAM before allocating the worker.
+If CUDA placement is unavailable or a recoverable placement allocation fails,
+it releases partial GPU allocations and tries the CPU plan once. The same
+`--memory-limit` must cover that plan; `--threads` controls CPU execution.
+The actual backend is announced in the SNBK hello and remains fixed for the
+life of the session. Checkpoint semantics and the 40-block model are unchanged.
+Invalid GGUF/model data, insufficient host memory, and fatal runtime errors
+are not silently retried. The production transport remains authenticated SSH.

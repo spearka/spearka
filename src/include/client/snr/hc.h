@@ -86,6 +86,9 @@ public:
 	/** @brief Uploads weights and builds a reusable, one-token CUDA pre-mixer graph. */
 	int place(ggml_backend_t backend, size_t *remaining);
 
+	/** @brief Releases the device copy but keeps the CPU weights. */
+	void unplace(void);
+
 	/** @brief Adds hc_init: identical copies of rows [hidden, tokens]. */
 
 	ggml_tensor *build_init(ggml_context *ctx, ggml_tensor *rows) const;
