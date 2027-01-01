@@ -298,7 +298,7 @@ COPY --chmod=0755 --from=repo docker/spearka-claude-export /usr/local/bin/speark
 COPY --chmod=0755 --from=repo docker/spearka-shell docker/spearka-chat docker/spearka-where \
     docker/spearka-bake-state docker/spearka-claude-context docker/spearka-knowledge \
     docker/spearka-claude-setup docker/spearka-chat-source docker/spearka-connect \
-    docker/spearka-supervisorctl /usr/local/bin/
+    docker/spearka-supervisorctl docker/spearka-init /usr/local/bin/
 COPY --chmod=0755 --from=repo docker/spearka-claude-context /opt/spearka/libexec/spearka-claude-context
 
 # The commands' names of before 0.7.

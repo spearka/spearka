@@ -275,6 +275,29 @@ corpora using the usual SPEARKA commands; the initial directory is not
 itself a prebuilt index. The project's knowledge layer is read over the
 image's on every request.
 
+Refreshing an existing project inside the container
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+In images built with the current launcher, open the trusted project's
+mounted root and run the following only when you maintain the launch files.
+
+.. code-block:: sh
+
+   command -v spearka-init
+   spearka-init --refresh
+   git diff -- spearka-private
+
+The container command uses the image's bundled kit. A refresh preserves the
+existing local and registry references in ``spearka-private/image.env`` when
+no ``--image`` is given. It updates files on the host if the project is mounted
+read-write. It does not publish an image or change the current session's SNR
+settings. New projects still require an image reference. Running the source
+checkout's initializer on the host continues to generate versioned image names.
+
+Older images can carry the kit without installing the command on PATH.
+Use ``/opt/spearka/bootstrap/scripts/spearka-init --refresh --image IMAGE``
+only when assigning that same image to both local and registry references.
+
 The same kit is carried by PROJECT images. For an existing project,
 distribute its actual ``spearka-private`` directory alongside the matching
 project image. This directory is the editable project source of truth.

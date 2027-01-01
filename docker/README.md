@@ -562,6 +562,13 @@ docker run --rm --user "$(id -u):$(id -g)" \
 spearka
 ```
 
+Inside a container built from the current harness, maintainers can run
+`spearka-init --refresh` from an existing project's mounted root. This
+updates the host files and retains the two existing image references.
+Only specify `--image IMAGE` when both should be assigned that reference.
+New projects still need `--image`. Older images may only expose the absolute
+path shown above and require an explicit image even for a refresh.
+
 The kit is also in PROJECT images, for creating or refreshing launch files
 against an explicit image reference. It does not need a Docker socket or
 a SPEARKA checkout. The project's `spearka-private/client/knowledge` is read

@@ -33,6 +33,7 @@ while [ $# -gt 0 ]; do
         -h|--help)
             sed -n '4,14p' "$0" | sed 's/^# \{0,1\}//'
             echo "Run at the project root. Existing local.conf and content are preserved."
+            echo "In an image, --refresh keeps existing image.env unless --image is given."
             exit 0 ;;
         *) die "unknown option: $1" ;;
     esac
@@ -292,8 +293,16 @@ fi
 # An extracted kit has no build host configuration. It must be told which
 # image supplied it, so a fresh project cannot accidentally select a
 # nonexistent project image instead of the REDS base.
+KEEP_IMAGE=0
 if [ -f "$REPO/.bootstrap-kit" ] && [ -z "$IMAGE" ]; then
-    die "standalone kit requires --image IMAGE (the base or project image)"
+    if [ "$REFRESH" = 1 ] && [ -s "$ROOT/spearka-private/image.env" ] &&
+            [ ! -L "$ROOT/spearka-private/image.env" ]; then
+        # The personal registry of a maintainer is unavailable inside the kit.
+        # Preserve the project's distinct local and registry references.
+        KEEP_IMAGE=1
+    else
+        die "standalone kit requires --image IMAGE (the base or project image)"
+    fi
 fi
 case "$IMAGE" in *://*|*[[:space:]]*|-*) die "invalid image reference" ;; esac
 parent="$(dirname "$ROOT")"
@@ -385,16 +394,20 @@ install_managed "$WATCH" "$PRIVATE/scripts/spearka-network-watch" 755
 install_managed "$HERE/docker/project-env.sh" "$PRIVATE/env.sh" 644
 # Refresh image selection only; local.conf remains user-owned.
 [ ! -L "$PRIVATE/image.env" ] || die "unexpected image.env symlink"
-{
-    if [ -n "$IMAGE" ]; then
-        printf 'SPEARKA_PROJECT_LOCAL_IMAGE=%q\n' "$IMAGE"
-        printf 'SPEARKA_PROJECT_REGISTRY_IMAGE=%q\n' "$IMAGE"
-    else
-        printf 'SPEARKA_PROJECT_LOCAL_IMAGE=%q\n' "spearka:$TAG"
-        printf 'SPEARKA_PROJECT_REGISTRY_IMAGE=%q\n' "${REGISTRY:+$REGISTRY:$TAG}"
-    fi
-} > "$PRIVATE/image.env"
-echo "wrote     $PRIVATE/image.env"
+if [ "$KEEP_IMAGE" = 1 ]; then
+    echo "kept      $PRIVATE/image.env"
+else
+    {
+        if [ -n "$IMAGE" ]; then
+            printf 'SPEARKA_PROJECT_LOCAL_IMAGE=%q\n' "$IMAGE"
+            printf 'SPEARKA_PROJECT_REGISTRY_IMAGE=%q\n' "$IMAGE"
+        else
+            printf 'SPEARKA_PROJECT_LOCAL_IMAGE=%q\n' "spearka:$TAG"
+            printf 'SPEARKA_PROJECT_REGISTRY_IMAGE=%q\n' "${REGISTRY:+$REGISTRY:$TAG}"
+        fi
+    } > "$PRIVATE/image.env"
+    echo "wrote     $PRIVATE/image.env"
+fi
 # Only the two known generated legacy files are retired, after installation.
 for name in spear; do
     if [ -f "$PRIVATE/$name" ]; then
