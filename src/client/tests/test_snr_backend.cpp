@@ -243,6 +243,7 @@ static void configure(void)
 	sp_env_unset("SPEARKA_SNR_BACKEND");
 	sp_env_unset("SPEARKA_SNR_DEVICE");
 	sp_env_unset("SPEARKA_SNR_HEAD_BACKEND");
+	sp_env_unset("SPEARKA_SNR_HC_CUDA");
 	sp_env_unset("SPEARKA_SNR_HEAD_DEVICE");
 	sp_env_unset("SPEARKA_SNR_HEAD_MEMORY_LIMIT");
 	sp_env_unset("SPEARKA_SNR_TIMEOUT");
@@ -522,6 +523,8 @@ static void test_configuration(void)
 	refuse_setting("SPEARKA_SNR_TIMEOUT", "0");
 	refuse_setting("SPEARKA_SNR_BACKEND", "gpu");
 	refuse_setting("SPEARKA_SNR_HEAD_BACKEND", "auto");
+	refuse_setting("SPEARKA_SNR_HC_CUDA", "2");
+	refuse_setting("SPEARKA_SNR_HC_CUDA", "1");
 
 	/* With the CPU, the default, these settings would have no effect. */
 
@@ -638,11 +641,13 @@ static void test_backends(void)
 	sp_env_set("SPEARKA_SNR_HEAD_BACKEND", "cuda");
 	sp_env_set("SPEARKA_SNR_HEAD_DEVICE", "1");
 	sp_env_set("SPEARKA_SNR_HEAD_MEMORY_LIMIT", "1536");
+	sp_env_set("SPEARKA_SNR_HC_CUDA", "1");
 	turn = turn_on(PROMPT);
 	SP_EXPECT_STR(turn ? turn->error : "pending", NULL);
 	SP_EXPECT(sp_contains(text_of("client.args"), "--worker-backend\ncpu\n"));
 	SP_EXPECT(sp_contains(text_of("client.args"),
 			      "--head-backend\ncuda\n--head-device\n1\n--head-memory-limit\n1536\n"));
+	SP_EXPECT(sp_contains(text_of("client.args"), "--hc-cuda\n"));
 	SP_EXPECT(sp_contains(text_of("ssh.args"), "--backend cpu --blocks 2"));
 	SP_EXPECT(!sp_contains(text_of("ssh.args"), "cuda"));
 
@@ -654,6 +659,24 @@ static void test_backends(void)
 	SP_EXPECT(sp_contains(text_of("client.args"), "--worker-backend\ncuda\n"));
 	SP_EXPECT(sp_contains(text_of("client.args"), "--head-backend\ncpu\n"));
 	SP_EXPECT(sp_contains(text_of("ssh.args"), "--backend cuda --device 2 --blocks 2"));
+	expect_clean();
+
+	/* GPU worker with native persistence uses the same protocol and forwarder. */
+
+	sp_env_set("SPEARKA_SNR_CHECKPOINTS", "1");
+	sp_env_set("SPEARKA_SNR_PREFILL_BATCH", "8");
+	sp_env_set("SPEARKA_SNR_CONTEXT", "8192");
+	turn = turn_on(PROMPT);
+	SP_EXPECT_STR(turn ? turn->error : "pending", NULL);
+	SP_EXPECT(has_line("client.args", "--checkpoints"));
+	SP_EXPECT(sp_contains(text_of("client.args"), "--prefill-batch\n8\n"));
+	SP_EXPECT(sp_contains(text_of("ssh.args"), "--protocol 5"));
+	expect_clean();
+	sp_env_set("SPEARKA_SNR_PREFILL_BATCH", "32");
+	turn = turn_on(PROMPT);
+	SP_EXPECT_STR(turn ? turn->error : "pending", NULL);
+	SP_EXPECT(sp_contains(text_of("client.args"), "--prefill-batch\n32\n"));
+	SP_EXPECT(sp_contains(text_of("ssh.args"), "--protocol 6"));
 	expect_clean();
 
 	/* The backend is right here: only the number is refused. */

@@ -64,6 +64,7 @@ class BlockWorker final : public Stages
 	std::array<std::vector<BlockCheckpoint>, checkpoint_slots + 1> saved;
 	std::array<size_t, checkpoint_slots + 1> saved_bytes = {};
 	moe::Result scratch;
+	bool device_graphs = false;
 
 	int create_mixer(BlockStages *block, ggml_backend_t backend,
 			 const std::vector<std::string> &paths, uint32_t layer, uint32_t context);
@@ -118,6 +119,8 @@ int BlockWorker::create_mixer(BlockStages *block, ggml_backend_t backend,
 
 	if (linear::RecurrentStage::create(&block->mixer, backend, paths, layer) < 0)
 		return -1;
+	if (!ggml_backend_is_cpu(backend) && block->mixer.enable_device_state() < 0)
+		return -1;
 	block->mixer.reset(&block->state);
 
 	return 0;
@@ -128,6 +131,10 @@ int BlockWorker::create(ggml_backend_t backend, const std::vector<std::string> &
 {
 	uint32_t layer;
 	int64_t width;
+	/* The resident reusable graphs share a bounded part of the CUDA working reserve. */
+	size_t device_graph_budget = static_cast<size_t>(256 * mebibyte);
+	const bool cuda = !ggml_backend_is_cpu(backend);
+	device_graphs = cuda;
 
 	for (layer = 0; layer < plan.full.size(); layer++) {
 		BlockStages &block = blocks.emplace_back();
@@ -137,11 +144,17 @@ int BlockWorker::create(ggml_backend_t backend, const std::vector<std::string> &
 		    moe::Stage::create(&block.mixture, backend, paths, layer) < 0)
 			return -1;
 
+		if (cuda && block.mixture.enable_device_graph(&device_graph_budget) < 0)
+			return -1;
+		if (cuda && !block.cached && block.mixer.enable_device_graph(&device_graph_budget) < 0)
+			return -1;
 		width = block.cached ? block.full.hidden : block.mixer.stage().hidden;
 		if (width != hidden || block.mixture.hidden != hidden)
 			return SP_RAISE_INT(&ValueError, "SNBK needs a model of hidden size %u", hidden);
 	}
 
+	if (cuda)
+		fprintf(stderr, "SNBK reusable_device_graph_bytes=%zu\n", static_cast<size_t>(256 * mebibyte) - device_graph_budget);
 	return 0;
 }
 
@@ -167,6 +180,8 @@ int BlockWorker::attention(uint32_t layer, const std::vector<float> &row,
 int BlockWorker::experts(uint32_t layer, const std::vector<float> &row,
 			 std::vector<float> *result)
 {
+	if (device_graphs)
+		return blocks[layer].mixture.run_output(row, result);
 	if (blocks[layer].mixture.run(row, &scratch) < 0)
 		return -1;
 
@@ -208,7 +223,8 @@ int BlockWorker::checkpoint(uint32_t slot, uint32_t position)
 				if (block.full.save(block.cache, &state.full) < 0)
 					return -1;
 			} else {
-				state.linear = block.state;
+				if (block.mixer.save(block.state, &state.linear) < 0)
+					return -1;
 			}
 		}
 		saved_bytes[slot] = bytes;
@@ -235,7 +251,7 @@ int BlockWorker::restore(uint32_t slot, uint32_t position)
 		} else if (slot) {
 			if (saved[slot][i].linear.input.tokens != position)
 				return SP_RAISE_INT(&ValueError, "invalid recurrent checkpoint position");
-			block.state = saved[slot][i].linear;
+			block.mixer.restore(saved[slot][i].linear, &block.state);
 		} else {
 			block.mixer.reset(&block.state);
 		}
@@ -284,8 +300,8 @@ static int block_options(int argc, char **argv, Options *opts)
 			if (ffn::FfnProtocol::number(value, 1, max_batch_context, &context) < 0)
 				return -1;
 		} else if (!strcmp(key, "--protocol")) {
-			if (protocol || ffn::FfnProtocol::number(value, batch_version, checkpoint_version, &protocol) < 0)
-				return SP_RAISE_INT(&ValueError, "--protocol explicitly selects SNBK version 4 or 5");
+			if (protocol || ffn::FfnProtocol::number(value, batch_version, wide_checkpoint_version, &protocol) < 0)
+				return SP_RAISE_INT(&ValueError, "--protocol explicitly selects SNBK version 4, 5 or 6");
 		} else if (!strcmp(key, "--threads")) {
 			if (ffn::FfnProtocol::number(value, 1, 32, &opts->threads) < 0)
 				return -1;
@@ -304,7 +320,7 @@ static int block_options(int argc, char **argv, Options *opts)
 	if (context && !blocks)
 		return SP_RAISE_INT(&ValueError, "--context needs --blocks");
 	if (protocol && !context)
-		return SP_RAISE_INT(&ValueError, "--protocol 4 or 5 needs --blocks and --context");
+		return SP_RAISE_INT(&ValueError, "--protocol 4, 5 or 6 needs --blocks and --context");
 	if (blocks)
 		opts->mode = {protocol ? protocol : (context ? prefix_version : chain_version), blocks, context};
 
@@ -312,8 +328,8 @@ static int block_options(int argc, char **argv, Options *opts)
 		return -1;
 	if (!opts->cuda)
 		return 0;
-	if (batched_version(opts->mode.version))
-		return SP_RAISE_INT(&ValueError, "SNBK versions 4 and 5 are not yet qualified on CUDA");
+	if (opts->mode.version == batch_version)
+		return SP_RAISE_INT(&ValueError, "CUDA batched prefill needs SNBK version 5 or 6");
 
 	return DevicePreflight::check_options(opts->mode, opts->memory_limit,
 					      getenv("GGML_CUDA_ENABLE_UNIFIED_MEMORY"));
@@ -508,7 +524,7 @@ SP_PROGRAM int main(int argc, char **argv)
 
 	sp_init();
 	if (argc == 2 && !strcmp(argv[1], "--help")) {
-		printf("snr-block-server --shard FILE ... [--blocks N [--context N [--protocol 4|5]]] [--backend cpu|cuda] "
+		printf("snr-block-server --shard FILE ... [--blocks N [--context N [--protocol 4|5|6]]] [--backend cpu|cuda] "
 		       "[--device N] [--threads N] [--memory-limit MIB]\n");
 		return 0;
 	}

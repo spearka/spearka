@@ -79,7 +79,7 @@ def generation_outputs(options):
 
 def has_generation_options(options):
 	"""Tell whether an option of the generation was given."""
-	return bool(generation_outputs(options)) or options.parse_special or options.chat or \
+	return bool(generation_outputs(options)) or options.parse_special or options.chat or options.hc_cuda or \
 	       any(value is not None for value in (options.prompt_file, options.client_package,
 						       options.head_package, options.sampling,
 						       options.max_new_tokens, options.head_backend,
@@ -97,6 +97,8 @@ def check_devices(parser, options):
 	if options.head_backend != "cuda" and \
 	   (options.head_device is not None or options.head_memory_limit is not None):
 		parser.error("--head-device and --head-memory-limit need --head-backend cuda")
+	if options.hc_cuda and options.head_backend != "cuda":
+		parser.error("--hc-cuda needs --head-backend cuda")
 	for device in (options.device, options.head_device):
 		if device is not None and not 0 <= device <= MAX_DEVICE:
 			parser.error(f"a device is 0 to {MAX_DEVICE}")
@@ -126,10 +128,10 @@ def check_generation(parser, options):
 		parser.error("--input-f32, --output-f32, --rounds and --verify do not exist in generate mode")
 	if options.chat and options.parse_special:
 		parser.error("--chat and --parse-special are incompatible")
-	if options.prefill_batch is not None and not 2 <= options.prefill_batch <= 8:
-		parser.error("--prefill-batch is 2 to 8")
-	if options.prefill_batch is not None and options.backend == "cuda":
-		parser.error("SNBK version 4 currently permits CPU only")
+	if options.prefill_batch is not None and not 2 <= options.prefill_batch <= (32 if options.checkpoints else 8):
+		parser.error("--prefill-batch is 2 to 8, or 2 to 32 with --checkpoints")
+	if options.prefill_batch is not None and options.backend == "cuda" and not options.checkpoints:
+		parser.error("CUDA batched prefill needs --checkpoints (SNBK v5/v6)")
 	if options.sampling == "greedy" and (options.temperature is not None or options.seed is not None):
 		parser.error("temperature and seed need harness sampling")
 	if options.sampling == "harness" and (options.temperature is None or
@@ -227,7 +229,7 @@ def parse_options():
 	parser.add_argument("--input-f32", metavar="FILE", help="local native FP32 rows")
 	parser.add_argument("--output-f32", metavar="FILE", help="new local file for the results")
 	parser.add_argument("--checkpoints", action="store_true",
-			    help="generate session: use SNBK v5 prefix checkpoints on CPU")
+			    help="generate session: use SNBK v5 prefix checkpoints")
 	parser.add_argument("--prefill-batch", type=int, metavar="N",
 			    help="generate: explicitly select SNBK v4, 2 to 8 consecutive prompt positions")
 	parser.add_argument("--prompt-file", metavar="FILE",
@@ -236,6 +238,8 @@ def parse_options():
 			    help="generate: local tokenizer and embedding; never sent")
 	parser.add_argument("--head-package", metavar="FILE",
 			    help="generate: local output head; never sent")
+	parser.add_argument("--hc-cuda", action="store_true",
+			    help="generate: run local HC pre-mixers on the head CUDA device")
 	parser.add_argument("--head-backend", choices=("cpu", "cuda"),
 			    help="generate: where this machine computes the output projection "
 			    "(default: cpu)")
@@ -266,8 +270,8 @@ def parse_options():
 			    help="generate, with --session: one prompt per line, read in order; "
 				"its end ends the session")
 	options = parser.parse_args()
-	if options.checkpoints and (options.mode != "generate" or options.session is None or options.backend != "cpu"):
-		parser.error("--checkpoints needs a generation session and CPU worker")
+	if options.checkpoints and (options.mode != "generate" or options.session is None):
+		parser.error("--checkpoints needs a generation session")
 
 	if options.parent_pid is not None and options.parent_pid <= 0:
 		parser.error("invalid local parent PID")
@@ -458,6 +462,8 @@ def head_backend(options):
 			    ("--head-memory-limit", options.head_memory_limit)):
 		if value is not None:
 			selected += [name, str(value)]
+	if options.hc_cuda:
+		selected.append("--hc-cuda")
 	return selected
 
 
@@ -530,7 +536,7 @@ def run_session(options, worker, client):
 	if options.progress_file is not None:
 		client.extend(("--session-progress", options.progress_file))
 	if options.checkpoints:
-		worker.extend(("--protocol", "5"))
+		worker.extend(("--protocol", "6" if (options.prefill_batch or 1) > 8 else "5"))
 		client.append("--checkpoints")
 	elif options.prefill_batch is not None:
 		worker.extend(("--protocol", "4"))

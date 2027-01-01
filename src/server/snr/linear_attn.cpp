@@ -700,13 +700,93 @@ int RecurrentStage::create(RecurrentStage *self, ggml_backend_t backend,
 
 void RecurrentStage::close(void)
 {
+	if (device_buffer)
+		ggml_backend_buffer_free(device_buffer);
+	if (device_ctx)
+		ggml_free(device_ctx);
+	device_buffer = NULL;
+	device_ctx = NULL;
+
+	if (resident_buffer)
+		ggml_backend_buffer_free(resident_buffer);
+	if (resident_ctx)
+		ggml_free(resident_ctx);
+	resident_buffer = NULL;
+	resident_ctx = NULL;
+	resident_history = NULL;
+	resident_delta = NULL;
 	input.close();
+}
+
+int RecurrentStage::enable_device_state(void)
+{
+	ggml_init_params params = {2 * ggml_tensor_overhead(), NULL, true};
+	resident_ctx = ggml_init(params);
+	if (!resident_ctx)
+		return SP_RAISE_INT(&MemoryError, "cannot allocate recurrent state context");
+	resident_history = ggml_new_tensor_2d(resident_ctx, GGML_TYPE_F32, input.kernel - 1, input.channels());
+	resident_delta = ggml_new_tensor_3d(resident_ctx, GGML_TYPE_F32, input.head_dim, input.head_dim,
+					   input.value_heads);
+	resident_buffer = ggml_backend_alloc_ctx_tensors(resident_ctx, input.backend);
+	if (!resident_buffer)
+		return SP_RAISE_INT(&MemoryError, "cannot allocate recurrent device state");
+	return 0;
+}
+
+int RecurrentStage::enable_device_graph(size_t *remaining)
+{
+	ggml_init_params params = {80 * ggml_tensor_overhead() + ggml_graph_overhead(), NULL, true};
+	device_ctx = ggml_init(params);
+	if (!device_ctx)
+		return SP_RAISE_INT(&MemoryError, "cannot allocate the recurrent device graph context");
+	device_source = ggml_new_tensor_2d(device_ctx, GGML_TYPE_F32, input.hidden, 1);
+	device_result = build(device_ctx, device_source, resident_history, resident_delta);
+	device_graph = ggml_new_graph(device_ctx);
+	for (ggml_tensor *tensor : {device_result.output, device_result.history, device_result.delta})
+		ggml_build_forward_expand(device_graph, tensor);
+	device_history_check = ggml_sum(device_ctx, ggml_abs(device_ctx, device_result.history));
+	device_delta_check = ggml_sum(device_ctx, ggml_abs(device_ctx, device_result.delta));
+	ggml_build_forward_expand(device_graph, device_history_check);
+	ggml_build_forward_expand(device_graph, device_delta_check);
+	for (int i = 0; i < ggml_graph_n_nodes(device_graph); i++)
+		if (!ggml_backend_supports_op(input.backend, ggml_graph_node(device_graph, i)))
+			return SP_RAISE_INT(&RuntimeError, "recurrent device cannot compute %s", ggml_op_desc(ggml_graph_node(device_graph, i)));
+	const size_t bytes = ggml_backend_alloc_ctx_tensors_from_buft_size(device_ctx, ggml_backend_get_default_buffer_type(input.backend));
+	if (!bytes || bytes > *remaining)
+		return SP_RAISE_INT(&MemoryError, "recurrent device graph memory budget exceeded");
+	device_buffer = ggml_backend_alloc_ctx_tensors(device_ctx, input.backend);
+	if (!device_buffer)
+		return SP_RAISE_INT(&MemoryError, "cannot allocate the recurrent device graph");
+	*remaining -= bytes;
+	return 0;
+}
+
+int RecurrentStage::save(const RecurrentState &state, RecurrentState *snapshot) const
+{
+	*snapshot = state;
+	if (resident_buffer && (linear_output(resident_history, &snapshot->input.history) < 0 ||
+		linear_output(resident_delta, &snapshot->delta) < 0))
+		return -1;
+	return 0;
+}
+
+void RecurrentStage::restore(const RecurrentState &snapshot, RecurrentState *state) const
+{
+	*state = snapshot;
+	if (resident_buffer) {
+		ggml_backend_tensor_set(resident_history, state->input.history.data(), 0, ggml_nbytes(resident_history));
+		ggml_backend_tensor_set(resident_delta, state->delta.data(), 0, ggml_nbytes(resident_delta));
+	}
 }
 
 void RecurrentStage::reset(RecurrentState *state) const
 {
 	input.reset(&state->input);
 	state->delta.assign(static_cast<size_t>(input.head_dim * input.value_dim()), 0.0f);
+	if (resident_buffer) {
+		ggml_backend_tensor_set(resident_history, state->input.history.data(), 0, ggml_nbytes(resident_history));
+		ggml_backend_tensor_set(resident_delta, state->delta.data(), 0, ggml_nbytes(resident_delta));
+	}
 }
 
 /** @brief Adds the L2 norm of the rows, as build_gdn_l2_norm() of the reference. */
@@ -784,32 +864,53 @@ int RecurrentStage::compute(ggml_context *run, const std::vector<float> &rows,
 	int rc;
 
 	source = ggml_new_tensor_2d(run, GGML_TYPE_F32, input.hidden, tokens);
-	history = ggml_new_tensor_2d(run, GGML_TYPE_F32, input.kernel - 1, input.channels());
-	delta = ggml_new_tensor_3d(run, GGML_TYPE_F32, input.head_dim, input.head_dim,
-				   input.value_heads);
+	history = resident_buffer ? resident_history :
+		ggml_new_tensor_2d(run, GGML_TYPE_F32, input.kernel - 1, input.channels());
+	delta = resident_buffer ? resident_delta :
+		ggml_new_tensor_3d(run, GGML_TYPE_F32, input.head_dim, input.head_dim, input.value_heads);
 	result = build(run, source, history, delta);
 
 	graph = ggml_new_graph(run);
 	for (ggml_tensor *tensor : {result.output, result.history, result.delta})
 		ggml_build_forward_expand(graph, tensor);
+	/* Reductions validate the live device state without downloading its tensors. */
+	ggml_tensor *history_check = NULL, *delta_check = NULL;
+	if (resident_buffer) {
+		history_check = ggml_sum(run, ggml_abs(run, result.history));
+		delta_check = ggml_sum(run, ggml_abs(run, result.delta));
+		ggml_build_forward_expand(graph, history_check);
+		ggml_build_forward_expand(graph, delta_check);
+	}
 
 	memory = ggml_backend_alloc_ctx_tensors(run, input.backend);
 	if (!memory)
 		return SP_RAISE_INT(&RuntimeError, "cannot allocate the linear-attention graph");
 
-	rc = linear_execute(input.backend, graph, {{source, &rows},
-						   {history, &state->input.history},
-						   {delta, &state->delta}});
-	if (!rc && (linear_output(result.output, out) < 0 ||
-		    linear_output(result.history, &next_history) < 0 ||
-		    linear_output(result.delta, &next_delta) < 0))
+	std::vector<GraphInput> inputs = {{source, &rows}};
+	if (!resident_buffer) {
+		inputs.push_back({history, &state->input.history});
+		inputs.push_back({delta, &state->delta});
+	}
+	rc = linear_execute(input.backend, graph, inputs);
+	if (!rc && linear_output(result.output, out) < 0)
+		rc = -1;
+	if (!rc && resident_buffer) {
+		std::vector<float> checked;
+		if (linear_output(history_check, &checked) < 0 || linear_output(delta_check, &checked) < 0)
+			rc = -1;
+	} else if (!rc && (linear_output(result.history, &next_history) < 0 ||
+		   linear_output(result.delta, &next_delta) < 0))
 		rc = -1;
 
-	/* The two states advance together, and only after a complete run. */
-
+	/* Advance both states together, preserving the exact FP32 bytes. */
 	if (!rc) {
-		state->input.history.swap(next_history);
-		state->delta.swap(next_delta);
+		if (resident_buffer) {
+			ggml_backend_tensor_copy(result.history, resident_history);
+			ggml_backend_tensor_copy(result.delta, resident_delta);
+		} else {
+			state->input.history.swap(next_history);
+			state->delta.swap(next_delta);
+		}
 		state->input.tokens += tokens;
 	}
 
@@ -818,10 +919,27 @@ int RecurrentStage::compute(ggml_context *run, const std::vector<float> &rows,
 	return rc;
 }
 
+int RecurrentStage::run_device(const std::vector<float> &rows, RecurrentState *state,
+			       std::vector<float> *out) const
+{
+	std::vector<float> checked;
+	ggml_backend_tensor_set(device_source, rows.data(), 0, ggml_nbytes(device_source));
+	if (ggml_backend_graph_compute(input.backend, device_graph) != GGML_STATUS_SUCCESS)
+		return SP_RAISE_INT(&RuntimeError, "recurrent device graph failed");
+	if (linear_output(device_result.output, out) < 0 ||
+	    linear_output(device_history_check, &checked) < 0 ||
+	    linear_output(device_delta_check, &checked) < 0)
+		return -1;
+	ggml_backend_tensor_copy(device_result.history, resident_history);
+	ggml_backend_tensor_copy(device_result.delta, resident_delta);
+	state->input.tokens++;
+	return 0;
+}
+
 int RecurrentStage::run(const std::vector<float> &rows, RecurrentState *state,
 			std::vector<float> *out) const
 {
-	ggml_init_params params = {64 * ggml_tensor_overhead() + ggml_graph_overhead(), NULL, true};
+	ggml_init_params params = {80 * ggml_tensor_overhead() + ggml_graph_overhead(), NULL, true};
 	ggml_context *run_ctx;
 	int rc;
 
@@ -829,8 +947,11 @@ int RecurrentStage::run(const std::vector<float> &rows, RecurrentState *state,
 		return -1;
 	if (state->delta.size() != static_cast<size_t>(input.head_dim * input.value_dim()))
 		return SP_RAISE_INT(&ValueError, "delta state does not match the model");
-	if (!linear_finite(state->delta))
+	if (!resident_buffer && !linear_finite(state->delta))
 		return SP_RAISE_INT(&ValueError, "non-finite delta state");
+
+	if (device_buffer && rows.size() == static_cast<size_t>(input.hidden))
+		return run_device(rows, state, out);
 
 	run_ctx = ggml_init(params);
 	if (!run_ctx)

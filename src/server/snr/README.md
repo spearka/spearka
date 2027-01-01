@@ -25,9 +25,9 @@ Implementation map:
   [`generate_client.cpp`](../../client/snr/generate_client.cpp): local
   orchestration, persistent SSH transport and exact prefix selection.
 
-SNBK v5 keeps the CPU worker alive for multiple requests. Attention and MoE
+SNBK v5/v6 keeps the CPU or CUDA worker alive for multiple requests. Attention and MoE
 receive and return FP32 rows (2048 elements, 8192 bytes per row), with one to
-eight consecutive rows per prefill batch. Decoding uses single rows. The client
+eight consecutive rows per v5 prefill batch (up to 32 with explicitly negotiated v6). Decoding uses single rows. The client
 sends two such cuts per block; no prompt, token ID, local PLE history or output
 logit is transmitted. SSH encrypts the wire in both directions and verifies the
 remote host; numerical inputs remain visible to the authenticated worker.
@@ -43,7 +43,7 @@ against the worker operator.
 See the [current integration, protocol and measured qualification](../../../doc/source/model/backends.rst),
 [client build and run instructions](../../client/snr/README.md), and the
 [validation record](docs/VALIDATION.md). All 40 blocks are qualified on CPU;
-the full CUDA worker remains experimental. No llama-server is deployed by SPEARKA.
+the isolated full CUDA worker now passes exact checkpoint restoration on the 89-token fixture; GPU image deployment remains pending. No llama-server is deployed by SPEARKA.
 
 ## Historical PoC 0.1 / 0.2 (retained for reproduction)
 

@@ -50,9 +50,22 @@ constexpr uint32_t max_batch_context = 8192;
 constexpr uint32_t checkpoint_version = 5;
 constexpr uint32_t checkpoint_graph_id = 0x51424c34;
 constexpr uint32_t checkpoint_slots = 4;
+/* Version 6 is wire-compatible in layout, but explicitly negotiates wider frames.
+ * Legacy v4/v5 retain their original eight-row limit and capability IDs. */
+constexpr uint32_t wide_checkpoint_version = 6;
+constexpr uint32_t wide_checkpoint_graph_id = 0x51424c35;
+constexpr uint32_t max_wide_batch_rows = 32;
+constexpr bool checkpointed_version(uint32_t version)
+{
+	return version == checkpoint_version || version == wide_checkpoint_version;
+}
 constexpr bool batched_version(uint32_t version)
 {
-	return version == batch_version || version == checkpoint_version;
+	return version == batch_version || checkpointed_version(version);
+}
+constexpr uint32_t batch_capacity(uint32_t version)
+{
+	return version == wide_checkpoint_version ? max_wide_batch_rows : max_batch_rows;
 }
 
 /* The reference model has 40 main blocks. The MTP blocks, after them, have no place here. */

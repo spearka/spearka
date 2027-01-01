@@ -258,11 +258,12 @@ any connection.
      - tokens the worker can hold, prompt included: 1 to 4096 in v3, or 1 to 8192
        with explicit CPU v4 prefill; ``SPEARKA_CTX`` does not apply
    * - ``SPEARKA_SNR_PREFILL_BATCH``
-     - optional 2 to 8, CPU worker only; explicitly selects SNBK v4 on both peers,
-       grouping consecutive prompt positions without changing FP32 values. Unset uses v3.
-       Requires a v4 worker; no implicit downgrade or fallback.
+     - optional 2 to 8; without checkpoints this selects SNBK v4 (CPU only).
+       With checkpoints, 2 to 8 uses v5 and 9 to 32 uses v6 on CPU or CUDA.
+       Grouping changes transport only; each row retains the same execution order.
+       Both peers must support the selected protocol; no implicit downgrade.
    * - ``SPEARKA_SNR_CHECKPOINTS``
-     - optional ``1`` selects SNBK v5 for a persistent CPU session; both peers
+     - optional ``1`` selects SNBK v5/v6 for a persistent CPU or CUDA session; both peers
        must support it. Enables exact-prefix checkpoint restoration on
        divergent prompts. Unset or ``0`` retains the previous protocol.
    * - ``SPEARKA_SNR_WORKER_THREADS``
@@ -284,6 +285,10 @@ any connection.
      - CUDA device of the worker, 0 to 63 (default 0)
    * - ``SPEARKA_SNR_HEAD_BACKEND``
      - ``cpu`` (default) or ``cuda``, for the output projection on this machine
+   * - ``SPEARKA_SNR_HC_CUDA``
+     - optional ``1`` places all HC pre-mixers on the same local CUDA device as the head.
+       Requires ``SPEARKA_SNR_HEAD_BACKEND=cuda``; the pre-mixer weights and reusable graphs
+       have a separate 1 GiB allocation budget. Unset or ``0`` keeps CPU HC.
    * - ``SPEARKA_SNR_HEAD_DEVICE``
      - local CUDA device, 0 to 63 (default 0)
    * - ``SPEARKA_SNR_HEAD_MEMORY_LIMIT``
@@ -318,8 +323,8 @@ and the deployed project image. Two completed turns on all 40 blocks restored
 was 1629.08 s then 285.25 s (5.71x); complete task wall time was
 1701.84 s then 340.65 s (5.00x). These are two different requests in the
 same session, not a matched-prompt numerical comparison. A real ``read_file``
-call and its final answer passed in the isolated project image. The full CUDA
-worker remains experimental.
+call and its final answer passed in the isolated project image. The isolated CUDA candidate has since passed the numerical persistence qualification;
+GPU deployment of the project image remains pending.
 
 CUDA
 ====
@@ -333,26 +338,25 @@ the CPU by default.
   ``SPEARKA_SNR_BACKEND``. If they differ, it stops before it sends any
   activation.
 - A device or a memory limit without ``cuda`` is refused.
-- **The CUDA worker accepts at most 4 blocks for now**, and a turn needs all the
-  main blocks. With a 40-block model, ``SPEARKA_SNR_BACKEND=cuda`` therefore fails.
-- With ``SPEARKA_SNR_HEAD_BACKEND=cuda``, only the output projection runs on the
-  local device. The tokenizer, the embedding, the hyper-connections, the PLE and
-  the choice of the token stay on the CPU. ``snr-generate-client`` must be built
-  for it: see ``src/client/snr/README.md``.
-- CUDA rounds differently from the CPU, so two logits that are very close may give
-  another token.
+- SNBK v5/v6 supports all 40 blocks on CUDA with an explicit device memory limit;
+  older protocols retain their four-block limit. The 30 recurrent states and ten
+  attention caches stay on the worker device. Checkpoints transfer exact state to
+  bounded host-memory slots; restore returns it to the same placement.
+- The CUDA head projection and optional 80 HC pre-mixers keep weights and reusable
+  one-row graphs on the local GPU. HC post-mixers, tokenization, embeddings, PLE
+  and sampling stay local on CPU. The 11 GiB PLE table is mapped and accessed by
+  selected rows, not uploaded to an 8 GiB device.
+- The CUDA kernels round differently from CPU. CPU and GPU logits need not be
+  bit identical; exact checkpoint restoration is tested within a fixed placement.
+  The same rows in v5 and v6 give identical results on the qualified GPU configuration.
+- The bundled production Docker image is still CPU-only. Use the isolated native CUDA
+  build for qualification; do not enable CUDA on a CPU-only image.
 
-.. warning::
-
-   The CUDA worker has computed block 0 on REDS, and the mixed original graph has
-   independently reproduced its result to FP32 rounding scale. An eight-position
-   numerical holdout passed predeclared limits; this qualifies the tested
-   block-0 configuration only, not the whole model. The local output projection was checked with
-   the real weights, on a laptop RTX 4060: one test of 16 tokens, then
-   two short generations with the client run by hand. The logits are within the
-   chosen limits of the CPU ones but not identical to them, and the generated tokens
-   were the same. See ``src/server/snr/docs/QWEN4_FFN.md``. Keep
-   ``cpu`` for a result that must be compared with the recorded ones.
+The 1 January 2027 test of 89 tokens on the RTX 4060 Laptop and RTX PRO 6000
+Blackwell compared a cold run against a divergent session restoring 64 tokens.
+All 248,320 logits, generated tokens and text matched bit for bit. The v6
+32-row run took 16.85 s cold and 3.57 s with restoration, versus the recorded
+CPU 30.50 s and 8.11 s on the same fixture. See the worker validation record.
 
 A complete run
 ==============

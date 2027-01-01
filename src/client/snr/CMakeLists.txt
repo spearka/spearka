@@ -160,6 +160,10 @@ if(SNR_TOKENIZER_ROOT)
   add_library(snrmodel STATIC EXCLUDE_FROM_ALL model.cpp)
   target_compile_options(snrmodel PRIVATE -Wall -Wextra)
   target_link_libraries(snrmodel PUBLIC snrhc snr_ple snrblockprotocol)
+  if(SNR_HEAD_CUDA_BUILD)
+    target_compile_definitions(snrmodel PRIVATE SNR_HC_CUDA=1)
+    target_link_libraries(snrmodel PUBLIC ${SNR_HEAD_CUDA_LIBRARY})
+  endif()
 
   # The chat template of the model, run by the Jinja engine of the same tree. Its headers are not
   # an installed interface: only this library sees them.

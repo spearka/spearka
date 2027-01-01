@@ -192,6 +192,20 @@ struct RecurrentTensors {
 class RecurrentStage
 {
 	InputStage input;
+	ggml_context *resident_ctx = NULL;
+	ggml_backend_buffer_t resident_buffer = NULL;
+	ggml_tensor *resident_history = NULL;
+	ggml_tensor *resident_delta = NULL;
+	ggml_context *device_ctx = NULL;
+	ggml_backend_buffer_t device_buffer = NULL;
+	ggml_cgraph *device_graph = NULL;
+	ggml_tensor *device_source = NULL;
+	ggml_tensor *device_history_check = NULL;
+	ggml_tensor *device_delta_check = NULL;
+	RecurrentTensors device_result = {};
+
+	int run_device(const std::vector<float> &rows, RecurrentState *state,
+		       std::vector<float> *out) const;
 
 	int compute(ggml_context *run, const std::vector<float> &rows, RecurrentState *state,
 		    std::vector<float> *out) const;
@@ -218,6 +232,18 @@ public:
 	/** @brief Starts a sequence, with a zero history and a zero delta state. */
 
 	void reset(RecurrentState *state) const;
+
+	/** @brief Keeps the live state on the selected device. */
+	int enable_device_state(void);
+
+	/** @brief Allocates a reusable one-token graph, with the same resident state. */
+	int enable_device_graph(size_t *remaining);
+
+	/** @brief Copies the live state to a host checkpoint. */
+	int save(const RecurrentState &state, RecurrentState *snapshot) const;
+
+	/** @brief Restores an exact checkpoint, including device tensors. */
+	void restore(const RecurrentState &snapshot, RecurrentState *state) const;
 
 	/**
 	 * @brief Adds the token mixer to a caller's graph, for one sequence.

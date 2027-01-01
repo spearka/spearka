@@ -5,6 +5,7 @@
 #include <client/snr/hc.h>
 
 #include <ggml-cpu.h>
+#include <ggml-alloc.h>
 
 #include <sys/stat.h>
 #include <unistd.h>
@@ -288,6 +289,14 @@ int HyperConnection::create(HyperConnection *self, const char *path, const char 
 
 void HyperConnection::close(void)
 {
+	if (device_buffer)
+		ggml_backend_buffer_free(device_buffer);
+	if (device_ctx)
+		ggml_free(device_ctx);
+	device_buffer = NULL;
+	device_ctx = NULL;
+	device = NULL;
+
 	if (meta)
 		gguf_free(meta);
 	if (weights)
@@ -295,6 +304,45 @@ void HyperConnection::close(void)
 
 	meta = NULL;
 	weights = NULL;
+}
+
+int HyperConnection::place(ggml_backend_t backend, size_t *remaining)
+{
+	ggml_init_params params = {64 * ggml_tensor_overhead() + ggml_graph_overhead(), NULL, true};
+	ggml_tensor **parts[] = {&gamma, &down, &up, &inject, &down_inject};
+	std::vector<ggml_tensor *> host, copies;
+	device_ctx = ggml_init(params);
+	if (!device_ctx)
+		return SP_RAISE_INT(&MemoryError, "cannot allocate the HC device graph context");
+	for (ggml_tensor **part : parts) {
+		host.push_back(*part);
+		*part = *part ? ggml_dup_tensor(device_ctx, *part) : NULL;
+		copies.push_back(*part);
+	}
+	device_input = ggml_new_tensor_3d(device_ctx, GGML_TYPE_F32, hidden, streams, 1);
+	Mix mix = build_mix(device_ctx, device_input);
+	device_mixed = mix.mixed;
+	device_scatter = ggml_cont(device_ctx, mix.inject);
+	for (size_t i = 0; i < host.size(); i++)
+		*parts[i] = host[i];
+	device_graph = ggml_new_graph(device_ctx);
+	ggml_build_forward_expand(device_graph, device_mixed);
+	ggml_build_forward_expand(device_graph, device_scatter);
+	for (int i = 0; i < ggml_graph_n_nodes(device_graph); i++)
+		if (!ggml_backend_supports_op(backend, ggml_graph_node(device_graph, i)))
+			return SP_RAISE_INT(&RuntimeError, "HC device cannot compute %s", ggml_op_desc(ggml_graph_node(device_graph, i)));
+	const size_t bytes = ggml_backend_alloc_ctx_tensors_from_buft_size(device_ctx, ggml_backend_get_default_buffer_type(backend));
+	if (!bytes || bytes > *remaining)
+		return SP_RAISE_INT(&MemoryError, "HC device memory budget exceeded");
+	device_buffer = ggml_backend_alloc_ctx_tensors(device_ctx, backend);
+	if (!device_buffer)
+		return SP_RAISE_INT(&MemoryError, "cannot allocate HC device buffer");
+	for (size_t i = 0; i < host.size(); i++)
+		if (host[i])
+			ggml_backend_tensor_set(copies[i], host[i]->data, 0, ggml_nbytes(host[i]));
+	*remaining -= bytes;
+	device = backend;
+	return 0;
 }
 
 ggml_tensor *HyperConnection::build_init(ggml_context *ctx, ggml_tensor *rows) const
@@ -500,6 +548,23 @@ int HyperConnection::pre(const std::vector<float> &x, std::vector<float> *mixed,
 	tokens = hc_tokens(x, hidden * streams);
 	if (tokens < 0)
 		return -1;
+
+	if (device) {
+		if (tokens != 1)
+			return SP_RAISE_INT(&ValueError, "CUDA HC pre-mixer currently needs one token");
+		ggml_backend_tensor_set(device_input, x.data(), 0, ggml_nbytes(device_input));
+		if (ggml_backend_graph_compute(device, device_graph) != GGML_STATUS_SUCCESS)
+			return SP_RAISE_INT(&RuntimeError, "HC device graph failed");
+		mixed->resize(static_cast<size_t>(ggml_nelements(device_mixed)));
+		inject->resize(static_cast<size_t>(ggml_nelements(device_scatter)));
+		ggml_backend_tensor_get(device_mixed, mixed->data(), 0, ggml_nbytes(device_mixed));
+		ggml_backend_tensor_get(device_scatter, inject->data(), 0, ggml_nbytes(device_scatter));
+		for (const auto *values : {mixed, inject})
+			for (float value : *values)
+				if (!std::isfinite(value))
+					return SP_RAISE_INT(&ValueError, "non-finite HC device result");
+		return 0;
+	}
 
 	ctx = hc_context(this, tokens);
 	if (!ctx)

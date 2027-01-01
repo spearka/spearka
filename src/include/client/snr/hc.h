@@ -8,6 +8,7 @@
 #include <common/sp_core.h>
 
 #include <ggml.h>
+#include <ggml-backend.h>
 #include <gguf.h>
 
 #include <vector>
@@ -46,6 +47,13 @@ class HyperConnection
 	ggml_tensor *inject;
 	ggml_tensor *down_inject;
 	float eps;
+	ggml_backend_t device = NULL;
+	ggml_context *device_ctx = NULL;
+	ggml_backend_buffer_t device_buffer = NULL;
+	ggml_tensor *device_input = NULL;
+	ggml_tensor *device_mixed = NULL;
+	ggml_tensor *device_scatter = NULL;
+	ggml_cgraph *device_graph = NULL;
 
 	int load(const char *module, uint32_t layer);
 
@@ -74,6 +82,9 @@ public:
 	/** @brief Releases the memory owned by GGML. */
 
 	void close(void);
+
+	/** @brief Uploads weights and builds a reusable, one-token CUDA pre-mixer graph. */
+	int place(ggml_backend_t backend, size_t *remaining);
 
 	/** @brief Adds hc_init: identical copies of rows [hidden, tokens]. */
 

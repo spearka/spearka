@@ -47,6 +47,7 @@ struct ClientOptions {
 	const char *head_device = NULL;
 	const char *head_memory_limit = NULL;
 	const char *session = NULL;	/* Private session directory, with --session. */
+	bool hc_cuda = false;
 	bool checkpoints = false; /* Explicit SNBK v5 negotiation. */
 	bool session_live = false; /* Frames carry a per-request reply cap. */
 	int session_control = -1;	/* The descriptor of the requests, with --session. */
@@ -166,7 +167,7 @@ int SplitEngine::check_model(void) const
 int SplitEngine::create(const ClientOptions &opts)
 {
 	batch = opts.batch;
-	mode = {opts.checkpoints ? block::checkpoint_version :
+	mode = {opts.checkpoints ? (batch > block::max_batch_rows ? block::wide_checkpoint_version : block::checkpoint_version) :
 		(batch > 1 ? block::batch_version : block::prefix_version),
 		static_cast<uint32_t>(opts.packages.hc.size()),
 		opts.run.context};
@@ -238,7 +239,7 @@ int SplitEngine::step(int32_t token, uint32_t position, floats *logits)
 
 int SplitEngine::prepare(const std::vector<int32_t> &fresh, std::vector<int32_t> *kept)
 {
-	if (mode.version != block::checkpoint_version)
+	if (!block::checkpointed_version(mode.version))
 		return 0;
 	size_t best = generation::common_prefix(*kept, fresh) == kept->size() &&
 		kept->size() < fresh.size() ? kept->size() : 0;
@@ -269,7 +270,7 @@ int SplitEngine::prepare(const std::vector<int32_t> &fresh, std::vector<int32_t>
 /** @brief Save geometric prefix checkpoints after complete prefill batches. */
 int SplitEngine::checkpoint_prefill(const std::vector<int32_t> &tokens, uint32_t position)
 {
-	if (mode.version != block::checkpoint_version)
+	if (!block::checkpointed_version(mode.version))
 		return 0;
 	if (observed.size() != position)
 		return SP_RAISE_INT(&ValueError, "misaligned local checkpoint tokens");
@@ -665,8 +666,8 @@ static int client_options(int argc, char **argv, ClientOptions *opts)
 
 		if (!strcmp(argv[i], "--prefill-batch")) {
 			if (opts->batch != 1 || i + 1 >= argc ||
-			    ffn::FfnProtocol::number(argv[i + 1], 2, block::max_batch_rows, &opts->batch) < 0)
-				return SP_RAISE_INT(&ValueError, "--prefill-batch is 2 to 8");
+			    ffn::FfnProtocol::number(argv[i + 1], 2, block::max_wide_batch_rows, &opts->batch) < 0)
+				return SP_RAISE_INT(&ValueError, "--prefill-batch is 2 to 32");
 			i += 2;
 			continue;
 		}
@@ -723,6 +724,12 @@ static int client_options(int argc, char **argv, ClientOptions *opts)
 			continue;
 		}
 
+		if (!strcmp(argv[i], "--hc-cuda")) {
+			opts->hc_cuda = true;
+			i++;
+			continue;
+		}
+
 		if (!strcmp(argv[i], "--hc-package"))
 			value = &opts->packages.hc.emplace_back(nullptr);
 		else if (!strcmp(argv[i], "--ple-package"))
@@ -756,9 +763,13 @@ static int client_options(int argc, char **argv, ClientOptions *opts)
 				    "one --hc-package for each block are required");
 	if (opts->chat && opts->run.parse_special)
 		return SP_RAISE_INT(&ValueError, "--chat and --parse-special are incompatible");
-	if (opts->checkpoints && (!opts->session || !opts->worker_backend ||
-	    strcmp(opts->worker_backend, "cpu")))
-		return SP_RAISE_INT(&ValueError, "--checkpoints needs a session and CPU worker");
+	if (opts->batch > block::max_batch_rows && !opts->checkpoints)
+		return SP_RAISE_INT(&ValueError, "prefill batches above 8 need --checkpoints (SNBK v6)");
+	if (opts->checkpoints && !opts->session)
+		return SP_RAISE_INT(&ValueError, "--checkpoints needs a generation session");
+	if (opts->batch > 1 && opts->worker_backend && !strcmp(opts->worker_backend, "cuda") &&
+	    !opts->checkpoints)
+		return SP_RAISE_INT(&ValueError, "CUDA batched prefill needs --checkpoints");
 	if (opts->session && (opts->run.text || opts->run.tokens || opts->run.logits ||
 	    opts->run.progress || opts->run.prefill_progress))
 		return SP_RAISE_INT(&ValueError, "--session writes its own outputs; give no --output-*");
@@ -770,6 +781,11 @@ static int client_options(int argc, char **argv, ClientOptions *opts)
 		return SP_RAISE_INT(&ValueError, "--session-progress needs --session");
 	if (opts->placement.parse(opts->head_backend, opts->head_device, opts->head_memory_limit) < 0)
 		return -1;
+	if (opts->hc_cuda) {
+		if (!opts->placement.cuda)
+			return SP_RAISE_INT(&ValueError, "--hc-cuda needs --head-backend cuda");
+		opts->packages.hc_device = static_cast<int>(opts->placement.device);
+	}
 
 	if (opts->session && opts->session_control < 0)
 		return SP_RAISE_INT(&ValueError, "--session needs a control descriptor");
@@ -831,7 +847,7 @@ SP_PROGRAM int main(int argc, char **argv)
 	if (argc == 2 && !strcmp(argv[1], "--help")) {
 		printf("snr-generate-client --stdio --client-package FILE --ple-package FILE "
 		       "--head-package FILE\n    --hc-package FILE (once for each main block, in order)\n"
-		       "    [--chat] [--prefill-batch 2..8] [--worker-backend cpu|cuda]\n"
+		       "    [--chat] [--prefill-batch 2..32] [--worker-backend cpu|cuda]\n"
 		       "    [--head-backend cpu|cuda [--head-device N] [--head-memory-limit MIB]] %s\n"
 		       "--chat: the prompt file is a JSON conversation, for the chat template of the model\n"
 		       "--worker-backend: the client stops if the worker runs on another one (default: cpu)\n"

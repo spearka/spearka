@@ -47,6 +47,7 @@ enum Step {
 struct Packages {
 	std::vector<const char *> hc;
 	const char *ple = NULL;		/* Required from two blocks on. */
+	int hc_device = -1; /* Optional CUDA device for HC pre-mixers. */
 };
 
 /** @brief Gives a monotonic time in milliseconds. */
@@ -100,6 +101,9 @@ public:
 
 	int create(const char *package, uint32_t index);
 
+	/** @brief Places the two pre-mixers on a shared device. */
+	int place(ggml_backend_t backend, size_t *remaining);
+
 	/** @brief Releases the weights. */
 
 	void close(void);
@@ -149,6 +153,7 @@ public:
 class ModelRunner
 {
 	BlockRunner blocks[main_blocks];
+	ggml_backend_t hc_backend = NULL;
 	uint32_t count = 0;
 	ple::PleStage memory = {};
 	ple::SequenceState history = {};

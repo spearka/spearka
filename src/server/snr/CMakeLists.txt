@@ -14,12 +14,31 @@ if(NOT EXISTS "${GGML_SOURCE_DIR}/CMakeLists.txt")
   message(FATAL_ERROR "Set -DGGML_SOURCE_DIR=/path/to/pinned/ggml")
 endif()
 
-set(GGML_BUILD_TESTS OFF CACHE BOOL "" FORCE)
-set(GGML_BUILD_EXAMPLES OFF CACHE BOOL "" FORCE)
-set(GGML_CUDA ${SNR_CUDA} CACHE BOOL "" FORCE)
-set(GGML_BACKEND_DL OFF CACHE BOOL "" FORCE)
-set(GGML_CCACHE OFF CACHE BOOL "" FORCE)
-add_subdirectory("${GGML_SOURCE_DIR}" "${CMAKE_CURRENT_BINARY_DIR}/ggml" EXCLUDE_FROM_ALL)
+# An explicitly installed package of the same pinned source avoids rebuilding
+# the CUDA kernels for every SNR-only change. The normal source build remains
+# the default. Never discover a system GGML implicitly.
+set(SNR_GGML_PREFIX "" CACHE PATH "Optional installed GGML from the pinned source")
+if(SNR_GGML_PREFIX)
+  find_package(ggml CONFIG REQUIRED PATHS "${SNR_GGML_PREFIX}" NO_DEFAULT_PATH)
+  execute_process(COMMAND git -C "${GGML_SOURCE_DIR}" rev-parse HEAD
+    OUTPUT_VARIABLE pinned OUTPUT_STRIP_TRAILING_WHITESPACE RESULT_VARIABLE git_rc)
+  if(NOT git_rc EQUAL 0 OR NOT GGML_BUILD_COMMIT OR
+     NOT pinned MATCHES "^${GGML_BUILD_COMMIT}" OR GGML_GIT_DIRTY)
+    message(FATAL_ERROR "Installed GGML does not match the clean pinned source")
+  endif()
+  if((SNR_CUDA AND NOT GGML_CUDA) OR (NOT SNR_CUDA AND GGML_CUDA) OR GGML_BACKEND_DL)
+    message(FATAL_ERROR "Installed GGML has incompatible backend configuration")
+  endif()
+  add_library(ggml ALIAS ggml::ggml)
+  add_library(ggml-base ALIAS ggml::ggml-base)
+else()
+  set(GGML_BUILD_TESTS OFF CACHE BOOL "" FORCE)
+  set(GGML_BUILD_EXAMPLES OFF CACHE BOOL "" FORCE)
+  set(GGML_CUDA ${SNR_CUDA} CACHE BOOL "" FORCE)
+  set(GGML_BACKEND_DL OFF CACHE BOOL "" FORCE)
+  set(GGML_CCACHE OFF CACHE BOOL "" FORCE)
+  add_subdirectory("${GGML_SOURCE_DIR}" "${CMAKE_CURRENT_BINARY_DIR}/ggml" EXCLUDE_FROM_ALL)
+endif()
 
 add_executable(snr-server server.cpp)
 target_compile_features(snr-server PRIVATE cxx_std_20)

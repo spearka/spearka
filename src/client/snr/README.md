@@ -684,6 +684,27 @@ mean stream is exactly that of the CPU. It exists only with `SNR_HEAD_CUDA_BUILD
 the device `SNR_HEAD_TEST_DEVICE` (default 0), and is reported as skipped if there is none. `snr_head` needs
 no device.
 
+## Native dual-GPU checkpoint candidate (2027-01-01)
+
+Build with `SNR_HEAD_CUDA_BUILD` as above. In generation sessions select
+`--checkpoints --backend cuda --device 0 --memory-limit 60000 --blocks 40`
+for the worker, `--head-backend cuda --head-device 0 --head-memory-limit 2048
+--hc-cuda` for the local GPU, and `--prefill-batch 32` for the v6 transport.
+The equivalent harness settings are `SPEARKA_SNR_CHECKPOINTS=1`,
+`SPEARKA_SNR_BACKEND=cuda`, `SPEARKA_SNR_HEAD_BACKEND=cuda`,
+`SPEARKA_SNR_HC_CUDA=1` and `SPEARKA_SNR_PREFILL_BATCH=32`. The worker and
+client must be built from compatible sources. No fallback or protocol downgrade
+is performed. The 8-row v5 contract remains unchanged.
+
+All 80 HC pre-mixers keep their weights and a reusable one-token graph on one
+local CUDA device (531,870,720 bytes on the tested model), separately from the
+541,345,792-byte output projection. The HC budget is 1 GiB with another GiB free
+at preflight; the head retains its own limit. HC post-mixing, the PLE, embedding,
+tokenization and sampling stay on CPU. The 11 GiB PLE table is memory-mapped;
+only selected rows are needed, so the table must not be uploaded in full.
+This is an isolated native candidate, not a new release or GPU Docker image.
+See [the numerical and performance record](../../server/snr/docs/VALIDATION.md#dual-gpu-checkpoints-2027-01-01).
+
 ## Greedy generation (snr-generate-client)
 
 The client generates text from one prompt, with all the main blocks. For each token, prompt included,

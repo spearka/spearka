@@ -523,6 +523,20 @@ static void test_model(ggml_backend_t backend, const std::vector<std::string> &p
 		test_single_rows(stage, x, got, exact ? 2e-5 : 0.01);
 	}
 
+	size_t budget = 16 * 1024 * 1024;
+	if (!stage.enable_device_graph(&budget)) {
+		for (size_t i = 0; i < T; i++) {
+			const floats row(x.begin() + i * H, x.begin() + (i + 1) * H);
+			Result reference;
+			floats output;
+			check(!stage.run(row, &reference), "uncached expert row");
+			check(!stage.run_output(row, &output), "reusable expert row");
+			check(output == reference.output, "reusable expert graph is exact");
+		}
+	} else {
+		check(false, "enable reusable expert graph");
+	}
+
 	stage.close();
 }
 

@@ -109,6 +109,12 @@ static void test_options(void)
 		       &ValueError, "one block too many");
 	check_rejected(DevicePreflight::check_options({prefix_version, main_blocks, 16}, 1, NULL),
 		       &ValueError, "all the blocks");
+	check(!DevicePreflight::check_options({snr::block::checkpoint_version, main_blocks, 8192}, 40000, NULL),
+	      "SNBK v5 permits all 40 blocks with explicit memory limit");
+	check_rejected(DevicePreflight::check_options({snr::block::checkpoint_version, main_blocks + 1, 8192}, 40000, NULL),
+		       &ValueError, "SNBK v5 refuses blocks beyond the model");
+	check_rejected(DevicePreflight::check_options({snr::block::checkpoint_version, main_blocks, 8192}, 0, NULL),
+		       &ValueError, "SNBK v5 needs explicit memory limit");
 
 	for (const char *value : {"", "0"})
 		check(!DevicePreflight::check_options({}, 1, value), "unified memory off");

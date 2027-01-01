@@ -5,6 +5,10 @@
 #include <client/snr/model.h>
 
 #include <fcntl.h>
+#include <cstdlib>
+#ifdef SNR_HC_CUDA
+#include <ggml-cuda.h>
+#endif
 #include <unistd.h>
 #include <algorithm>
 #include <chrono>
@@ -112,6 +116,11 @@ int BlockRunner::create(const char *package, uint32_t index)
 	return 0;
 }
 
+int BlockRunner::place(ggml_backend_t backend, size_t *remaining)
+{
+	return attn.place(backend, remaining) < 0 || ffn.place(backend, remaining) < 0 ? -1 : 0;
+}
+
 void BlockRunner::close(void)
 {
 	attn.close();
@@ -216,6 +225,30 @@ int ModelRunner::create(const Packages &packages)
 	for (layer = 0; layer < count; layer++)
 		if (blocks[layer].create(packages.hc[layer], layer) < 0)
 			return -1;
+	if (packages.hc_device >= 0) {
+#ifdef SNR_HC_CUDA
+		const char *unified = std::getenv("GGML_CUDA_ENABLE_UNIFIED_MEMORY");
+		if (unified && *unified && strcmp(unified, "0"))
+			return SP_RAISE_INT(&ValueError, "unset GGML_CUDA_ENABLE_UNIFIED_MEMORY for HC");
+		if (packages.hc_device >= ggml_backend_cuda_get_device_count())
+			return SP_RAISE_INT(&ValueError, "invalid HC CUDA device");
+		hc_backend = ggml_backend_cuda_init(packages.hc_device);
+		if (!hc_backend)
+			return SP_RAISE_INT(&RuntimeError, "cannot open HC CUDA device");
+		constexpr size_t budget = size_t{1024} * 1024 * 1024;
+		size_t remaining = budget, available = 0, total = 0;
+		ggml_backend_dev_memory(ggml_backend_get_device(hc_backend), &available, &total);
+		/* Keep another GiB free for the output head and device working space. */
+		if (available < 2 * budget)
+			return SP_RAISE_INT(&MemoryError, "HC CUDA needs at least two GiB free");
+		for (layer = 0; layer < count; layer++)
+			if (blocks[layer].place(hc_backend, &remaining) < 0)
+				return -1;
+		fprintf(stderr, "SNR HC backend=cuda device_bytes=%zu modules=%u\n", budget - remaining, count * 2);
+#else
+		return SP_RAISE_INT(&RuntimeError, "this program was built without CUDA for HC");
+#endif
+	}
 	if (count <= ple_layer)
 		return 0;
 
@@ -236,6 +269,9 @@ void ModelRunner::close(void)
 	for (BlockRunner &block : blocks)
 		block.close();
 	memory.close();
+	if (hc_backend)
+		ggml_backend_free(hc_backend);
+	hc_backend = NULL;
 }
 
 int32_t ModelRunner::ple_eos(void) const
@@ -297,7 +333,7 @@ int ModelRunner::run_batch(BlockClient *client, uint32_t position, const std::ve
 	double start = now_ms();
 	double mark = start;
 
-	if (!n || n > max_batch_rows || tokens.size() != n || position >= max_batch_context ||
+	if (!n || n > max_wide_batch_rows || tokens.size() != n || position >= max_batch_context ||
 	    n > max_batch_context - position)
 		return SP_RAISE_INT(&ValueError, "invalid SNR prefill batch");
 

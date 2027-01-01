@@ -83,6 +83,11 @@ class Stage
 	/* Largest sum of the magnitudes in a router row, to bound the logits. */
 
 	double router_norm;
+	ggml_context *device_ctx = NULL;
+	ggml_backend_buffer_t device_buffer = NULL;
+	ggml_cgraph *device_graph = NULL;
+	ggml_tensor *device_input = NULL;
+	Tensors device_result = {};
 
 	int load(Loader *loader, const std::vector<std::string> &paths);
 	int read(const Loader &loader, int id);
@@ -141,6 +146,12 @@ public:
 	 */
 
 	int run(const std::vector<float> &input, Result *out) const;
+
+	/** @brief Allocates the reusable one-token worker graph. */
+	int enable_device_graph(size_t *remaining);
+
+	/** @brief Runs only the inference output, not the diagnostic expert results. */
+	int run_output(const std::vector<float> &input, std::vector<float> *out) const;
 };
 
 }

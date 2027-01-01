@@ -320,6 +320,7 @@ static int add_local(Strv *command)
 {
 	const char *directory;
 	const char *head;
+	const char *hc_cuda = sp_strip(sp_env_get("SPEARKA_SNR_HC_CUDA", "0"));
 	int64_t blocks;
 	int64_t i;
 
@@ -341,6 +342,14 @@ static int add_local(Strv *command)
 			    MAX_HEAD_MEMORY_MIB) < 0)
 		return -1;
 
+	if (!sp_empty(hc_cuda) && !sp_streq(hc_cuda, "0") && !sp_streq(hc_cuda, "1"))
+		return SP_RAISE_INT(&ModelInferenceConfigurationError, "SPEARKA_SNR_HC_CUDA must be 0 or 1");
+	if (sp_streq(hc_cuda, "1")) {
+		if (!sp_streq(head, "cuda"))
+			return SP_RAISE_INT(&ModelInferenceConfigurationError, "SPEARKA_SNR_HC_CUDA=1 needs SPEARKA_SNR_HEAD_BACKEND=cuda");
+		command->push("--hc-cuda");
+	}
+
 	for (i = 0; i < blocks; i++) {
 		const char *path = sp_path_join(directory, sp_fmt("%lld.gguf", (long long)i), NULL);
 
@@ -351,7 +360,7 @@ static int add_local(Strv *command)
 	return 0;
 }
 
-/** @brief Selects the bounded CPU prefill protocol only on explicit request. */
+/** @brief Selects bounded batched prefill only on explicit request. */
 
 static int add_prefill(Strv *command)
 {
@@ -361,12 +370,12 @@ static int add_prefill(Strv *command)
 
 	if (sp_empty(setting))
 		return 0;
-	if (bounded("SPEARKA_SNR_PREFILL_BATCH", setting, 2, 8, &number) < 0 ||
+	if (bounded("SPEARKA_SNR_PREFILL_BATCH", setting, 2, sp_streq(sp_env_get("SPEARKA_SNR_CHECKPOINTS", ""), "1") ? 32 : 8, &number) < 0 ||
 	    backend_setting("SPEARKA_SNR_BACKEND", &backend) < 0)
 		return -1;
-	if (!sp_streq(backend, "cpu"))
+	if (sp_streq(backend, "cuda") && !sp_streq(sp_env_get("SPEARKA_SNR_CHECKPOINTS", ""), "1"))
 		return SP_RAISE_INT(&ModelInferenceConfigurationError,
-				    "SPEARKA_SNR_PREFILL_BATCH currently needs a CPU worker");
+				    "SPEARKA_SNR_PREFILL_BATCH on CUDA needs SPEARKA_SNR_CHECKPOINTS=1");
 	command->extend(Strv::of("--prefill-batch", sp_fmt("%lld", (long long)number), NULL));
 
 	return 0;
@@ -377,7 +386,7 @@ int snr_backend_context_from_env(int64_t *context)
 	const char *batch = sp_strip(sp_env_get("SPEARKA_SNR_PREFILL_BATCH", ""));
 	int64_t number;
 
-	if (!sp_empty(batch) && bounded("SPEARKA_SNR_PREFILL_BATCH", batch, 2, 8, &number) < 0)
+	if (!sp_empty(batch) && bounded("SPEARKA_SNR_PREFILL_BATCH", batch, 2, sp_streq(sp_env_get("SPEARKA_SNR_CHECKPOINTS", ""), "1") ? 32 : 8, &number) < 0)
 		return -1;
 
 	return required_number("SPEARKA_SNR_CONTEXT", 1, sp_empty(batch) ? SNR_BACKEND_MAX_CONTEXT :
@@ -463,12 +472,9 @@ ModelInference *ModelInference::create()
 
 	const char *checkpoints = sp_env_get("SPEARKA_SNR_CHECKPOINTS", "");
 	if (!sp_empty(checkpoints) && !sp_streq(checkpoints, "0")) {
-		const char *worker;
-		if (backend_setting("SPEARKA_SNR_BACKEND", &worker) < 0)
-			return NULL;
-		if (!sp_streq(checkpoints, "1") || !sp_streq(worker, "cpu"))
+		if (!sp_streq(checkpoints, "1"))
 			return static_cast<ModelInference*>(sp_raise(&ModelInferenceConfigurationError,
-				"SPEARKA_SNR_CHECKPOINTS=1 needs a CPU worker with SNBK version 5"));
+				"SPEARKA_SNR_CHECKPOINTS must be 0 or 1"));
 		backend->command->push("--checkpoints");
 	}
 

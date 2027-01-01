@@ -97,3 +97,41 @@ CUDA worker and confidentiality against activation reconstruction are not.
   smoke passed, legacy SPEARKA inference service retired on REDS.
 
 See the [current architecture and configuration](../../../../doc/source/model/backends.rst).
+
+## Dual-GPU checkpoints — 2027-01-01
+
+Isolated candidate after 0.8.0; real model Qwen4-35B-A3B Q8_0, all 40 main
+blocks (30 recurrent, 10 full attention), pinned GGML `489b7443e861`.
+Laptop RTX 4060 8 GiB; REDS RTX PRO 6000 Blackwell Server Edition 96 GiB.
+No production worker or other GPU workload was stopped.
+
+Matched fixture: 89-token final prompt, greedy one-token generation. Warm
+session evaluates 86 tokens, then an unrelated five-token prompt, then restores
+64 of the final 89 tokens and evaluates 25. The cold run evaluates all 89.
+Context 512; times exclude model load, record prefill including transport.
+
+| Placement | Cold (s) | Restored (s) |
+| --- | ---: | ---: |
+| Prior CPU v5, 8 rows | 30.5046 | 8.1108 |
+| CUDA worker and CUDA head v5 | 30.4366 | 8.8148 |
+| CUDA with resident recurrent state | 24.7676 | 8.41756 |
+| CUDA with HC pre-mixers | 25.4222 | 8.55145 |
+| CUDA with reusable worker graphs | 23.4317 | 8.1158 |
+| CUDA with v6, 32 rows | 16.8499 | 3.57219 |
+
+Each GPU configuration: exact warm/cold tokens, text and all 248,320 F32
+logits (max absolute error and RMS both zero). GPU-resident recurrent states and
+reusable worker graphs preserve the previous same-placement logits exactly;
+v6 also preserves the v5 logits exactly. CPU versus GPU changes rounding
+(the selected token 1368 was unchanged on this fixture); this is not a full
+independent cross-device numerical qualification. The v6 result is 4.717x
+faster with restoration, and 1.81x cold / 2.27x restored versus the CPU baseline.
+Individual times are measurements, not multi-run medians.
+
+Memory: HC 531,870,720 B, head 541,345,792 B, server reusable graphs
+156,741,120 B. One-second GPU telemetry peaked at 1,295 MiB / 9% utilization
+on the client and 42,498 MiB / 99% on the shared server (including another
+project); do not interpret these as isolated per-process utilization averages.
+The client waits for the remote stages; the 32-row frames amortize SSH latency.
+The CPU image remains unchanged. Native GPU `spearka-chat` tool qualification
+and GPU-ready Docker delivery are separate deployment gates.

@@ -38,7 +38,7 @@ int Session::accept(const Header &header)
 	const uint32_t token = block_located(mode.version) ? position : 0;
 	uint32_t expected;
 
-	if (mode.version == checkpoint_version &&
+	if (checkpointed_version(mode.version) &&
 	    (header.op == checkpoint_op || header.op == restore_op)) {
 		const uint32_t slot = header.layer;
 		/* Control frames occur only between complete tokens and have no body. */
@@ -94,7 +94,7 @@ int Session::accept(const Header &header)
 	if (batched_version(mode.version) && expected != hello_op) {
 		const uint32_t rows = static_cast<uint32_t>(header.size / row_size);
 
-		if (!rows || rows > max_batch_rows || header.size % row_size ||
+		if (!rows || rows > batch_capacity(mode.version) || header.size % row_size ||
 		    rows > mode.context - position ||
 		    ((layer || expected == moe_op) && rows != batch_rows)) {
 			phase = Phase::FAILED;
@@ -149,9 +149,9 @@ int BlockProtocol::body_size(uint32_t op, uint32_t version)
 	case checkpoint_op | response_bit:
 	case restore_op:
 	case restore_op | response_bit:
-		if (version == checkpoint_version)
+		if (checkpointed_version(version))
 			return 0;
-		return SP_RAISE_INT(&ValueError, "SNBK checkpoint requires version 5");
+		return SP_RAISE_INT(&ValueError, "SNBK checkpoint requires version 5 or 6");
 	case attention_op:
 	case attention_op | response_bit:
 	case moe_op:
@@ -210,7 +210,7 @@ static int block_check(const Header &header)
 	if (size < 0)
 		return -1;
 	if (!header.id || (batched ? (!header.size || header.size % row_size ||
-	    header.size > max_batch_rows * row_size) : header.size != static_cast<uint32_t>(size)))
+	    header.size > batch_capacity(header.version) * row_size) : header.size != static_cast<uint32_t>(size)))
 		return SP_RAISE_INT(&ValueError, "invalid SNBK id or body size");
 	if (control) {
 		if (header.layer > checkpoint_slots || header.position > max_batch_context ||
@@ -294,7 +294,7 @@ int BlockProtocol::receive_row(int fd, std::vector<float> *row)
 
 int BlockProtocol::receive_rows(int fd, uint32_t count, std::vector<std::vector<float>> *rows)
 {
-	if (!count || count > max_batch_rows)
+	if (!count || count > max_wide_batch_rows)
 		return SP_RAISE_INT(&ValueError, "invalid SNBK row count");
 	rows->assign(count, {});
 	for (auto &row : *rows)
@@ -310,7 +310,7 @@ static int block_encode_rows(const std::vector<std::vector<float>> &rows, std::v
 {
 	std::vector<uint8_t> bytes;
 
-	if (rows.empty() || rows.size() > max_batch_rows)
+	if (rows.empty() || rows.size() > max_wide_batch_rows)
 		return SP_RAISE_INT(&ValueError, "invalid SNBK row count");
 	body->clear();
 	body->reserve(rows.size() * row_size);
@@ -364,13 +364,14 @@ static std::vector<uint8_t> block_caps(const Mode &mode, uint32_t backend)
 	uint32_t graph = graph_id;
 
 	if (block_located(mode.version))
-		graph = mode.version == checkpoint_version ? checkpoint_graph_id :
-			(batched_version(mode.version) ? batch_graph_id : (prefix ? prefix_graph_id : chain_graph_id));
+		graph = mode.version == wide_checkpoint_version ? wide_checkpoint_graph_id :
+			(mode.version == checkpoint_version ? checkpoint_graph_id :
+			(batched_version(mode.version) ? batch_graph_id : (prefix ? prefix_graph_id : chain_graph_id)));
 
 	FfnProtocol::put32(caps.data(), graph);
 	FfnProtocol::put32(caps.data() + 4, block_located(mode.version) ? mode.blocks : model_block);
 	FfnProtocol::put32(caps.data() + 8, hidden);
-	FfnProtocol::put32(caps.data() + 12, batched_version(mode.version) ? max_batch_rows : frame_tokens);
+	FfnProtocol::put32(caps.data() + 12, batched_version(mode.version) ? batch_capacity(mode.version) : frame_tokens);
 	FfnProtocol::put32(caps.data() + 16, backend);
 	if (prefix)
 		FfnProtocol::put32(caps.data() + 20, mode.context);
@@ -566,7 +567,7 @@ int BlockClient::exchange(uint32_t op, uint32_t layer, uint32_t position,
 
 int BlockClient::control(uint32_t op, uint32_t slot, uint32_t position)
 {
-	if (mode.version != checkpoint_version || (op != checkpoint_op && op != restore_op))
+	if (!checkpointed_version(mode.version) || (op != checkpoint_op && op != restore_op))
 		return SP_RAISE_INT(&ValueError, "invalid SNBK checkpoint operation");
 	const Header header = {op, 0, last + 1, mode.version, slot, position};
 

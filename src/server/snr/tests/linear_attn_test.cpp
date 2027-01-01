@@ -656,6 +656,32 @@ static void test_recurrent(ggml_backend_t backend, const char *path, const Weigh
 		     "uneven and batch delta", RECURRENT_TOLERANCE);
 	test_recurrent_refusals(stage);
 
+	/* The device-state path uses one sequence per worker. Test its exact checkpoint semantics
+	 * on the portable GGML backend as well as the real CUDA qualification. */
+	size_t budget = 16 * 1024 * 1024;
+	if (!stage.enable_device_state() && !stage.enable_device_graph(&budget)) {
+		RecurrentState current = {}, prefix = {}, final = {};
+		const floats rows = pattern(T * H, 8);
+		floats output, branch;
+		stage.reset(&current);
+		for (size_t i = 0; i < T; i++) {
+			const floats row(rows.begin() + i * H, rows.begin() + (i + 1) * H);
+			if (i == 3) {
+				check(!stage.save(current, &prefix), "save resident prefix");
+				stage.reset(&current);
+				check(!stage.run(pattern(H, 11), &current, &branch), "resident unrelated branch");
+				stage.restore(prefix, &current);
+			}
+			check(!stage.run(row, &current, &output), "resident token run");
+			check(output == floats(steps_out.begin() + i * H, steps_out.begin() + (i + 1) * H),
+			      "resident token matches previous path exactly");
+		}
+		check(!stage.save(current, &final), "save resident final");
+		check(same_state(final, steps), "resident snapshot and host state are identical");
+	} else {
+		check(false, "enable resident recurrent graph");
+	}
+
 	stage.close();
 }
 

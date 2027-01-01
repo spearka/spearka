@@ -503,6 +503,13 @@ int Stage::create(Stage *self, ggml_backend_t backend, const std::vector<std::st
 
 void Stage::close(void)
 {
+	if (device_buffer)
+		ggml_backend_buffer_free(device_buffer);
+	if (device_ctx)
+		ggml_free(device_ctx);
+	device_buffer = NULL;
+	device_ctx = NULL;
+
 	if (buffer)
 		ggml_backend_buffer_free(buffer);
 	if (ctx)
@@ -679,6 +686,49 @@ int Stage::check(const std::vector<float> &input) const
 		return SP_RAISE_INT(&ValueError, "input too large for the router");
 
 	return 0;
+}
+
+int Stage::enable_device_graph(size_t *remaining)
+{
+	ggml_init_params params = {128 * ggml_tensor_overhead() + ggml_graph_overhead(), NULL, true};
+	device_ctx = ggml_init(params);
+	if (!device_ctx)
+		return SP_RAISE_INT(&MemoryError, "cannot allocate the reusable MoE graph context");
+	device_input = ggml_new_tensor_2d(device_ctx, GGML_TYPE_F32, hidden, 1);
+	device_result = build(device_ctx, device_input);
+	device_graph = ggml_new_graph(device_ctx);
+	for (ggml_tensor *tensor : {device_result.weights, device_result.routed, device_result.shared, device_result.output})
+		ggml_build_forward_expand(device_graph, tensor);
+	for (int i = 0; i < ggml_graph_n_nodes(device_graph); i++)
+		if (!ggml_backend_supports_op(backend, ggml_graph_node(device_graph, i)))
+			return SP_RAISE_INT(&RuntimeError, "MoE device cannot compute %s", ggml_op_desc(ggml_graph_node(device_graph, i)));
+	const size_t bytes = ggml_backend_alloc_ctx_tensors_from_buft_size(device_ctx, ggml_backend_get_default_buffer_type(backend));
+	if (!bytes || bytes > *remaining)
+		return SP_RAISE_INT(&MemoryError, "MoE device graph memory budget exceeded");
+	device_buffer = ggml_backend_alloc_ctx_tensors(device_ctx, backend);
+	if (!device_buffer)
+		return SP_RAISE_INT(&MemoryError, "cannot allocate the reusable MoE graph");
+	*remaining -= bytes;
+	return 0;
+}
+
+int Stage::run_output(const std::vector<float> &input, std::vector<float> *out) const
+{
+	if (!device_buffer) {
+		Result result;
+		if (run(input, &result) < 0)
+			return -1;
+		out->swap(result.output);
+		return 0;
+	}
+	if (check(input) < 0)
+		return -1;
+	if (input.size() != static_cast<size_t>(hidden))
+		return SP_RAISE_INT(&ValueError, "reusable MoE graph needs one token");
+	ggml_backend_tensor_set(device_input, input.data(), 0, ggml_nbytes(device_input));
+	if (ggml_backend_graph_compute(backend, device_graph) != GGML_STATUS_SUCCESS)
+		return SP_RAISE_INT(&RuntimeError, "MoE device graph failed");
+	return moe_output(device_result.output, out);
 }
 
 int Stage::run(const std::vector<float> &input, Result *out) const

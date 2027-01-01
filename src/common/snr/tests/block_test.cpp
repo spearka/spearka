@@ -773,7 +773,7 @@ static void test_prefix_limits(void)
 	for (Mode bad : {Mode{prefix_version, 0, 16}, Mode{prefix_version, 41, 16},
 			 Mode{prefix_version, 40, 0}, Mode{prefix_version, 40, max_context + 1},
 			 Mode{prefix_version, 4, 0}, Mode{prefix_version, 4, max_context + 1},
-			 Mode{chain_version, 2, 16}, Mode{1, 1, 16}, Mode{6, 4, 16}})
+			 Mode{chain_version, 2, 16}, Mode{1, 1, 16}, Mode{7, 4, 16}})
 		check_rejected(BlockProtocol::check_mode(bad), &ValueError,
 			       "an invalid mode with a context is accepted");
 
@@ -1152,6 +1152,27 @@ static void test_checkpoints(void)
 		       "v5 cannot restore inside token");
 }
 
+/** @brief Wider frames are opt-in and do not change the v5 wire contract. */
+static void test_wide_checkpoint(void)
+{
+	using namespace snr::block;
+	const Mode mode = {wide_checkpoint_version, 1, 64};
+	const uint32_t size = max_wide_batch_rows * row_size;
+	Session session(mode);
+	check(!BlockProtocol::check_mode(mode), "v6 valid mode");
+	check(!session.accept({hello_op, 0, 1, wide_checkpoint_version}), "v6 hello");
+	check(!session.accept({attention_op, size, 2, wide_checkpoint_version}), "v6 32 rows");
+	check(!session.accept({moe_op, size, 3, wide_checkpoint_version}), "v6 32 expert rows");
+	check(!session.accept({checkpoint_op, 0, 4, wide_checkpoint_version, 1, 32}), "v6 save 32 rows");
+	check(!session.accept({restore_op, 0, 5, wide_checkpoint_version, 1, 32}), "v6 restore 32 rows");
+	check_rejected(session.accept({attention_op, size + row_size, 6, wide_checkpoint_version, 0, 32}),
+		       &ValueError, "v6 refuses 33 rows");
+	Session legacy({checkpoint_version, 1, 64});
+	check(!legacy.accept({hello_op, 0, 1, checkpoint_version}), "v5 hello unchanged");
+	check_rejected(legacy.accept({attention_op, size, 2, checkpoint_version}), &ValueError,
+		       "v5 still refuses wide frames");
+}
+
 SP_PROGRAM int main(void)
 {
 	sp_init();
@@ -1174,6 +1195,7 @@ SP_PROGRAM int main(void)
 	test_prefix_workers();
 	test_batch();
 	test_checkpoints();
+	test_wide_checkpoint();
 
 	fprintf(stderr, "SNR block protocol: %d failure(s)\n", failures);
 

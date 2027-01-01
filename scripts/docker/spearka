@@ -1157,7 +1157,7 @@ snr_args() {
     local name value mapped
     BACKEND=()
     for name in HOST WORKER SHARDS MEMORY_LIMIT BLOCKS CONTEXT MAX_NEW_TOKENS SAMPLING PREFILL_BATCH CHECKPOINTS SEED WORKER_THREADS \
-                BACKEND DEVICE HEAD_BACKEND HEAD_DEVICE HEAD_MEMORY_LIMIT TIMEOUT; do
+                BACKEND DEVICE HEAD_BACKEND HEAD_DEVICE HEAD_MEMORY_LIMIT HC_CUDA TIMEOUT; do
         name="SPEARKA_SNR_$name"
         value="${!name:-}"
         [ -z "$value" ] || BACKEND+=(-e "$name=$value")

@@ -15,9 +15,12 @@ int DevicePreflight::check_options(const Mode &mode, uint64_t limit, const char 
 {
 	if (!limit)
 		return SP_RAISE_INT(&ValueError, "the cuda backend needs an explicit --memory-limit");
-	if (mode.blocks > device_max_blocks)
-		return SP_RAISE_INT(&ValueError, "the cuda backend runs at most %u blocks for now, not %u",
-				    device_max_blocks, mode.blocks);
+	/* SNBK v5 uses the full model plan and bounded checkpoint slots. */
+	const uint32_t maximum = checkpointed_version(mode.version) ? main_blocks : device_max_blocks;
+
+	if (mode.blocks > maximum)
+		return SP_RAISE_INT(&ValueError, "the cuda backend runs at most %u blocks for this protocol, not %u",
+				    maximum, mode.blocks);
 
 	/*
 	 * Managed memory can move to the host, and GGML then reports the free memory of the host.
