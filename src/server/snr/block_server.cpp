@@ -3,6 +3,7 @@
 /* Worker of the first Qwen4exp blocks: one SNBK connection, one sequence, standard streams. */
 
 #include <common/snr/block.h>
+#include <client/snr/hc.h>
 #include <common/snr/ffn.h>
 #include <common/sp_app.h>
 #include <server/snr/block_plan.h>
@@ -18,6 +19,7 @@
 #endif
 
 #include <fcntl.h>
+#include <sys/stat.h>
 #include <unistd.h>
 #include <cstdio>
 #include <cstdlib>
@@ -43,6 +45,7 @@ struct BlockStages {
 	attention::Sequence cache;
 	bool cached = false;
 	moe::Stage mixture = {};
+	hc::HyperConnection attn_hc = {}, ffn_hc = {};
 };
 
 /** @brief One block's checkpoint: recurrent history or exact attention cache. */
@@ -52,6 +55,8 @@ struct BlockCheckpoint {
 };
 
 /* Host-memory budget for the private checkpoint slots. */
+constexpr size_t grouped_hc_budget = size_t{1024} * 1024 * 1024;
+
 constexpr size_t checkpoint_budget = size_t{1024} * 1024 * 1024;
 
 /** @brief The stages of the blocks 0 to n - 1, for the sequence of the connection. */
@@ -82,7 +87,7 @@ public:
 	 */
 
 	int create(ggml_backend_t backend, const std::vector<std::string> &paths,
-		   const BlockPlan &plan, uint32_t context);
+		   const BlockPlan &plan, uint32_t context, const std::string &hc_dir);
 
 	/** @brief Releases the states and the weights, not the backend. */
 
@@ -93,6 +98,8 @@ public:
 	int experts(uint32_t layer, const std::vector<float> &row,
 		    std::vector<float> *result) override;
 	int checkpoint(uint32_t slot, uint32_t position) override;
+	int grouped(const std::vector<std::vector<float>> &rows,
+		    std::vector<std::vector<float>> *results) override;
 	int restore(uint32_t slot, uint32_t position) override;
 
 };
@@ -127,12 +134,13 @@ int BlockWorker::create_mixer(BlockStages *block, ggml_backend_t backend,
 }
 
 int BlockWorker::create(ggml_backend_t backend, const std::vector<std::string> &paths,
-			const BlockPlan &plan, uint32_t context)
+			const BlockPlan &plan, uint32_t context, const std::string &hc_dir)
 {
 	uint32_t layer;
 	int64_t width;
 	/* The resident reusable graphs share a bounded part of the CUDA working reserve. */
 	size_t device_graph_budget = static_cast<size_t>(256 * mebibyte);
+	size_t hc_remaining = grouped_hc_budget;
 	const bool cuda = !ggml_backend_is_cpu(backend);
 	device_graphs = cuda;
 
@@ -148,6 +156,18 @@ int BlockWorker::create(ggml_backend_t backend, const std::vector<std::string> &
 			return -1;
 		if (cuda && !block.cached && block.mixer.enable_device_graph(&device_graph_budget) < 0)
 			return -1;
+		if (layer && !hc_dir.empty()) {
+			const std::string package = hc_dir + "/" + std::to_string(layer) + ".gguf";
+			if (hc::HyperConnection::create(&block.attn_hc, package.c_str(), "attn", layer) < 0 ||
+			    hc::HyperConnection::create(&block.ffn_hc, package.c_str(), "ffn", layer) < 0)
+				return -1;
+			if (block.attn_hc.hidden != hidden || block.attn_hc.streams != grouped_streams ||
+			    block.ffn_hc.hidden != hidden || block.ffn_hc.streams != grouped_streams)
+				return SP_RAISE_INT(&ValueError, "invalid grouped HC shape");
+			if (cuda && (block.attn_hc.place(backend, &hc_remaining) < 0 ||
+			    block.ffn_hc.place(backend, &hc_remaining) < 0))
+				return -1;
+		}
 		width = block.cached ? block.full.hidden : block.mixer.stage().hidden;
 		if (width != hidden || block.mixture.hidden != hidden)
 			return SP_RAISE_INT(&ValueError, "SNBK needs a model of hidden size %u", hidden);
@@ -161,6 +181,8 @@ int BlockWorker::create(ggml_backend_t backend, const std::vector<std::string> &
 void BlockWorker::close(void)
 {
 	for (BlockStages &block : blocks) {
+		block.attn_hc.close();
+		block.ffn_hc.close();
 		block.mixture.close();
 		block.cache.close();
 		block.full.close();
@@ -187,6 +209,28 @@ int BlockWorker::experts(uint32_t layer, const std::vector<float> &row,
 
 	result->swap(scratch.output);
 
+	return 0;
+}
+
+int BlockWorker::grouped(const std::vector<std::vector<float>> &rows,
+                         std::vector<std::vector<float>> *results)
+{
+	if (blocks.size() != main_blocks || rows.empty())
+		return SP_RAISE_INT(&ValueError, "invalid grouped worker state");
+	*results = rows;
+	for (uint32_t layer = 1; layer < blocks.size(); layer++) {
+		BlockStages &block = blocks[layer];
+		for (auto &row : *results) {
+			std::vector<float> mixed, inject, result, middle;
+			if (block.attn_hc.pre(row, &mixed, &inject) < 0 ||
+			    attention(layer, mixed, &result) < 0 ||
+			    block.attn_hc.post(row, result, inject, &middle) < 0 ||
+			    block.ffn_hc.pre(middle, &mixed, &inject) < 0 ||
+			    experts(layer, mixed, &result) < 0 ||
+			    block.ffn_hc.post(middle, result, inject, &row) < 0)
+				return -1;
+		}
+	}
 	return 0;
 }
 
@@ -273,6 +317,7 @@ struct Options {
 	bool automatic = false;
 	Mode mode;
 	std::vector<std::string> paths;
+	std::string hc_dir;
 };
 
 /** @brief Parses the worker arguments. @exception ValueError on invalid options. */
@@ -291,6 +336,8 @@ static int block_options(int argc, char **argv, Options *opts)
 		value = argv[i + 1];
 		if (!strcmp(key, "--shard")) {
 			opts->paths.emplace_back(value);
+		} else if (!strcmp(key, "--hc-dir") && *value == '/' && opts->hc_dir.empty()) {
+			opts->hc_dir = value;
 		} else if (!strcmp(key, "--backend") &&
 			   (!strcmp(value, "cpu") || !strcmp(value, "cuda") || !strcmp(value, "auto"))) {
 			opts->automatic = !strcmp(value, "auto");
@@ -302,8 +349,8 @@ static int block_options(int argc, char **argv, Options *opts)
 			if (ffn::FfnProtocol::number(value, 1, max_batch_context, &context) < 0)
 				return -1;
 		} else if (!strcmp(key, "--protocol")) {
-			if (protocol || ffn::FfnProtocol::number(value, batch_version, wide_checkpoint_version, &protocol) < 0)
-				return SP_RAISE_INT(&ValueError, "--protocol explicitly selects SNBK version 4, 5 or 6");
+			if (protocol || ffn::FfnProtocol::number(value, batch_version, grouped_checkpoint_version, &protocol) < 0)
+				return SP_RAISE_INT(&ValueError, "--protocol explicitly selects SNBK version 4, 5, 6, 7 or 8");
 		} else if (!strcmp(key, "--threads")) {
 			if (ffn::FfnProtocol::number(value, 1, 32, &opts->threads) < 0)
 				return -1;
@@ -322,16 +369,18 @@ static int block_options(int argc, char **argv, Options *opts)
 	if (context && !blocks)
 		return SP_RAISE_INT(&ValueError, "--context needs --blocks");
 	if (protocol && !context)
-		return SP_RAISE_INT(&ValueError, "--protocol 4, 5 or 6 needs --blocks and --context");
+		return SP_RAISE_INT(&ValueError, "--protocol 4..8 needs --blocks and --context");
 	if (blocks)
 		opts->mode = {protocol ? protocol : (context ? prefix_version : chain_version), blocks, context};
 
 	if (BlockProtocol::check_mode(opts->mode) < 0)
 		return -1;
+	if ((opts->mode.version == grouped_checkpoint_version) != !opts->hc_dir.empty())
+		return SP_RAISE_INT(&ValueError, "SNBK v8 requires --hc-dir; other versions refuse it");
 	if (!opts->cuda)
 		return 0;
 	if (opts->mode.version == batch_version)
-		return SP_RAISE_INT(&ValueError, "CUDA batched prefill needs SNBK version 5 or 6");
+		return SP_RAISE_INT(&ValueError, "CUDA batched prefill needs SNBK version 5..8");
 
 	return DevicePreflight::check_options(opts->mode, opts->memory_limit,
 					      getenv("GGML_CUDA_ENABLE_UNIFIED_MEMORY"));
@@ -465,6 +514,21 @@ static int block_prepare(const Options &opts, BlockPlan *plan)
 
 	if (BlockPlan::create(plan, opts.paths, opts.mode) < 0)
 		return -1;
+	if (!opts.hc_dir.empty()) {
+		uint64_t bytes = 0;
+		for (uint32_t layer = 1; layer < main_blocks; layer++) {
+			const std::string path = opts.hc_dir + "/" + std::to_string(layer) + ".gguf";
+			struct stat st;
+			if (stat(path.c_str(), &st) || !S_ISREG(st.st_mode) || st.st_size <= 0)
+				return SP_RAISE_INT(&ValueError, "missing grouped HC package for layer %u", layer);
+			if (BlockPlan::add(&bytes, static_cast<uint64_t>(st.st_size)) < 0)
+				return -1;
+		}
+		if (bytes > grouped_hc_budget)
+			return SP_RAISE_INT(&MemoryError, "grouped HC packages exceed host memory budget");
+		if (BlockPlan::add(&plan->weights, grouped_hc_budget) < 0)
+			return -1;
+	}
 
 	for (bool cached : plan->full)
 		full += cached;
@@ -522,7 +586,7 @@ static int block_run(const Options &opts, int out)
 			return -1;
 
 		BlockWorker worker;
-		int rc = worker.create(backend, opts.paths, plan, opts.mode.context);
+		int rc = worker.create(backend, opts.paths, plan, opts.mode.context, opts.hc_dir);
 		if (rc < 0 && selected.cuda && selected.automatic &&
 		    (sp_err_is(&MemoryError) || sp_err_is(&RuntimeError))) {
 			worker.close();
@@ -554,8 +618,8 @@ SP_PROGRAM int main(int argc, char **argv)
 
 	sp_init();
 	if (argc == 2 && !strcmp(argv[1], "--help")) {
-		printf("snr-block-server --shard FILE ... [--blocks N [--context N [--protocol 4|5|6]]] [--backend cpu|cuda|auto] "
-		       "[--device N] [--threads N] [--memory-limit MIB]\n");
+		printf("snr-block-server --shard FILE ... [--blocks N [--context N [--protocol 4|5|6|7|8]]] [--backend cpu|cuda|auto] "
+		       "[--hc-dir ABSOLUTE] [--device N] [--threads N] [--memory-limit MIB]\n");
 		return 0;
 	}
 

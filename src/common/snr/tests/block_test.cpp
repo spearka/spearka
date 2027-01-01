@@ -1173,6 +1173,45 @@ static void test_wide_checkpoint(void)
 		       "v5 still refuses wide frames");
 }
 
+/** @brief v7/v8 keep checkpoint order and bound the grouped request. */
+static void test_grouped_checkpoint(void)
+{
+	using namespace snr::block;
+	const uint32_t v = grouped_checkpoint_version;
+	const Mode mode = {v, main_blocks, 512};
+	const uint32_t size = max_large_batch_rows * row_size;
+	const uint32_t group_size = max_large_batch_rows * grouped_row_size;
+	check(!BlockProtocol::check_mode(mode), "v8 valid 40-block mode");
+	check_rejected(BlockProtocol::check_mode({v, 39, 512}), &ValueError, "v8 requires 40 blocks");
+	Session valid(mode);
+	check(!valid.accept({hello_op, 0, 1, v}), "v8 hello");
+	check(!valid.accept({attention_op, size, 2, v}), "v8 block0 attention");
+	check(!valid.accept({moe_op, size, 3, v}), "v8 block0 moe");
+	check(!valid.accept({grouped_op, group_size, 4, v, 1, 0}), "v8 128 grouped rows");
+	check(!valid.accept({checkpoint_op, 0, 5, v, 1, 128}), "v8 full checkpoint");
+	check(!valid.accept({restore_op, 0, 6, v, 1, 128}), "v8 full restore");
+	check(!valid.finish(), "v8 session complete");
+	Session wrong(mode);
+	check(!wrong.accept({hello_op, 0, 1, v}), "v8 wrong hello");
+	check(!wrong.accept({attention_op, row_size, 2, v}), "v8 wrong attention");
+	check(!wrong.accept({moe_op, row_size, 3, v}), "v8 wrong moe");
+	check_rejected(wrong.accept({grouped_op, 2 * grouped_row_size, 4, v, 1, 0}),
+		       &ValueError, "v8 refuses mismatched grouped rows");
+	Session partial(mode);
+	check(!partial.accept({hello_op, 0, 1, v}), "v8 partial hello");
+	check(!partial.accept({attention_op, row_size, 2, v}), "v8 partial attention");
+	check(!partial.accept({moe_op, row_size, 3, v}), "v8 partial moe");
+	check_rejected(partial.accept({checkpoint_op, 0, 4, v, 1, 1}), &ValueError,
+		       "v8 refuses checkpoint before grouped stage");
+	const uint32_t large = large_checkpoint_version;
+	Session wide({large, 1, 512});
+	check(!wide.accept({hello_op, 0, 1, large}), "v7 hello");
+	check(!wide.accept({attention_op, size, 2, large}), "v7 128 rows");
+	check(!wide.accept({moe_op, size, 3, large}), "v7 128 moe rows");
+	check_rejected(wide.accept({attention_op, size + row_size, 4, large, 0, 128}),
+		       &ValueError, "v7 refuses 129 rows");
+}
+
 SP_PROGRAM int main(void)
 {
 	sp_init();
@@ -1196,6 +1235,7 @@ SP_PROGRAM int main(void)
 	test_batch();
 	test_checkpoints();
 	test_wide_checkpoint();
+	test_grouped_checkpoint();
 
 	fprintf(stderr, "SNR block protocol: %d failure(s)\n", failures);
 

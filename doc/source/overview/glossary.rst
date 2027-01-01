@@ -66,7 +66,8 @@ Glossary
 
    HC
       Hyper-Connection. Learned mixing of model streams around a Transformer
-      stage; in SNR these operations are local to the client.
+      stage; in the original SNR split these operations are local to the client.
+      Grouped placement executes those of blocks 1–39 on the worker.
 
    PLE
       Per-Layer Embedding. Learned token-dependent embeddings used at

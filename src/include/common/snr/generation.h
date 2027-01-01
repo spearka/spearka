@@ -100,6 +100,8 @@ public:
 	/** @brief Largest prefill batch supported by this engine (one by default). */
 
 	virtual unsigned prefill_batch(void) const { return 1; }
+	/** @brief Capacity at a position; stateful engines may preserve checkpoint boundaries. */
+	virtual unsigned prefill_limit(uint32_t position) const { (void) position; return prefill_batch(); }
 
 	/**
 	 * @brief Decodes contiguous prompt tokens. Only requested logits are required.

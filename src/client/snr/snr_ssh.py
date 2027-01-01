@@ -128,10 +128,10 @@ def check_generation(parser, options):
 		parser.error("--input-f32, --output-f32, --rounds and --verify do not exist in generate mode")
 	if options.chat and options.parse_special:
 		parser.error("--chat and --parse-special are incompatible")
-	if options.prefill_batch is not None and not 2 <= options.prefill_batch <= (32 if options.checkpoints else 8):
-		parser.error("--prefill-batch is 2 to 8, or 2 to 32 with --checkpoints")
+	if options.prefill_batch is not None and not 2 <= options.prefill_batch <= (128 if options.checkpoints else 8):
+		parser.error("--prefill-batch is 2 to 8, or 2 to 128 with --checkpoints")
 	if options.prefill_batch is not None and options.backend == "cuda" and not options.checkpoints:
-		parser.error("CUDA batched prefill needs --checkpoints (SNBK v5/v6)")
+		parser.error("CUDA batched prefill needs --checkpoints (SNBK v5/v6/v7)")
 	if options.sampling == "greedy" and (options.temperature is not None or options.seed is not None):
 		parser.error("temperature and seed need harness sampling")
 	if options.sampling == "harness" and (options.temperature is None or
@@ -206,6 +206,7 @@ def parse_options():
 			    help="CUDA device of the worker, with the cuda backend (default: 0)")
 	parser.add_argument("--rounds", type=int, help="ffn: synthetic requests (default: 20)")
 	parser.add_argument("--verify", action="store_true", help="ffn only")
+	parser.add_argument("--remote-hc-dir", metavar="DIR", help="explicit grouped v8 placement: remote HC packages of blocks 1..39")
 	parser.add_argument("--hc-package", metavar="FILE", action="append",
 			    help="block: local hyper-connection weights, never sent; repeat it for "
 			    "each block, in order")
@@ -270,6 +271,9 @@ def parse_options():
 			    help="generate, with --session: one prompt per line, read in order; "
 				"its end ends the session")
 	options = parser.parse_args()
+	if options.remote_hc_dir is not None and (options.mode != "generate" or not options.checkpoints or
+	    options.blocks != 40 or not os.path.isabs(options.remote_hc_dir)):
+		parser.error("--remote-hc-dir needs an absolute path, generate checkpoints and --blocks 40")
 	if options.checkpoints and (options.mode != "generate" or options.session is None):
 		parser.error("--checkpoints needs a generation session")
 
@@ -537,8 +541,11 @@ def run_session(options, worker, client):
 		       "--session", options.session))
 	if options.progress_file is not None:
 		client.extend(("--session-progress", options.progress_file))
-	if options.checkpoints:
-		worker.extend(("--protocol", "6" if (options.prefill_batch or 1) > 8 else "5"))
+	if options.remote_hc_dir is not None:
+		worker.extend(("--protocol", "8", "--hc-dir", options.remote_hc_dir))
+		client.extend(("--checkpoints", "--grouped"))
+	elif options.checkpoints:
+		worker.extend(("--protocol", "7" if (options.prefill_batch or 1) > 32 else ("6" if (options.prefill_batch or 1) > 8 else "5")))
 		client.append("--checkpoints")
 	elif options.prefill_batch is not None:
 		worker.extend(("--protocol", "4"))

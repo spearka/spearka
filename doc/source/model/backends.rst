@@ -20,8 +20,9 @@ The SNR mechanism
 *****************
 
 SNR generates text using the distributed native runtime.
-The tokenizer, the embedding, the hyper-connections (:term:`HC`), the per-layer embeddings (:term:`PLE`) and the output head
-run on this machine. The attention and the mixture of experts (:term:`MoE`) run on a remote worker, reached
+The tokenizer, the embedding, the per-layer embeddings (:term:`PLE`) and the
+output head always run on this machine. Hyper-connections (:term:`HC`) run
+locally except in the explicitly selected grouped placement described below. The attention and the mixture of experts (:term:`MoE`) run on a remote worker, reached
 over SSH. No inference server is involved, and an SNR failure never selects another mechanism.
 
 It serves the session, and two diagnostics: a text-only chat and one raw prompt.
@@ -81,7 +82,7 @@ client orchestrates the sequence; the worker never drives generation.
      - Client: compose context, local request pipe, interpret structured tool
        calls, execute approved tools and integrate their results.
    * - ``snr-generate-client``
-     - Client: template, tokenization, embedding lookup, hyper-connections,
+     - Client: template, tokenization, embedding lookup, local hyper-connections,
        PLE, output normalization and projection, sampling and decoding.
        Owns the exact token sequence, local weights and PLE history.
    * - ``snr_ssh.py``
@@ -92,7 +93,7 @@ client orchestrates the sequence; the worker never drives generation.
        with GGML, own per-block recurrent state and full-attention caches.
        One worker process serves one connection; there is no HTTP listener.
 
-For each new prompt position (or batch of up to eight consecutive positions),
+In the original split, for each new prompt position (or a negotiated batch),
 local embedding lookup starts the graph. For every block in order, the
 client applies the attention hyper-connection, sends the FP32 input row to
 attention, receives the result and applies the local post-attention
@@ -114,7 +115,7 @@ results as ordinary local prompt tokens.
 SNBK wire contract
 ------------------
 
-SNBK v5 identifies the graph and protocol at HELLO and agrees on the
+SNBK identifies the graph and protocol at HELLO and agrees on the
 configured block count, backend and context. Each frame has a 32-byte
 header (magic, version, operation, payload size, request ID, block index,
 position). ATTENTION and MOE transfer one or more FP32 rows of width 2048;
@@ -135,6 +136,35 @@ activations, positions, lengths, timing and its own intermediate states.
 Although prompt text, token identifiers and logits are not serialized to
 SNBK, semantic reconstruction from activations has not been ruled out.
 Trust the worker accordingly; this is not a cryptographic privacy claim.
+
+Grouped placement (SNBK v8)
+===========================
+
+This optional placement reduces the 80 sequential remote stage exchanges
+per newly evaluated position to three. Block 0 uses the original two cuts;
+the client then applies PLE at block 1 and sends four FP32 residual streams
+(32 KiB per position). The worker runs blocks 1 through 39, including their
+hyper-connections, and sends the final four streams back for the local output
+head. The protocol negotiates v8 explicitly, with up to 128 rows per prefill
+batch; v7 adds the same wider limit without changing the original split.
+The 64, 256, 1024 and 4096 token checkpoint boundaries are preserved even
+with large batches. The worker still snapshots all 40 block states; the
+client retains the matching PLE state and token prefix.
+
+Set ``SPEARKA_SNR_REMOTE_HC_DIR`` to the absolute remote directory containing
+HC packages ``1.gguf`` through ``39.gguf`` exported from the worker's own
+model shards. Set ``SPEARKA_SNR_CHECKPOINTS=1``, ``SPEARKA_SNR_BLOCKS=40`` and
+optionally ``SPEARKA_SNR_PREFILL_BATCH=128``. Both peers must support v8.
+Unset the remote directory to retain the original split. Automatic CPU/CUDA
+placement remains independent on the two machines. The worker accounts for
+an additional 1 GiB HC allocation budget before selecting a device.
+
+**Privacy trade-off:** grouped placement discloses the full four-stream
+intermediate residual and executes downstream hyper-connections on the
+worker. Text, token IDs, input embeddings, PLE and logits remain local;
+SSH still encrypts the transport, not the worker's computation. The
+original split remains available for a narrower exposure of model states.
+There is no automatic downgrade to a different split on failure.
 
 State persistence
 =================

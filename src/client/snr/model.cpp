@@ -230,7 +230,10 @@ int ModelRunner::create(const Packages &packages)
 				    "two on", main_blocks);
 
 	count = static_cast<uint32_t>(packages.hc.size());
-	for (layer = 0; layer < count; layer++)
+	if (packages.grouped && count != main_blocks)
+		return SP_RAISE_INT(&ValueError, "grouped SNR needs all 40 blocks");
+	local_count = packages.grouped ? 1 : count;
+	for (layer = 0; layer < local_count; layer++)
 		if (blocks[layer].create(packages.hc[layer], layer) < 0)
 			return -1;
 	if (packages.hc_device >= 0 && place_hc(packages.hc_device) < 0)
@@ -267,10 +270,10 @@ int ModelRunner::place_hc(int device)
 	/* Keep another GiB free for the output head and device working space. */
 	if (available < 2 * budget)
 		return SP_RAISE_INT(&MemoryError, "HC CUDA needs at least two GiB free");
-	for (uint32_t layer = 0; layer < count; layer++)
+	for (uint32_t layer = 0; layer < local_count; layer++)
 		if (blocks[layer].place(hc_backend, &remaining) < 0)
 			return -1;
-	fprintf(stderr, "SNR HC backend=cuda device_bytes=%zu modules=%u\n", budget - remaining, count * 2);
+	fprintf(stderr, "SNR HC backend=cuda device_bytes=%zu modules=%u\n", budget - remaining, local_count * 2);
 	return 0;
 #else
 	(void) device;
@@ -330,6 +333,13 @@ int ModelRunner::run(BlockClient *client, uint32_t position, int32_t token, cons
 			current.swap(next);
 		}
 
+		if (layer == ple_layer && client->grouped_mode()) {
+			std::vector<floats> result;
+			if (client->exchange_rows(grouped_op, layer, position, {current}, &result) < 0)
+				return -1;
+			current.swap(result[0]);
+			break;
+		}
 		if (blocks[layer].run(client, position, current, &next) < 0)
 			return -1;
 		current.swap(next);
@@ -354,7 +364,7 @@ int ModelRunner::run_batch(BlockClient *client, uint32_t position, const std::ve
 	double start = now_ms();
 	double mark = start;
 
-	if (!n || n > max_wide_batch_rows || tokens.size() != n || position >= max_batch_context ||
+	if (!n || n > max_large_batch_rows || tokens.size() != n || position >= max_batch_context ||
 	    n > max_batch_context - position)
 		return SP_RAISE_INT(&ValueError, "invalid SNR prefill batch");
 
@@ -373,6 +383,12 @@ int ModelRunner::run_batch(BlockClient *client, uint32_t position, const std::ve
 					return -1;
 			current.swap(next);
 			batch_lap(&batch_ple_ms, &mark);
+		}
+		if (layer == ple_layer && client->grouped_mode()) {
+			if (client->exchange_rows(grouped_op, layer, position, current, &next) < 0)
+				return -1;
+			current.swap(next);
+			break;
 		}
 		if (blocks[layer].run_batch(client, position, current, &next) < 0)
 			return -1;
@@ -399,14 +415,14 @@ void ModelRunner::report(void)
 	blocks[0].report("");
 	if (count > ple_layer)
 		block_report("", "ple", &ple_times);
-	for (layer = 1; layer < count; layer++)
+	for (layer = 1; layer < local_count; layer++)
 		blocks[layer].report(("block" + std::to_string(layer) + "_").c_str());
 	block_report("", "row_end_to_end", &row_times);
 	if (!batch_times.empty()) {
 		fprintf(stderr, "SNBK prefill_batches=%zu prefill_batch_positions=%zu\n",
 			batch_times.size(), batch_positions);
 		double totals[STEP_COUNT] = {};
-		for (uint32_t i = 0; i < count; i++)
+		for (uint32_t i = 0; i < local_count; i++)
 			blocks[i].batch_totals(totals);
 		fprintf(stderr, "SNBK batch_phase=hc_init total_ms=%.6g\n", batch_init_ms);
 		fprintf(stderr, "SNBK batch_phase=ple total_ms=%.6g\n", batch_ple_ms);

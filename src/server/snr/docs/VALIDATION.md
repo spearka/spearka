@@ -155,3 +155,28 @@ case refused the 773 MiB head plan and the 35,665 MiB CUDA worker plan; the
 CPU plan fit. These are deliberately constrained placement budgets, not
 measurements of a smaller physical GPU. Automatic selection is fixed before
 the first activation and never changes the placement of a live checkpoint.
+
+
+### Grouped transport candidate benchmark (2027-01-01)
+
+Isolated client and worker, same 40-block Q8_0 model, same synthetic 97-token
+prompt and 32 generated tokens, context 512, greedy, automatic placement
+selects CUDA on both endpoints. The HC packages were exported from the
+existing REDS shards without transferring model data from the laptop.
+The grouped worker negotiates SNBK v8; v6 is the matched reference.
+
+| Metric | Original v6, batch 32 | Grouped v8, batch 128 |
+| --- | ---: | ---: |
+| Prefill (s) | 15.6183 | 2.42987 |
+| Decode (s) | 24.0215 | 2.11273 |
+| End-to-end wall including model load (s) | 51.43 | 16.28 |
+| Sent + received protocol bytes | 167951512 | 12589400 |
+
+These are single-run measurements, not a full qualification. The grouped
+benchmark reached 39.92 prompt tokens/s and 15.15 generated tokens/s
+using the session's reported token count; matched gains are 6.43x and
+11.37x. These short-context figures are not guarantees for long prompts.
+The grouped protocol reduces 80 stage round trips to three per token or
+batch; raw text, token IDs, input embeddings, PLE and logits stay local,
+but four-stream residuals after PLE are visible to the remote worker.
+No deployment or qualification claim is made by this benchmark.

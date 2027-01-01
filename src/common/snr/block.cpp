@@ -71,6 +71,9 @@ int Session::accept(const Header &header)
 	case Phase::MOE:
 		expected = moe_op;
 		break;
+	case Phase::GROUPED:
+		expected = grouped_op;
+		break;
 
 	default:
 		return SP_RAISE_INT(&ValueError, "SNBK session already failed");
@@ -92,9 +95,10 @@ int Session::accept(const Header &header)
 	}
 
 	if (batched_version(mode.version) && expected != hello_op) {
-		const uint32_t rows = static_cast<uint32_t>(header.size / row_size);
+		const size_t width = expected == grouped_op ? grouped_row_size : row_size;
+		const uint32_t rows = static_cast<uint32_t>(header.size / width);
 
-		if (!rows || rows > batch_capacity(mode.version) || header.size % row_size ||
+		if (!rows || rows > batch_capacity(mode.version) || header.size % width ||
 		    rows > mode.context - position ||
 		    ((layer || expected == moe_op) && rows != batch_rows)) {
 			phase = Phase::FAILED;
@@ -105,8 +109,13 @@ int Session::accept(const Header &header)
 
 	last = header.id;
 	phase = expected == attention_op ? Phase::MOE : Phase::ATTENTION;
-	if (expected == moe_op) {
+	if (expected == grouped_op) {
+		layer = 0;
+		position += batch_rows;
+	} else if (expected == moe_op) {
 		layer++;
+		if (mode.version == grouped_checkpoint_version)
+			phase = Phase::GROUPED;
 		if (layer == mode.blocks) {
 			layer = 0;
 			position += batch_rows;
@@ -151,7 +160,12 @@ int BlockProtocol::body_size(uint32_t op, uint32_t version)
 	case restore_op | response_bit:
 		if (checkpointed_version(version))
 			return 0;
-		return SP_RAISE_INT(&ValueError, "SNBK checkpoint requires version 5 or 6");
+		return SP_RAISE_INT(&ValueError, "SNBK checkpoint requires version 5, 6 or 7");
+	case grouped_op:
+	case grouped_op | response_bit:
+		if (version == grouped_checkpoint_version)
+			return static_cast<int>(grouped_row_size);
+		return SP_RAISE_INT(&ValueError, "grouped stage requires SNBK v8");
 	case attention_op:
 	case attention_op | response_bit:
 	case moe_op:
@@ -171,6 +185,7 @@ int BlockProtocol::check_mode(const Mode &mode)
 		return 0;
 	if ((mode.version == prefix_version || batched_version(mode.version)) &&
 	    mode.blocks && mode.blocks <= main_blocks &&
+	    (mode.version != grouped_checkpoint_version || mode.blocks == main_blocks) &&
 	    mode.context && mode.context <= (batched_version(mode.version) ? max_batch_context : max_context))
 		return 0;
 
@@ -209,8 +224,9 @@ static int block_check(const Header &header)
 
 	if (size < 0)
 		return -1;
-	if (!header.id || (batched ? (!header.size || header.size % row_size ||
-	    header.size > batch_capacity(header.version) * row_size) : header.size != static_cast<uint32_t>(size)))
+	const size_t width = op == grouped_op ? grouped_row_size : row_size;
+	if (!header.id || (batched ? (!header.size || header.size % width ||
+	    header.size > batch_capacity(header.version) * width) : header.size != static_cast<uint32_t>(size)))
 		return SP_RAISE_INT(&ValueError, "invalid SNBK id or body size");
 	if (control) {
 		if (header.layer > checkpoint_slots || header.position > max_batch_context ||
@@ -292,36 +308,43 @@ int BlockProtocol::receive_row(int fd, std::vector<float> *row)
 	return FfnProtocol::decode(bytes, row);
 }
 
-int BlockProtocol::receive_rows(int fd, uint32_t count, std::vector<std::vector<float>> *rows)
+int BlockProtocol::receive_rows(int fd, uint32_t count, std::vector<std::vector<float>> *rows,
+                                uint32_t streams)
 {
-	if (!count || count > max_wide_batch_rows)
-		return SP_RAISE_INT(&ValueError, "invalid SNBK row count");
+	if (!count || count > max_large_batch_rows || (streams != 1 && streams != grouped_streams))
+		return SP_RAISE_INT(&ValueError, "invalid SNBK row count or stream count");
 	rows->assign(count, {});
-	for (auto &row : *rows)
-		if (receive_row(fd, &row) < 0)
-			return -1;
-
+	std::vector<float> part;
+	for (auto &row : *rows) {
+		row.reserve(hidden * streams);
+		for (uint32_t i = 0; i < streams; i++) {
+			if (receive_row(fd, &part) < 0)
+				return -1;
+			row.insert(row.end(), part.begin(), part.end());
+		}
+	}
 	return 0;
 }
 
-/** @brief Encodes all rows of a batch, without changing the QFF1 codec limits. */
-
-static int block_encode_rows(const std::vector<std::vector<float>> &rows, std::vector<uint8_t> *body)
+/** @brief Encodes a batch of finite FP32 rows, stream after stream. */
+static int block_encode_rows(const std::vector<std::vector<float>> &rows, std::vector<uint8_t> *body,
+                             uint32_t streams = 1)
 {
 	std::vector<uint8_t> bytes;
-
-	if (rows.empty() || rows.size() > max_wide_batch_rows)
-		return SP_RAISE_INT(&ValueError, "invalid SNBK row count");
+	if (rows.empty() || rows.size() > max_large_batch_rows || (streams != 1 && streams != grouped_streams))
+		return SP_RAISE_INT(&ValueError, "invalid SNBK row count or stream count");
 	body->clear();
-	body->reserve(rows.size() * row_size);
+	body->reserve(rows.size() * row_size * streams);
 	for (const auto &row : rows) {
-		if (row.size() != hidden)
+		if (row.size() != hidden * streams)
 			return SP_RAISE_INT(&ValueError, "invalid SNBK row size");
-		if (FfnProtocol::encode(row, &bytes) < 0)
-			return -1;
-		body->insert(body->end(), bytes.begin(), bytes.end());
+		for (uint32_t i = 0; i < streams; i++) {
+			const std::vector<float> part(row.begin() + i * hidden, row.begin() + (i + 1) * hidden);
+			if (FfnProtocol::encode(part, &bytes) < 0)
+				return -1;
+			body->insert(body->end(), bytes.begin(), bytes.end());
+		}
 	}
-
 	return 0;
 }
 
@@ -364,9 +387,11 @@ static std::vector<uint8_t> block_caps(const Mode &mode, uint32_t backend)
 	uint32_t graph = graph_id;
 
 	if (block_located(mode.version))
-		graph = mode.version == wide_checkpoint_version ? wide_checkpoint_graph_id :
+		graph = mode.version == grouped_checkpoint_version ? grouped_checkpoint_graph_id :
+			(mode.version == large_checkpoint_version ? large_checkpoint_graph_id :
+			(mode.version == wide_checkpoint_version ? wide_checkpoint_graph_id :
 			(mode.version == checkpoint_version ? checkpoint_graph_id :
-			(batched_version(mode.version) ? batch_graph_id : (prefix ? prefix_graph_id : chain_graph_id)));
+			(batched_version(mode.version) ? batch_graph_id : (prefix ? prefix_graph_id : chain_graph_id)))));
 
 	FfnProtocol::put32(caps.data(), graph);
 	FfnProtocol::put32(caps.data() + 4, block_located(mode.version) ? mode.blocks : model_block);
@@ -387,6 +412,11 @@ int Stages::checkpoint(uint32_t slot, uint32_t position)
 int Stages::restore(uint32_t slot, uint32_t position)
 {
 	return SP_RAISE_INT(&ValueError, "restore not implemented by these stages");
+}
+
+int Stages::grouped(const std::vector<std::vector<float>> &rows, std::vector<std::vector<float>> *results)
+{
+	return SP_RAISE_INT(&ValueError, "grouped stage not implemented");
 }
 
 int BlockProtocol::serve(int in, int out, uint32_t backend, Stages *stages, const Mode &mode)
@@ -426,6 +456,13 @@ int BlockProtocol::serve(int in, int out, uint32_t backend, Stages *stages, cons
 			continue;
 		}
 
+		if (header.op == grouped_op) {
+			if (receive_rows(in, static_cast<uint32_t>(header.size / grouped_row_size), &rows, grouped_streams) < 0 ||
+			    stages->grouped(rows, &results) < 0 || results.size() != rows.size() ||
+			    block_encode_rows(results, &body, grouped_streams) < 0 || send(out, answer, body) < 0)
+				return -1;
+			continue;
+		}
 		if (batched_version(mode.version)) {
 			if (receive_rows(in, static_cast<uint32_t>(header.size / row_size), &rows) < 0)
 				return -1;
@@ -587,16 +624,17 @@ int BlockClient::exchange_rows(uint32_t op, uint32_t layer, uint32_t position,
 
 	if (!batched_version(mode.version)) {
 		session.fail();
-		return SP_RAISE_INT(&ValueError, "SNBK batch requires version 4 or 5");
+		return SP_RAISE_INT(&ValueError, "SNBK batch requires version 4 or later");
 	}
-	if (block_encode_rows(rows, &body) < 0) {
+	const uint32_t streams = op == grouped_op ? grouped_streams : 1;
+	if (block_encode_rows(rows, &body, streams) < 0) {
 		session.fail();
 		return -1;
 	}
 	const Header header = {op, static_cast<uint32_t>(body.size()), last + 1, mode.version, layer,
 			       position};
 	if (request(header, body) < 0 || reply(header) < 0 ||
-	    BlockProtocol::receive_rows(in, static_cast<uint32_t>(rows.size()), results) < 0) {
+	    BlockProtocol::receive_rows(in, static_cast<uint32_t>(rows.size()), results, streams) < 0) {
 		session.fail();
 		return -1;
 	}

@@ -47,6 +47,7 @@ enum Step {
 struct Packages {
 	std::vector<const char *> hc;
 	const char *ple = NULL;		/* Required from two blocks on. */
+	bool grouped = false; /* Only block 0 has local HC in SNBK v8. */
 	int hc_device = -1; /* Optional CUDA device for HC pre-mixers. */
 };
 
@@ -156,6 +157,7 @@ class ModelRunner
 	BlockRunner blocks[main_blocks];
 	ggml_backend_t hc_backend = NULL;
 	uint32_t count = 0;
+	uint32_t local_count = 0;
 	ple::PleStage memory = {};
 	ple::SequenceState history = {};
 	std::vector<double> init_times;

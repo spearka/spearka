@@ -20,6 +20,7 @@
 #include <fcntl.h>
 #include <poll.h>
 #include <unistd.h>
+#include <algorithm>
 #include <cinttypes>
 #include <cstdio>
 #include <cstdlib>
@@ -130,6 +131,15 @@ public:
 	int begin(void) override;
 	int step(int32_t token, uint32_t position, floats *logits) override;
 	unsigned prefill_batch(void) const override { return batch; }
+	unsigned prefill_limit(uint32_t position) const override
+	{
+		if (mode.version == block::large_checkpoint_version || mode.version == block::grouped_checkpoint_version) {
+			for (uint32_t boundary : {64u, 256u, 1024u, 4096u})
+				if (position < boundary)
+					return std::min(batch, boundary - position);
+		}
+		return batch;
+	}
 	int prefill(const std::vector<int32_t> &tokens, uint32_t position, bool all, bool last,
 		    std::vector<floats> *logits) override;
 	int end(void) override;
@@ -168,7 +178,8 @@ int SplitEngine::check_model(void) const
 int SplitEngine::create(const ClientOptions &opts)
 {
 	batch = opts.batch;
-	mode = {opts.checkpoints ? (batch > block::max_batch_rows ? block::wide_checkpoint_version : block::checkpoint_version) :
+	mode = {opts.packages.grouped ? block::grouped_checkpoint_version : opts.checkpoints ? (batch > block::max_wide_batch_rows ? block::large_checkpoint_version :
+		(batch > block::max_batch_rows ? block::wide_checkpoint_version : block::checkpoint_version)) :
 		(batch > 1 ? block::batch_version : block::prefix_version),
 		static_cast<uint32_t>(opts.packages.hc.size()),
 		opts.run.context};
@@ -692,8 +703,8 @@ static int client_options(int argc, char **argv, ClientOptions *opts)
 
 		if (!strcmp(argv[i], "--prefill-batch")) {
 			if (opts->batch != 1 || i + 1 >= argc ||
-			    ffn::FfnProtocol::number(argv[i + 1], 2, block::max_wide_batch_rows, &opts->batch) < 0)
-				return SP_RAISE_INT(&ValueError, "--prefill-batch is 2 to 32");
+			    ffn::FfnProtocol::number(argv[i + 1], 2, block::max_large_batch_rows, &opts->batch) < 0)
+				return SP_RAISE_INT(&ValueError, "--prefill-batch is 2 to 128");
 			i += 2;
 			continue;
 		}
@@ -718,6 +729,11 @@ static int client_options(int argc, char **argv, ClientOptions *opts)
 			continue;
 		}
 
+		if (!strcmp(argv[i], "--grouped")) {
+			opts->packages.grouped = true;
+			i++;
+			continue;
+		}
 		if (!strcmp(argv[i], "--checkpoints")) {
 			opts->checkpoints = true;
 			i++;
@@ -789,8 +805,10 @@ static int client_options(int argc, char **argv, ClientOptions *opts)
 				    "one --hc-package for each block are required");
 	if (opts->chat && opts->run.parse_special)
 		return SP_RAISE_INT(&ValueError, "--chat and --parse-special are incompatible");
+	if (opts->packages.grouped && (!opts->checkpoints || opts->packages.hc.size() != block::main_blocks))
+		return SP_RAISE_INT(&ValueError, "--grouped requires checkpoints and all 40 blocks");
 	if (opts->batch > block::max_batch_rows && !opts->checkpoints)
-		return SP_RAISE_INT(&ValueError, "prefill batches above 8 need --checkpoints (SNBK v6)");
+		return SP_RAISE_INT(&ValueError, "prefill batches above 8 need --checkpoints (SNBK v6/v7)");
 	if (opts->checkpoints && !opts->session)
 		return SP_RAISE_INT(&ValueError, "--checkpoints needs a generation session");
 	if (opts->batch > 1 && opts->worker_backend && !strcmp(opts->worker_backend, "cuda") &&
@@ -875,7 +893,7 @@ SP_PROGRAM int main(int argc, char **argv)
 	if (argc == 2 && !strcmp(argv[1], "--help")) {
 		printf("snr-generate-client --stdio --client-package FILE --ple-package FILE "
 		       "--head-package FILE\n    --hc-package FILE (once for each main block, in order)\n"
-		       "    [--chat] [--prefill-batch 2..32] [--worker-backend cpu|cuda|auto]\n"
+		       "    [--chat] [--grouped] [--prefill-batch 2..128] [--worker-backend cpu|cuda|auto]\n"
 		       "    [--head-backend cpu|cuda|auto [--head-device N] [--head-memory-limit MIB]] %s\n"
 		       "--chat: the prompt file is a JSON conversation, for the chat template of the model\n"
 		       "--worker-backend: the client stops if the worker runs on another one (default: cpu)\n"

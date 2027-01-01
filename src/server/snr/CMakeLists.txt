@@ -233,7 +233,7 @@ if(SNR_BLOCK)
   target_compile_options(snrblockplan PRIVATE -Wall -Wextra -Wpedantic -Wconversion -Wshadow)
   target_link_libraries(snrblockplan PUBLIC snrblockprotocol snrfullattn)
 
-  add_executable(snr-block-server block_server.cpp)
+  add_executable(snr-block-server block_server.cpp ../../client/snr/hc.cpp)
   target_compile_features(snr-block-server PRIVATE cxx_std_20)
   set_target_properties(snr-block-server PROPERTIES CXX_EXTENSIONS OFF)
   target_compile_options(snr-block-server PRIVATE -Wall -Wextra -Wpedantic -Wconversion -Wshadow)

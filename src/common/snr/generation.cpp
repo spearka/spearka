@@ -491,7 +491,7 @@ static int generation_run(const Options &opts, Engine *engine, Report *report, O
 	decoding = start;
 	for (position = 0; report->stop == Stop::NONE; position++) {
 		const bool is_prefill = position < report->prompt_tokens;
-		const size_t count = is_prefill ? std::min(static_cast<size_t>(engine->prefill_batch()),
+		const size_t count = is_prefill ? std::min(static_cast<size_t>(engine->prefill_limit(static_cast<uint32_t>(position))),
 							 report->prompt_tokens - position) : 1;
 		const bool last = !is_prefill || position + count == report->prompt_tokens;
 
@@ -628,7 +628,7 @@ int resume(const Options &opts, Engine *engine, const std::vector<int32_t> &kept
 
 	while (result->stop == Stop::NONE) {
 		const bool prefill = position < fresh.size();
-		const size_t count = prefill ? std::min(static_cast<size_t>(engine->prefill_batch()),
+		const size_t count = prefill ? std::min(static_cast<size_t>(engine->prefill_limit(static_cast<uint32_t>(position))),
 						       fresh.size() - position) : 1;
 		const bool last = !prefill || position + count == fresh.size();
 		int32_t next;

@@ -321,6 +321,7 @@ static int add_local(Strv *command)
 	const char *directory;
 	const char *head;
 	const char *hc_cuda = sp_strip(sp_env_get("SPEARKA_SNR_HC_CUDA", "0"));
+	const char *remote_hc = sp_strip(sp_env_get("SPEARKA_SNR_REMOTE_HC_DIR", ""));
 	int64_t blocks;
 	int64_t i;
 
@@ -333,6 +334,13 @@ static int add_local(Strv *command)
 	    backend_setting("SPEARKA_SNR_HEAD_BACKEND", &head) < 0)
 		return -1;
 
+	if (!sp_empty(remote_hc)) {
+		if (*remote_hc != '/' || blocks != MAX_BLOCKS ||
+		    !sp_streq(sp_env_get("SPEARKA_SNR_CHECKPOINTS", ""), "1"))
+			return SP_RAISE_INT(&ModelInferenceConfigurationError,
+				"SPEARKA_SNR_REMOTE_HC_DIR needs an absolute remote path, 40 blocks and checkpoints");
+		command->extend(Strv::of("--remote-hc-dir", remote_hc, NULL));
+	}
 	command->push("--head-backend");
 	command->push(head);
 
@@ -370,7 +378,7 @@ static int add_prefill(Strv *command)
 
 	if (sp_empty(setting))
 		return 0;
-	if (bounded("SPEARKA_SNR_PREFILL_BATCH", setting, 2, sp_streq(sp_env_get("SPEARKA_SNR_CHECKPOINTS", ""), "1") ? 32 : 8, &number) < 0 ||
+	if (bounded("SPEARKA_SNR_PREFILL_BATCH", setting, 2, sp_streq(sp_env_get("SPEARKA_SNR_CHECKPOINTS", ""), "1") ? 128 : 8, &number) < 0 ||
 	    backend_setting("SPEARKA_SNR_BACKEND", &backend) < 0)
 		return -1;
 	if (sp_streq(backend, "cuda") && !sp_streq(sp_env_get("SPEARKA_SNR_CHECKPOINTS", ""), "1"))
@@ -386,7 +394,7 @@ int snr_backend_context_from_env(int64_t *context)
 	const char *batch = sp_strip(sp_env_get("SPEARKA_SNR_PREFILL_BATCH", ""));
 	int64_t number;
 
-	if (!sp_empty(batch) && bounded("SPEARKA_SNR_PREFILL_BATCH", batch, 2, sp_streq(sp_env_get("SPEARKA_SNR_CHECKPOINTS", ""), "1") ? 32 : 8, &number) < 0)
+	if (!sp_empty(batch) && bounded("SPEARKA_SNR_PREFILL_BATCH", batch, 2, sp_streq(sp_env_get("SPEARKA_SNR_CHECKPOINTS", ""), "1") ? 128 : 8, &number) < 0)
 		return -1;
 
 	return required_number("SPEARKA_SNR_CONTEXT", 1, sp_empty(batch) ? SNR_BACKEND_MAX_CONTEXT :

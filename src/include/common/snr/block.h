@@ -55,9 +55,18 @@ constexpr uint32_t checkpoint_slots = 4;
 constexpr uint32_t wide_checkpoint_version = 6;
 constexpr uint32_t wide_checkpoint_graph_id = 0x51424c35;
 constexpr uint32_t max_wide_batch_rows = 32;
+/* Version 7 negotiates up to 128 lossless FP32 activation rows per stage.
+ * Previous peers retain their exact negotiated limits. */
+constexpr uint32_t large_checkpoint_version = 7;
+constexpr uint32_t large_checkpoint_graph_id = 0x51424c36;
+constexpr uint32_t max_large_batch_rows = 128;
+/* v8 preserves block 0 and local PLE, then groups blocks 1..39 on the worker. */
+constexpr uint32_t grouped_checkpoint_version = 8;
+constexpr uint32_t grouped_checkpoint_graph_id = 0x51424c37;
 constexpr bool checkpointed_version(uint32_t version)
 {
-	return version == checkpoint_version || version == wide_checkpoint_version;
+	return version == checkpoint_version || version == wide_checkpoint_version ||
+	       version == large_checkpoint_version || version == grouped_checkpoint_version;
 }
 constexpr bool batched_version(uint32_t version)
 {
@@ -65,7 +74,8 @@ constexpr bool batched_version(uint32_t version)
 }
 constexpr uint32_t batch_capacity(uint32_t version)
 {
-	return version == wide_checkpoint_version ? max_wide_batch_rows : max_batch_rows;
+	return (version == large_checkpoint_version || version == grouped_checkpoint_version) ? max_large_batch_rows :
+	       (version == wide_checkpoint_version ? max_wide_batch_rows : max_batch_rows);
 }
 
 /* The reference model has 40 main blocks. The MTP blocks, after them, have no place here. */
@@ -82,6 +92,7 @@ constexpr uint32_t attention_op = 2;
 constexpr uint32_t moe_op = 3;
 constexpr uint32_t checkpoint_op = 4;
 constexpr uint32_t restore_op = 5;
+constexpr uint32_t grouped_op = 6;
 constexpr uint32_t response_bit = 0x80000000;
 
 constexpr uint32_t backend_cpu = 1;
@@ -92,6 +103,8 @@ constexpr size_t chain_header_size = 32;
 constexpr size_t caps_size = 20;
 constexpr size_t prefix_caps_size = 24;
 constexpr size_t row_size = hidden * frame_tokens * sizeof(float);
+constexpr uint32_t grouped_streams = 4;
+constexpr size_t grouped_row_size = grouped_streams * row_size;
 
 /**
  * @brief What a peer runs on one connection: the blocks 0 to blocks - 1.
@@ -132,6 +145,7 @@ class Session
 		HELLO,
 		ATTENTION,
 		MOE,
+		GROUPED,
 		FAILED
 	};
 
@@ -194,6 +208,9 @@ public:
 	/** @brief Saves/restores the entire sequence at a token boundary (v5 only). */
 	virtual int checkpoint(uint32_t slot, uint32_t position);
 	virtual int restore(uint32_t slot, uint32_t position);
+	/** @brief Runs the remaining blocks on four residual streams (v8 only). */
+	virtual int grouped(const std::vector<std::vector<float>> &rows,
+			    std::vector<std::vector<float>> *results);
 
 };
 
@@ -263,7 +280,8 @@ public:
 
 	/** @brief Receives all rows of a checked frame before executing any stage. */
 
-	static int receive_rows(int fd, uint32_t count, std::vector<std::vector<float>> *rows);
+	static int receive_rows(int fd, uint32_t count, std::vector<std::vector<float>> *rows,
+				uint32_t streams = 1);
 
 	/**
 	 * @brief Sends one frame.
@@ -368,6 +386,7 @@ public:
 	 */
 
 	int finish(void);
+	bool grouped_mode(void) const { return mode.version == grouped_checkpoint_version; }
 };
 
 }
