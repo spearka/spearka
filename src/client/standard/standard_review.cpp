@@ -1730,7 +1730,7 @@ int StandardReview::main_io(const Strv *argv, FILE *in, FILE *out)
  * @return The exit code of StandardReview::main_io().
  */
 
-int StandardReview::main(int argc, char **argv)
+int StandardReview::run(int argc, char **argv)
 {
 	return StandardReview::main_io(Strv::from_argv(argc - 1, argv + 1), NULL, NULL);
 }

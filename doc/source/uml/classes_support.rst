@@ -544,7 +544,7 @@ The design tools (``src/tools/design``, headers in
 lays out and renders the architecture diagrams from their specification
 (see :ref:`doc-diagrams`), ``RenderIllustration`` renders the
 architecture illustration, ``CheckDocs`` is the offline documentation
-preflight, which calls ``GenerateDiagrams::main()`` with ``--check`` in the
+preflight, which calls ``GenerateDiagrams::run()`` with ``--check`` in the
 same process, and ``GenIdentity`` and ``IdentityProof`` emit the logo and its
 proof page.
 

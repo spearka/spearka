@@ -19,7 +19,7 @@
  * @return 0, or 1 when the registry cannot be read.
  */
 
-int CorpusWhere::main(int argc, char **argv)
+int CorpusWhere::run(int argc, char **argv)
 {
 	const char *name;
 	sp_val *projects;

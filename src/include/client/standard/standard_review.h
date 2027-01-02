@@ -457,7 +457,7 @@ public:
 	 * @return The exit code of StandardReview::main_io().
 	 */
 
-	static int main(int argc, char **argv);
+	static int run(int argc, char **argv);
 };
 
 #endif

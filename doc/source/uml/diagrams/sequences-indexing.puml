@@ -6,7 +6,7 @@ participant "spearka-chat corpus reindex\n(CorpusCommand::reindex)" as Cmd
 participant "index_dir_main()\n(same process, build)" as Idx
 participant "embedding\n(client)" as Emb
 participant "ssh" as SSH
-participant "spearka-chat corpus embed-worker\n(EmbedWorker::main)" as Worker
+participant "spearka-chat corpus embed-worker\n(EmbedWorker::run)" as Worker
 participant "embedding endpoint\n(inference host)" as EP
 participant "VectorStore /\nVectorCollection" as Store
 

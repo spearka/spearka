@@ -8,7 +8,7 @@ package "eval: benches" as benches {
     +{static} tokens_bench(url) : int
     +{static} discovery_bench(url, name) : int
     +{static} latency_bench() : int
-    +{static} main(argc, argv) : int
+    +{static} run(argc, argv) : int
   }
   class Catalog {
     +{static} tools() : const sp_val*
@@ -24,7 +24,7 @@ package "eval: benches" as benches {
     +{static} records(KnowledgeStore*, workspace, int64_t) : Vec*
     +{static} tokens_bench(url) : int
     +{static} discovery_bench(url, name, int64_t) : int
-    +{static} main(argc, argv) : int
+    +{static} run(argc, argv) : int
   }
   class knowledge_bench_fact <<struct>> {
     +kind : kind

@@ -37,7 +37,7 @@ public:
 	 * @return 0; 1 when the registry cannot be read; 2 on a usage error.
 	 */
 
-	static int main(int argc, char **argv);
+	static int run(int argc, char **argv);
 };
 
 #endif

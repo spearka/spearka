@@ -227,7 +227,7 @@ static int lockup(const char *out, Strv *written, const char *name,
  * @return 0, or 1 when a file cannot be written.
  */
 
-int GenIdentity::main(int argc, char **argv)
+int GenIdentity::run(int argc, char **argv)
 {
 	const char *out = sp_path_join(sp_app_root(), "doc", "source", "img", NULL);
 	Strv *written = Strv::create();

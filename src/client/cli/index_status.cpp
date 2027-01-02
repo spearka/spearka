@@ -39,7 +39,7 @@ static int by_name(const void *a, const void *b, void *ctx)
  *         cannot be read.
  */
 
-int IndexStatus::main(int argc, char **argv)
+int IndexStatus::run(int argc, char **argv)
 {
 	const char *path = argc > 1 ? argv[1] : chat_settings_db_path();
 	VectorCollection *collection;

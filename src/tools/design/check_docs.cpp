@@ -258,7 +258,7 @@ static bool has_sources(const char *package)
  *         when spearka-tools generate-diagrams --check fails.
  */
 
-int CheckDocs::main(int argc, char **argv)
+int CheckDocs::run(int argc, char **argv)
 {
 	const char *root = sp_path_join(sp_app_root(), "doc", "source", NULL);
 	const char *repo = sp_app_root();
@@ -555,7 +555,7 @@ int CheckDocs::main(int argc, char **argv)
 
 		/* It reports its own findings. */
 
-		if (GenerateDiagrams::main(2, const_cast<char **>(check)) != 0) {
+		if (GenerateDiagrams::run(2, const_cast<char **>(check)) != 0) {
 			sp_err_clear();
 
 			return 1;

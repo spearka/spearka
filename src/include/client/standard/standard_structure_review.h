@@ -349,7 +349,7 @@ public:
 	 * @return The exit code of StandardStructureReview::main_io().
 	 */
 
-	static int main(int argc, char **argv);
+	static int run(int argc, char **argv);
 
 	/**
 	 * @brief Selects the tables to walk.

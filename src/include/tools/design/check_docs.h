@@ -48,7 +48,7 @@ public:
 	 *         when spearka-tools generate-diagrams --check fails.
 	 */
 
-	static int main(int argc, char **argv);
+	static int run(int argc, char **argv);
 };
 
 #endif

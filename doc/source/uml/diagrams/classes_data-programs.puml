@@ -4,23 +4,23 @@ left to right direction
 
 package "spearka-chat corpus (cli)" {
   class CorpusCommand {
-    +{static} main(int, char**) : int
+    +{static} run(int, char**) : int
     +{static} reindex(int, char**) : int
   }
   class CorpusCheck {
-    +{static} main(int, char**) : int
+    +{static} run(int, char**) : int
   }
   class CorpusWhere {
-    +{static} main(int, char**) : int
+    +{static} run(int, char**) : int
   }
   class MountTrees {
-    +{static} main(int, char**) : int
+    +{static} run(int, char**) : int
   }
   class IndexStatus {
-    +{static} main(int, char**) : int
+    +{static} run(int, char**) : int
   }
   class EmbedWorker {
-    +{static} main(int, char**) : int
+    +{static} run(int, char**) : int
   }
 }
 
@@ -32,16 +32,16 @@ package "spearka-chat setup (cli)" {
 
 package "spearka-chat standard (standard)" {
   class StandardCheck {
-    +{static} main(int, char**) : int
+    +{static} run(int, char**) : int
   }
 }
 
 package "spearka-chat supervisor (supervisor)" {
   class SupervisorArchive {
-    +{static} main(int, char**) : int
+    +{static} run(int, char**) : int
   }
   class SupervisorWorker {
-    +{static} main(int, char**) : int
+    +{static} run(int, char**) : int
   }
 }
 

@@ -9,7 +9,7 @@ class "spearka-tools/tools.cpp" as spearka_tools <<(H,#E8E8E8) program>> {
 package "tools/design" as design {
   class CheckDocs {
     +{static} target_path(root, page, target, suffix) : char*
-    +{static} main(argc, argv) : int
+    +{static} run(argc, argv) : int
   }
   class GenerateDiagrams {
     +{static} palette(kind) : const generate_diagrams_colours*
@@ -18,7 +18,7 @@ package "tools/design" as design {
     +{static} validate(const sp_val*) : int
     +{static} render_svg(const sp_val*) : char*
     +{static} drawio(const sp_val*) : char*
-    +{static} main(argc, argv) : int
+    +{static} run(argc, argv) : int
   }
   class generate_diagrams_colours <<struct>> {
     +kind : const char*
@@ -40,18 +40,18 @@ package "tools/design" as design {
     +{static} box(key, int64_t, int64_t, title, body, kind, bool) : Strv*
     +{static} group(label, int64_t, int64_t, int64_t, int64_t, const Strv*) : Strv*
     +{static} render(const sp_val*) : char*
-    +{static} main(argc, argv) : int
+    +{static} run(argc, argv) : int
   }
   class render_illustration_colours <<struct>>
   class GenIdentity {
     +{static} mark_lined() : const char*
     +{static} wordmark(fill, double, double, double, double*) : char*
     +{static} svg(double, double, body, label, title) : char*
-    +{static} main(argc, argv) : int
+    +{static} run(argc, argv) : int
   }
   class IdentityProof {
     +{static} html() : const char*
-    +{static} main(argc, argv) : int
+    +{static} run(argc, argv) : int
   }
 }
 

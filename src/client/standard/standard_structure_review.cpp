@@ -2035,7 +2035,7 @@ int StandardStructureReview::main_io(const Strv *argv, FILE *in, FILE *out)
  * @return The exit code of StandardStructureReview::main_io().
  */
 
-int StandardStructureReview::main(int argc, char **argv)
+int StandardStructureReview::run(int argc, char **argv)
 {
 	return StandardStructureReview::main_io(Strv::from_argv(argc - 1, argv + 1), NULL,
 						 NULL);

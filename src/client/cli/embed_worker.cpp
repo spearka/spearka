@@ -23,7 +23,7 @@
  * @return 0 on success, 1 on failure.
  */
 
-int EmbedWorker::main(int argc, char **argv)
+int EmbedWorker::run(int argc, char **argv)
 {
 	struct sp_bytes *raw;
 	sp_val *req, *batch;
