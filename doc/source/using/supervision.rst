@@ -4,7 +4,9 @@
 Supervision
 ===========
 
-A SPEARKA session can be driven from outside itself, by an assistant that is not
+Two interactive chats can use :ref:`live_chat_supervision` directly.
+
+A SPEARKA session can also be driven from outside itself, by an assistant that is not
 SPEARKA or by an operator process.  Two separate pieces do this, and neither is
 the corpus MCP server of :ref:`mcp_server`:
 
@@ -23,6 +25,56 @@ process, with its command policy and permission mode intact.
    :alt: External bridge and supervisor lifecycle
 
    The worker's inner loop is independent of external plan dispatch.
+
+.. _live_chat_supervision:
+
+Supervision between two terminals
+==================================
+
+Open two terminals under the same account. In each, run ``spearka`` and
+then ``spearka-chat``. Both need the same writable SPEARKA state directory.
+They can work on different projects. If the default conversation is already
+locked on the same project, the second terminal opens a separate
+``live-…`` conversation. Explicitly named conversations keep their lock.
+
+In the supervising terminal, ask in ordinary language. For example::
+
+   Supervise la session cible et observe les requêtes que je vais effectuer.
+   Tu dois aussi pouvoir tester tes propres prompts dans cette session.
+
+With a single other terminal, the supervisor waits for its acknowledgement
+before reporting **Prêt à superviser**. Both terminals show their role.
+If several candidates exist, include the intended target's 16-character
+``Live session`` identifier in the request. A target that is busy or has a
+partially typed line answers only once it returns to an empty prompt.
+
+* The supervisor receives subsequent user questions, tool names and outcomes,
+  native SNR reports, elapsed time, completion status and answer excerpts.
+  It does not receive previous history, tool arguments, raw tool output,
+  local shell commands or permission replies.
+* When asked to test its own prompts, the supervisor generates one check
+  after the first eligible user turn. The target answers it through its own
+  SNR instance. The supervisor evaluates the returned answer and later user
+  turns. To send a specific follow-up, write, for example,
+  ``Teste dans la session cible Combien vaut 255 + 1 modulo 256 ?``
+* These checks use isolated messages with no tools or retrieval, including
+  under ``--auto``. They exercise model responses. To exercise a tool, ask
+  the target directly and inspect its reported outcome in the supervisor.
+  Tests never enter the conversation history or the shell. A new human
+  turn takes priority over a queued test. A test reply cannot start a
+  further test.
+* Say ``arrête la supervision`` in either terminal or close a session to
+  disconnect. Each chat can then continue independently.
+
+The trust boundary is the local operating-system account and shared state.
+Each interactive chat advertises a Unix socket in a private directory.
+Pairing is automatic within this boundary, with a visible notice in the
+target. Only pair terminals under your own control. Excerpts are bounded
+and common secret formats are masked, but free text can still carry
+sensitive information. Use separate state directories for separate trust
+domains. No network listener or bridge is required for pairing. Inference
+continues to use the configured SNR transport. Pipes, bridge sessions,
+recording, replay and event streams do not register.
 
 .. _bridge:
 
