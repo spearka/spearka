@@ -93,6 +93,9 @@ const char *answer_scope_of(const char *message, const char *prior, bool standar
 
 bool answer_scope_self_contained(const char *message);
 
+/** @brief A standalone how-to that names the current project explicitly. */
+bool answer_scope_project_howto(const char *message, const char *project);
+
 /**
  * @brief A self-contained request to show a repository resource in Chrome.
  *        It needs live browser evidence, not old project source excerpts.

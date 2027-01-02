@@ -191,6 +191,7 @@ struct loop_run_opts {
 	void *advisory_ctx;          /**< Context of advisory. */
 	loop_cancelled_fn cancelled; /**< Optional; NULL = never cancelled. */
 	void *cancelled_ctx;         /**< Context of cancelled. */
+	bool project_howto;       /**< Guide a standalone repository explanation to synthesis. */
 };
 
 /**

@@ -90,6 +90,25 @@ static void test_answered_and_resolve(void)
 	SP_EXPECT(!sp_err());
 }
 
+/** @brief A how-to is advisory unless another clause requests the work. */
+static void test_howto_intent(void)
+{
+	const Re *write = Re::compile("\\b(?:create|add|implement)\\b", SP_RE_I);
+
+	SP_EXPECT_STR(request_intent_mutation_intent(
+			      "Describe how to create a new component in demo-ng", write, false),
+		      "advisory");
+	SP_EXPECT_STR(request_intent_mutation_intent("How do I add a driver?", write, false),
+		      "advisory");
+	SP_EXPECT_STR(request_intent_mutation_intent("Create a new component", write, false),
+		      "write");
+	SP_EXPECT_STR(request_intent_mutation_intent(
+			      "Explain how to add a driver. Implement it.", write, false), "write");
+	SP_EXPECT_STR(request_intent_mutation_intent(
+			      "Describe how to create a driver, then implement it", write, false),
+		      "write");
+}
+
 /**
  * @brief Runs every test of this file.
  *
@@ -99,6 +118,7 @@ static void test_answered_and_resolve(void)
 int main(void)
 {
 	sp_init();
+	SP_RUN(test_howto_intent);
 	SP_RUN(test_sentences);
 	SP_RUN(test_answered_and_resolve);
 

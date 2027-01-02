@@ -73,6 +73,14 @@ class StandardAnswerPolicy;
 
 char *agent_finalization_no_conclusion_note(const Strv *tool_log);
 
+bool agent_finalization_is_no_conclusion_note(const char *text);
+
+/** @brief Keep the false report and any commands it quotes out of the retry. */
+#define AGENT_NOTE_RETRY "Answer the original question using current evidence. If needed, call " \
+			 "an available tool. Do not invent a tool trace or a stop report."
+#define AGENT_NOTE_REJECTED "The model returned an unverified tool report. The request is incomplete."
+#define AGENT_NOTE_OMITTED "[Previous turn incomplete.]"
+
 /**
  * @brief One turn's tool window, as a state the runtime and its callers can read.
  */

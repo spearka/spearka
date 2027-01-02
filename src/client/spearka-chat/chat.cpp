@@ -2646,7 +2646,8 @@ static int model_turn(struct session *s, const char *user_input, sp_val *turn_bu
 	else
 		user_msg = user_input;
 
-	if (self_improvement || browser_navigation) {
+	if (self_improvement || browser_navigation ||
+	    (!writing && answer_scope_project_howto(user_input, sp_path_basename(real_root)))) {
 		hist = spv_list();
 	} else {
 		hist = model_io_sanitize_history(spv_slice(s->history,

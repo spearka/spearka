@@ -55,6 +55,45 @@ the mode allows; ModelInference adds nothing, searches nothing and looks nothing
   A serialized local request can hold up to 8 MiB of UTF-8.
 - An incomplete configuration refuses the session with status 1.
 
+Reading the progress line
+-------------------------
+
+A running SNR call counts evaluated positions. This includes fresh input
+and decode steps. The last token can be selected without another step.
+Use the completed call's measurements to distinguish the phases.
+
+* **prefill** counts the new input positions.
+* **cached** counts the prompt positions reused from the preceding state.
+* **generated** counts selected output tokens. The rate uses only the
+  generation time reported by the runtime.
+
+A tool result starts another model call. Even a high generation rate can
+coexist with a long wait for input processing. The figures belong to one
+call, while the interactive timer can span several calls.
+
+How-to questions about the current project
+-------------------------------------------
+
+For a standalone how-to that explicitly names the current directory,
+the chat keeps the project rules and retrieval results and leaves old
+conversation turns out of the prompt. Referencing an earlier answer
+retains conversational context. This selection leaves saved history
+unchanged. The classifier distinguishes an explanation of how to create
+something from an instruction to create it.
+
+The coding loop checks for consecutive identical read or search batches.
+After three rounds and at least three distinct successful file reads it
+asks for a documented usage example. After the fourth round it requests
+a concise procedure, allowing a final check. Once dispatch closes, the
+prompt may still carry tool declarations for prefix reuse. No further
+tool is executed in this phase. A model that insists on calling tools
+gets one attempt without the declarations, which may invalidate the cache.
+
+An exact copy of the harness's incomplete-turn report is replaced in
+assistant history sent to the model. If the model emits that report as
+its answer, the loop can request one correction within its budget.
+Only the harness can issue that report from its tool log.
+
 .. warning::
 
    The harness starts considering compression at seven eighths of the

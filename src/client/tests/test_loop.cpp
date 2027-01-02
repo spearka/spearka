@@ -7,6 +7,8 @@
 #include <client/agent/tools.h>
 #include <client/models/model_inference.h>
 #include <common/sp_test.h>
+#include <client/cli/model_io.h>
+#include <client/completion/agent_finalization.h>
 
 #include <string.h>
 
@@ -252,6 +254,120 @@ static struct loop_run_opts *opts_for(struct script *s, struct fake *f)
 	return o;
 }
 
+/** @brief A copied fallback cannot act as evidence, trigger commands or loop forever. */
+static void test_unverified_tool_report(void)
+{
+	const char *note = agent_finalization_no_conclusion_note(
+		Strv::of("terminal fake-command", "read_file fake-path", "terminal fake-result", NULL));
+	sp_val *history = spv_list_of(
+		2, spv_dict_of("role", spv_str("user"), "content", spv_str(note), NULL),
+		spv_dict_of("role", spv_str("assistant"), "content", spv_str(note), NULL));
+	sp_val *clean = model_io_sanitize_history(history);
+
+	SP_EXPECT_STR(spv_get_str(spv_at(clean, 0), "content"), note);
+	SP_EXPECT_STR(spv_get_str(spv_at(clean, 1), "content"), AGENT_NOTE_OMITTED);
+	SP_EXPECT_STR(spv_get_str(spv_at(history, 1), "content"), note);
+	SP_EXPECT(!agent_finalization_is_no_conclusion_note(sp_cat("Quote: ", note, NULL)));
+	SP_EXPECT(!agent_finalization_is_no_conclusion_note(sp_cat(note, " is a quote.", NULL)));
+
+	RawTurn *copy = RawTurn::create(note, NULL, "stop", NULL, NULL, NULL, NULL);
+	RawTurn *turns[] = {
+		copy, RawTurn::create("An answer.", NULL, "stop", NULL, NULL, NULL, NULL), NULL,
+	};
+	struct script s = { turns, 0, { 0 }, { 0 } };
+	struct fake f = { 0 };
+	struct loop_run_opts *o = opts_for(&s, &f);
+	CoreResult *r = loop_run(o);
+
+	SP_EXPECT(r && sp_streq(r->final, "An answer."));
+	SP_EXPECT_INT(s.next, 2);
+	SP_EXPECT(!strstr(sp_json_dumps(s.sent[1]), "fake-command"));
+	SP_EXPECT_INT(f.records, 0);
+
+	s.next = 0;
+	turns[1] = copy;
+	r = loop_run(o);
+	SP_EXPECT(r && sp_streq(r->stop, "halted") && sp_streq(r->final, AGENT_NOTE_REJECTED));
+	SP_EXPECT_INT(s.next, 2);
+	SP_EXPECT_INT(f.records, 0);
+
+	s.next = 0;
+	o->max_iterations = 1;
+	r = loop_run(o);
+	SP_EXPECT(r && sp_streq(r->stop, "halted"));
+	SP_EXPECT_INT(s.next, 1);
+}
+
+/** @brief A repeated batch with a fresh call id must not start the same search. */
+static void test_howto_synthesis(void)
+{
+	RawTurn *turns[] = {
+		RawTurn::create("", sp_json_loads(R"([{"id":"a","name":"search_files","arguments":"{}"}])"),
+				"tool_calls", NULL, NULL, NULL, NULL),
+		RawTurn::create("", sp_json_loads(R"([{"id":"b","name":"search_files","arguments":"{ }"}])"),
+				"tool_calls", NULL, NULL, NULL, NULL),
+		RawTurn::create("First part ", NULL, "length", NULL, NULL, NULL, NULL),
+		RawTurn::create("and last part.", NULL, "stop", NULL, NULL, NULL, NULL),
+		NULL,
+	};
+	struct script s = { turns, 0, { 0 }, { 0 } };
+	struct fake f = { 0 };
+	struct loop_run_opts *o = opts_for(&s, &f);
+	o->project_howto = true;
+	CoreResult *r = loop_run(o);
+
+	SP_EXPECT(r && sp_streq(r->stop, "completed"));
+	SP_EXPECT(r && sp_streq(r->final, "First part and last part."));
+	SP_EXPECT(r && r->records->len == 1);
+	SP_EXPECT_INT(s.next, 4);
+
+	s.next = 0;
+	o->project_howto = false;
+	r = loop_run(o);
+	SP_EXPECT(r && r->records->len == 2);
+}
+
+/** @brief Preserve the prompt schema, reject a late call, fall back to no schema once. */
+static RawTurn *observe_synthesis(void *ctx, sp_val *messages, sp_val *tools, int64_t max_tokens)
+{
+	struct script *s = static_cast<struct script*>(ctx);
+
+	SP_EXPECT_INT(spv_len(tools), s->next < 3 ? 1 : 0);
+	return scripted(ctx, messages, tools, max_tokens);
+}
+
+/** @brief The schema stays in the prompt without authorizing further commands. */
+static void test_closed_dispatch(void)
+{
+	RawTurn *lookup = RawTurn::create(
+		"", sp_json_loads(R"([{"id":"x","name":"search_files","arguments":"{}"}])"),
+		"tool_calls", NULL, NULL, NULL, NULL);
+	RawTurn *late = RawTurn::create(
+		"", sp_json_loads(R"([{"id":"y","name":"terminal","arguments":"{\"command\":\"echo late\"}"}])"),
+		"tool_calls", NULL, NULL, NULL, NULL);
+	RawTurn *turns[] = { lookup, lookup, late,
+			     RawTurn::create("Answer", NULL, "stop", NULL, NULL, NULL, NULL), NULL };
+	struct script s = { turns, 0, { 0 }, { 0 } };
+	struct fake f = { 0 };
+	struct loop_run_opts *o = opts_for(&s, &f);
+
+	o->project_howto = true;
+	o->model = observe_synthesis;
+	CoreResult *r = loop_run(o);
+
+	SP_EXPECT(r && sp_streq(r->final, "Answer"));
+	SP_EXPECT(r && r->records->len == 1);
+	SP_EXPECT_INT(s.next, 4);
+	SP_EXPECT(!strstr(sp_json_dumps(s.sent[3]), "echo late"));
+
+	s.next = 0;
+	turns[3] = late;
+	r = loop_run(o);
+	SP_EXPECT(r && sp_streq(r->stop, "halted"));
+	SP_EXPECT(r && r->records->len == 1);
+	SP_EXPECT_INT(s.next, 4);
+}
+
 /**
  * @brief Duplicate calls run once, an unknown tool is answered, the answer
  *        is think-stripped and the wire copy is stripped.
@@ -462,6 +578,9 @@ static void test_generic_rule_unchanged(void)
 int main(void)
 {
 	sp_init();
+	SP_RUN(test_unverified_tool_report);
+	SP_RUN(test_howto_synthesis);
+	SP_RUN(test_closed_dispatch);
 	SP_RUN(test_completed);
 	SP_RUN(test_invalid_json);
 	SP_RUN(test_explicit_threshold_runs_tool);

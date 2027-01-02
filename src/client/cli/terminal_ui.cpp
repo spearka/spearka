@@ -797,6 +797,23 @@ static char *fmt_tokens(int64_t n)
 	return sp_fmt("%lldk", (long long)nearbyint((double)n / 1000));
 }
 
+/** @brief A native session ticks on input and decode. Only its report counts output. */
+const char *Spinner::progress_text(int64_t positions, const sp_val *metrics)
+{
+	if (metrics && spv_has(metrics, "prefill_tokens") && spv_has(metrics, "generated_tokens")) {
+		const int64_t fresh = spv_get_int(metrics, "prefill_tokens", 0);
+		const int64_t cached = spv_get_int(metrics, "cached_prompt_tokens", 0);
+		const int64_t out = spv_get_int(metrics, "generated_tokens", 0);
+		const double ms = spv_get_float(metrics, "generation_ms", 0);
+
+		return sp_fmt(" · prefill %lld · cached %lld · generated %lld%s",
+			      (long long)fresh, (long long)cached, (long long)out,
+			      ms > 0 ? sp_fmt(" (%.1f tok/s)", 1000.0 * out / ms) : "");
+	}
+
+	return positions ? sp_fmt(" · %s positions (input + decode)", fmt_tokens(positions)) : "";
+}
+
 /**
  * @brief Writes a duration: seconds while that stays readable, then minutes and seconds.
  *
@@ -862,7 +879,7 @@ static void spinner_run(void *ctx)
 					 i % (int64_t)nframes + 1);
 		char *el = fmt_elapsed(status_global.elapsed(self->state->t0));
 		int64_t tokens = self->tokens;
-		char *tok = const_cast<char*>(tokens ? sp_fmt(" · %s tokens", fmt_tokens(tokens)) : "");
+		const char *tok = Spinner::progress_text(tokens, NULL);
 
 		status_global.show(
 				 sp_fmt(C_ACCENT "%s" C_RST " %s " C_DIM "(%s%s · ctrl+c to interrupt)"
@@ -899,9 +916,9 @@ Spinner *Spinner::enter()
  *
  */
 
-void Spinner::exit()
+void Spinner::exit(const sp_val *metrics)
 {
-	char *elapsed, *tokens;
+	const char *elapsed, *tokens;
 
 	Event::set(this->state->stop);
 
@@ -909,7 +926,7 @@ void Spinner::exit()
 		Thread::join_timeout(this->state->thread, 1);
 
 	elapsed = fmt_elapsed(status_global.elapsed(this->state->t0));
-	tokens = const_cast<char*>(this->tokens ? sp_fmt(" · %s tokens", fmt_tokens(this->tokens)) : "");
+	tokens = progress_text(this->tokens, metrics);
 
 	/* Left standing, static: the last thing the harness did holds the line. */
 
@@ -1308,7 +1325,7 @@ struct runtime_observer_activity *CliRuntimeObserver::model_activity(const char 
 void CliRuntimeObserver::model_activity_end(struct runtime_observer_activity *activity)
 {
 	if (activity && activity->state)
-		(static_cast<Spinner*>(activity->state))->exit();
+		(static_cast<Spinner*>(activity->state))->exit(activity->metrics);
 }
 
 /**

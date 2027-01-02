@@ -9,6 +9,7 @@
 #include <common/sp_fs.h>
 
 #include <client/cli/chat_settings.h>
+#include <client/completion/agent_finalization.h>
 #include <client/completion/verdict.h>
 #include <client/models/model_inference.h>
 #include <client/state/session_replay.h>
@@ -170,6 +171,11 @@ sp_val *model_io_sanitize_history(const sp_val *history)
 
 		if (sp_empty(content))
 			continue;
+
+		/* Keep turn boundaries without teaching the model to imitate the fallback. */
+		if (sp_streq(spv_str_or(role, ""), "assistant") &&
+		    agent_finalization_is_no_conclusion_note(Verdict::strip_header(content)))
+			content = AGENT_NOTE_OMITTED;
 
 		if (count && spv_eq(spv_get(spv_at(clean, (int64_t)count - 1), "role"), role)) {
 			sp_val *last = spv_at(clean, (int64_t)count - 1);

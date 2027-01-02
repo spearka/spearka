@@ -215,6 +215,29 @@ bool answer_scope_self_contained(const char *message)
 	return !REFERENT->match(sp_strip(message));
 }
 
+/** @brief Select explicit, standalone how-to questions about the current tree. */
+bool answer_scope_project_howto(const char *message, const char *project)
+{
+	const char *text = sp_strip(sp_or(message, ""));
+
+	if (sp_empty(project) || sp_cplen(project) < 3 || !answer_scope_self_contained(text) ||
+	    EXPLICIT_HISTORY->search(text) || DOCUMENT_SUBJECT->search(text))
+		return false;
+
+	const Re *question = Re::compile(
+		"^(?:please\\s+)?(?:(?:describe|explain|show me)\\s+how\\b|how\\s+(?:to|do I|can I)\\b|"
+		"(?:(?:d[ée]cris|explique)(?:-moi)?\\s+)?comment\\b)", SP_RE_I);
+	const Re *dependent = Re::compile(
+		"\\b(?:again|same|earlier|prior|before|above|last|that|this|these|those|them|it|its|"
+		"our|your|as discussed|previously|instead|m[êe]me|avant|comme|cela|[çc]a|"
+		"ce|cette|ces|celui|celle|nos|notre|tes|ton|ta|d[ée]j[à]|ensuite)\\b", SP_RE_I);
+	const Re *named = Re::compile(sp_fmt("(?<![\\w.-])%s(?![\\w-]|\\.\\w)",
+					     Re::escape(project)), SP_RE_I);
+
+	return question->match(text) && named->search(text) && !dependent->search(text) &&
+	       !Re::compile("[\\n;]|\\b(?:and then|then|puis)\\b", SP_RE_I)->search(text);
+}
+
 bool answer_scope_browser_navigation(const char *message)
 {
 	const char *text = sp_strip(sp_or(message, ""));

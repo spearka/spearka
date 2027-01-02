@@ -1041,6 +1041,7 @@ struct core_turn {
 	Host *host;
 	ModelInference *backend;
 	TaskScope *scope;
+	bool project_howto;
 	bool replayed;
 	const char *objective;
 	const char *root;			/**< The project root or the working directory. */
@@ -1623,6 +1624,8 @@ static RawTurn *core_model(void *ctx, sp_val *messages, sp_val *tools,
 						      t->streams_cancellably ? stream_stop : NULL,
 						      t->streams_cancellably ? context : NULL);
 		saved = sp_err_fetch();
+		if (raw && !t->replayed)
+			activity->metrics = raw->metrics;
 		context->observer->model_activity_end(activity);
 		sp_err_restore(saved);
 	} else {
@@ -1708,6 +1711,7 @@ static CoreResult *run_pass(struct core_turn *t, const sp_val *history,
 	opts.request = request;
 	opts.tool_definitions = t->definitions;
 	opts.max_iterations = rounds;
+	opts.project_howto = t->project_howto;
 	opts.max_tool_calls = calls;
 	opts.context_window = t->window;
 	opts.compress_at = t->compress_at;
@@ -1991,7 +1995,17 @@ static char *core_system(struct core_turn *t, const Strv *names,
 	if (t->causal_review)
 		guidance->push(CAUSAL_REVIEW_GUIDANCE);
 
-	if (!sp_empty(learning_note) &&
+	if (t->project_howto)
+		guidance->push(
+			"For this project how-to, give a concise numbered procedure, in the "
+			"language of the request. Inspect one small representative implementation "
+			"and its integration points using a few focused read-only tool calls. "
+			"Cover the implementation, interfaces, build, deployment and a way to "
+			"verify it. Cite real paths. Once the example and build registration "
+			"are clear, answer immediately. Leave incidental details uncertain "
+			"instead of repeatedly searching for the same symbol. Distinguish "
+			"example names from the proposed ones. Do not modify the project.");
+	else if (!sp_empty(learning_note) &&
 	    !(names && names->contains("browser_call") && answer_scope_browser_navigation(t->objective)))
 		guidance->push(learning_note);
 
@@ -2183,8 +2197,12 @@ AgentResult *AgentRuntime::run_core(AgentContext *context, bool defer_completion
 	t->objective = sp_empty(context->working_state->objective) ? request
 								    : context->working_state->objective;
 	self_improvement = answer_scope_standalone_self_improvement(t->objective);
+	t->project_howto = !sp_empty(context->project_root) &&
+			   answer_scope_project_howto(t->objective, sp_path_basename(context->project_root)) &&
+			   !agent_notes_is_write_request(t->objective);
 
 	if (context->trajectory_learning_store && !t->replayed && !self_improvement &&
+	    !t->project_howto &&
 	    sp_streq(context->role, "main") && !sp_empty(context->project_root) &&
 	    *request && recall_learning(t, request, &learning_note) < 0)
 		return NULL;

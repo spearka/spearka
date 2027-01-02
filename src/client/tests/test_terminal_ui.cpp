@@ -112,6 +112,23 @@ static void test_liveness(void)
 	SP_EXPECT(clock->step == NULL);
 }
 
+/** @brief The last selected token may require no extra evaluated position. */
+static void test_session_measurements(void)
+{
+	sp_val *m = spv_dict_of("prefill_tokens", spv_int(26289),
+				"cached_prompt_tokens", spv_int(2944),
+				"generated_tokens", spv_int(475),
+				"generation_ms", spv_float(20238.6), NULL);
+
+	SP_EXPECT_STR(Spinner::progress_text(0, NULL), "");
+	SP_EXPECT_STR(Spinner::progress_text(26763, NULL), " · 27k positions (input + decode)");
+	SP_EXPECT_STR(Spinner::progress_text(26763, m),
+		      " · prefill 26289 · cached 2944 · generated 475 (23.5 tok/s)");
+	spv_set(m, "generation_ms", spv_float(0));
+	SP_EXPECT_STR(Spinner::progress_text(26763, m),
+		      " · prefill 26289 · cached 2944 · generated 475");
+}
+
 /**
  * @brief The progress label of a phase that walks a known count.
  */
@@ -164,6 +181,7 @@ int main(void)
 	sp_init();
 	SP_RUN(test_render);
 	SP_RUN(test_liveness);
+	SP_RUN(test_session_measurements);
 	SP_RUN(test_progress);
 	SP_RUN(test_web_sources);
 

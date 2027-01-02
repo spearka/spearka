@@ -1356,7 +1356,7 @@ static int legacy_loop(struct legacy_turn *t)
 	int64_t last_clause_redirect = -AGENT_RUNTIME_WRITE_REDIRECT_SPACING;
 	int64_t round_limit, round_index;
 	bool scope_final = false, nudged = false, verify_reprompts = false;
-	bool wrap_up_warned = false, landed = false;
+	bool wrap_up_warned = false, landed = false, report_retried = false;
 	Set *order_remaining = NULL;
 	Strv *only_tools = NULL;
 	Map *seen_results = Map::create();
@@ -1590,6 +1590,23 @@ static int legacy_loop(struct legacy_turn *t)
 			CompletionEvaluation *verification_state;
 			Strv *carried;
 			bool native_mutation = false, unanswered;
+
+			if (agent_finalization_is_no_conclusion_note(text)) {
+				if (force_final || report_retried) {
+					t->reason = RUNTIME_TERMINAL_REASON_STALLED;
+					t->response = AGENT_NOTE_REJECTED;
+					break;
+				}
+
+				report_retried = true;
+				if (apply(context, STATE_EVENT_TYPE_RETRY_RECORDED,
+					  spv_dict_of("reason", spv_str("unverified_tool_report"),
+						      NULL)) ||
+				    echo(context, AGENT_NOTE_OMITTED) || say(context, AGENT_NOTE_RETRY))
+					return -1;
+
+				continue;
+			}
 
 			/*
 			 * A turn that only narrates what it is about to do has not

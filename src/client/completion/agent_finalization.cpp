@@ -26,6 +26,26 @@
 #include <client/task/work_order.h>
 #include <client/task/work_phase.h>
 
+#include <string.h>
+
+static const char note_start[] = "I stopped after ";
+static const char note_body[] =
+	" tool call(s) without reaching a conclusion. What was observed:\n\n";
+static const char note_end[] = "\n\nTell me which part to dig into, or narrow the request.";
+
+/** @brief Recognize the complete harness fallback, leaving quotes in prose alone. */
+bool agent_finalization_is_no_conclusion_note(const char *text)
+{
+	if (!text || !sp_startswith(text, note_start))
+		return false;
+
+	const char *count = text + sizeof(note_start) - 1;
+	size_t digits = strspn(count, "0123456789");
+
+	return digits && sp_startswith(count + digits, note_body) &&
+	       sp_endswith(count + digits + sizeof(note_body) - 1, note_end);
+}
+
 /**
  * @brief Words what a turn that did work and said nothing hands back.
  *
@@ -41,10 +61,8 @@ char *agent_finalization_no_conclusion_note(const Strv *tool_log)
 	size_t n = tool_log ? tool_log->len : 0;
 	Strv *tail = Strv::slice(tool_log ? tool_log : Strv::create(), -3, SP_END);
 
-	return sp_cat("I stopped after ", sp_int_str((int64_t)n), " tool call(s) without "
-		      "reaching a conclusion. What was observed:\n\n",
-		      sp_cpslice(sp_join("\n\n", tail), 0, 1500),
-		      "\n\nTell me which part to dig into, or narrow the request.", NULL);
+	return sp_cat(note_start, sp_int_str((int64_t)n), note_body,
+		      sp_cpslice(sp_join("\n\n", tail), 0, 1500), note_end, NULL);
 }
 
 /**

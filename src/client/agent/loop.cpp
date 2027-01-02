@@ -13,6 +13,7 @@
 #include <client/agent/hermes/tool_guardrails.h>
 #include <client/agent/host.h>
 #include <client/agent/tools.h>
+#include <client/completion/agent_finalization.h>
 #include <client/models/model_inference.h>
 
 /**
@@ -313,6 +314,8 @@ static CoreResult *summarize(struct run *run, const char *stop)
 		return NULL;
 
 	final = sp_strip(think_strip_think_blocks(turn->text ? turn->text : ""));
+	if (agent_finalization_is_no_conclusion_note(final))
+		return finish(run, stop, AGENT_NOTE_REJECTED, NULL);
 	spv_append(run->messages, assistant(final, NULL));
 
 	return finish(run, stop, final, NULL);
@@ -419,6 +422,26 @@ static int run_calls(struct run *run, ToolCallGuardrailController *guard, sp_val
 	return 0;
 }
 
+/** @brief Count distinct files actually read, excluding failed and denied lookups. */
+static bool has_source_examples(const CoreResult *result)
+{
+	Set *files = Set::create();
+
+	for (size_t i = 0; i < result->records->len; i++) {
+		ToolRecord *record = static_cast<ToolRecord*>(result->records->items[i]);
+
+		if (!record->ok || record->refused || !sp_streq(record->name, "read_file"))
+			continue;
+
+		const char *path = spv_get_str(record->arguments, "path");
+
+		if (!sp_empty(path))
+			Set::add(files, path);
+	}
+
+	return Set::len(files) >= 3;
+}
+
 /**
  * @brief Runs one user turn to its answer.
  *
@@ -434,7 +457,10 @@ static int run_calls(struct run *run, ToolCallGuardrailController *guard, sp_val
 CoreResult *loop_run(const struct loop_run_opts *opts)
 {
 	int64_t length = 0, truncated_call = 0, dropped = 0, invalid_count = 0, continued = 0;
-	bool empty_nudged = false, after_tools = false;
+	bool empty_nudged = false, after_tools = false, report_retried = false;
+	bool synthesis = false, text_only = false, drop_schema = false;
+	int64_t research_rounds = 0;
+	const char *partial = "", *previous_reads = NULL;
 	ToolCallGuardrailController *guard;
 	Strv *names = Strv::create();
 	struct run run;
@@ -512,7 +538,8 @@ CoreResult *loop_run(const struct loop_run_opts *opts)
 		sent = wire(run.messages);
 		if (!sent)
 			return NULL;
-		turn = opts->model(opts->model_ctx, sent, opts->tool_definitions, run.max_tokens);
+		turn = opts->model(opts->model_ctx, sent, drop_schema ? spv_list() : opts->tool_definitions,
+				   run.max_tokens);
 		if (!turn)
 			return NULL;
 
@@ -528,6 +555,29 @@ CoreResult *loop_run(const struct loop_run_opts *opts)
 		if (!calls)
 			calls = spv_list();
 
+		/*
+		 * Keep the serialized schema for prefix reuse. Close dispatch here.
+		 * Drop the schema once only if the model still attempts an action.
+		 */
+		if (text_only && spv_len(calls)) {
+			if (drop_schema || run.result->iterations >= opts->max_iterations)
+				return finish(&run, "halted", "The model did not return a written explanation.", NULL);
+
+			drop_schema = true;
+			continue;
+		}
+
+		/* Only the harness may summarize its tool records in this format. */
+		if (!spv_len(calls) && agent_finalization_is_no_conclusion_note(content)) {
+			if (report_retried || run.result->iterations >= opts->max_iterations)
+				return finish(&run, "halted", AGENT_NOTE_REJECTED, NULL);
+
+			report_retried = true;
+			spv_append(run.messages, assistant(AGENT_NOTE_OMITTED, NULL));
+			user(run.messages, AGENT_NOTE_RETRY);
+			continue;
+		}
+
 		if (sp_streq(turn->finish_reason, "length")) {
 			if (spv_len(calls)) {
 				truncated_call++;
@@ -540,6 +590,8 @@ CoreResult *loop_run(const struct loop_run_opts *opts)
 			}
 
 			if (length < LOOP_LENGTH_CONTINUATIONS) {
+				if (opts->project_howto)
+					partial = sp_cat(partial, sp_or(turn->text, ""), NULL);
 				length++;
 				spv_append(run.messages, assistant(content, NULL));
 				user(run.messages, LOOP_CONSTANTS_LENGTH_CONTINUATION_OUTPUT_LIMIT);
@@ -557,7 +609,9 @@ CoreResult *loop_run(const struct loop_run_opts *opts)
 		}
 
 		if (spv_len(calls)) {
+			partial = "";
 			Set *seen = Set::create();
+			Strv *reads = Strv::create();
 			sp_val *invalid = spv_dict();
 			sp_val *unique = spv_list();
 
@@ -612,11 +666,32 @@ CoreResult *loop_run(const struct loop_run_opts *opts)
 				if (!args)
 					return NULL;
 				key = sp_cat(sp_repr(spv_get_str(call, "name")), ",", args, NULL);
-				if (Set::add(seen, key))
+				if (Set::add(seen, key)) {
 					spv_append(unique, call);
+					const char *name = spv_get_str(call, "name");
+
+					if (opts->project_howto && (sp_streq(name, "read_file") ||
+					    sp_streq(name, "search_files")))
+						reads->push(key);
+				}
 			}
 
 			calls = unique;
+			if (opts->project_howto) {
+				const char *current = reads->len == spv_len(calls) ?
+							      sp_join("\n", reads) : NULL;
+
+				if (current && previous_reads && sp_streq(current, previous_reads)) {
+					text_only = true;
+					spv_append(run.messages, assistant(AGENT_NOTE_OMITTED, NULL));
+					user(run.messages,
+					     "That lookup batch was already attempted. Answer the original "
+					     "question now from the evidence above. State any gaps.");
+					continue;
+				}
+
+				previous_reads = current;
+			}
 			spv_append(run.messages, assistant(content, calls));
 
 			if (run_calls(&run, guard, state, names, calls, &halt) < 0)
@@ -639,6 +714,37 @@ CoreResult *loop_run(const struct loop_run_opts *opts)
 					      NULL);
 			}
 
+			/* Prefer a documented usage example to guessed commands or disabled code. */
+			if (opts->project_howto && ++research_rounds >= 3 &&
+			    has_source_examples(run.result)) {
+				if (research_rounds == 3) {
+					user(run.messages,
+					     "Before answering, make one focused check of the usage "
+					     "guide for this example (look under doc/source/ or docs/), "
+					     "and the deployment rule if needed. Verify the exact command "
+					     "syntax. Do not switch examples.");
+				} else {
+					text_only = synthesis;
+					synthesis = true;
+					if (text_only)
+						user(run.messages,
+						     "Research is complete. No more tools can run. Answer "
+						     "now in a concise checklist. Include one example, exact "
+						     "source paths, how to rebuild every changed layer per "
+						     "the project rules, deployment and one verification "
+						     "using the documented commands. Omit tangents, guesses "
+						     "and unrelated configuration. Stay under 175 words.");
+					else
+						user(run.messages,
+						     "Write the final procedure now in under 165 words. Give "
+						     "concrete implementation paths, build integration and one "
+						     "documented usage check. Quote only commands actually "
+						     "shown in the project's usage guide or active command "
+						     "table. Exclude disabled code. State gaps briefly. Do not "
+						     "perform more searches.");
+				}
+			}
+
 			continue;
 		}
 
@@ -658,6 +764,9 @@ CoreResult *loop_run(const struct loop_run_opts *opts)
 		}
 
 		spv_append(run.messages, assistant(content, NULL));
+		if (*partial)
+			content = sp_strip(think_strip_think_blocks(
+				sp_cat(partial, sp_or(turn->text, ""), NULL)));
 
 		return finish(&run, "completed", content, NULL);
 	}

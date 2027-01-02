@@ -161,7 +161,17 @@ Strv *request_intent_sentences(const char *text)
 
 static bool advisory_sentence(const char *sentence)
 {
-	return ADVISORY_OPENER->search(sentence) != NULL;
+	/* A verb inside "describe how to create ..." describes the topic. */
+	const Re *howto = Re::compile(
+		"^\\W*(?:please\\s+)?(?:(?:(?:describe|explain|show me)\\s+)?how\\s+"
+		"(?:to|do I|can I|should I)\\b|(?:explique|d[ée]cris)(?:-moi)?\\s+comment\\b)",
+		SP_RE_I);
+	const Re *action = Re::compile(
+		"\\b(?:and then|then|puis|and (?:also |please )?(?:do|apply|implement|make) "
+		"(?:it|this|that|the change))\\b", SP_RE_I);
+
+	return ADVISORY_OPENER->search(sentence) ||
+	       (howto->search(sentence) && !action->search(sentence));
 }
 
 /**

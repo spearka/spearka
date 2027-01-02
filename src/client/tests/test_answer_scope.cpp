@@ -114,6 +114,19 @@ static void test_conversation(void)
 		      NULL);
 }
 
+/** @brief Keep related questions and similarly named repositories in context. */
+static void test_project_question(void)
+{
+	SP_EXPECT(answer_scope_project_howto("Describe how to create a driver in demo-ng", "demo-ng"));
+	SP_EXPECT(answer_scope_project_howto("Comment créer un module dans Demo.NG ?", "demo.ng"));
+	SP_EXPECT(!answer_scope_project_howto("Describe how to do it in demo-ng", "demo-ng"));
+	SP_EXPECT(!answer_scope_project_howto("Explain how to use the same code in demo-ng", "demo-ng"));
+	SP_EXPECT(!answer_scope_project_howto("Explain how to debug demo-ng-alt", "demo-ng"));
+	SP_EXPECT(!answer_scope_project_howto("How to test demoXng?", "demo.ng"));
+	SP_EXPECT(!answer_scope_project_howto("Add a driver in demo-ng", "demo-ng"));
+	SP_EXPECT(!answer_scope_project_howto("Explain how to build a module", ""));
+}
+
 /**
  * @brief Runs every test of this file.
  *
@@ -123,6 +136,7 @@ static void test_conversation(void)
 int main(void)
 {
 	sp_init();
+	SP_RUN(test_project_question);
 	SP_RUN(test_of);
 	SP_RUN(test_carried);
 	SP_RUN(test_conversation);

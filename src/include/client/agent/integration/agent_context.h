@@ -170,6 +170,7 @@ struct runtime_observer_activity {
 	agent_context_tick_fn tick;	/**< NULL when the observer counts no tokens. */
 	void *tick_ctx;
 	void *state;			/**< The observer's own, e.g. its spinner. */
+	const sp_val *metrics;		/**< Live model measurements at completion, when available. */
 };
 
 /**

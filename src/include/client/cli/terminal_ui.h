@@ -319,7 +319,10 @@ public:
 	 *
 	 */
 
-	void exit();
+	void exit(const sp_val *metrics = NULL);
+
+	/** @brief Format completed SNR measurements or mixed live progress. */
+	static const char *progress_text(int64_t positions, const sp_val *metrics);
 };
 
 /**
