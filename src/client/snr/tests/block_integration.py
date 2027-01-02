@@ -836,7 +836,7 @@ class Checker:
 
 		status, errors, requests = self.run_client(
 			options=[*self.block.options, "--worker-backend", "gpu"])
-		self.check_refused("unknown backend", status, errors, "cpu or cuda")
+		self.check_refused("unknown backend", status, errors, "cpu, cuda or auto")
 		require(not requests, "unknown backend: a request was sent")
 
 		status, errors, requests = self.run_client(
