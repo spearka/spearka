@@ -659,7 +659,7 @@ int KnowledgeBench::latency_bench(void)
  * @return 0 on success, 2 on a usage error, 1 when the bench fails.
  */
 
-int KnowledgeBench::main(int argc, char **argv)
+int KnowledgeBench::run(int argc, char **argv)
 {
 	Args *parser = Args::create(SP_TEMP(struct sp_args_parser_opt, {
 		.description = "Benchmarks for workspace knowledge exposure." }));

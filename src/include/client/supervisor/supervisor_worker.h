@@ -36,7 +36,7 @@ public:
 	 *         session did not become idle; 2 on a usage error.
 	 */
 
-	static int main(int argc, char **argv);
+	static int run(int argc, char **argv);
 };
 
 #endif

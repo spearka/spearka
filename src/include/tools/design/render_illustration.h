@@ -162,7 +162,7 @@ public:
 	 *         be read, 2 on a command-line mistake.
 	 */
 
-	static int main(int argc, char **argv);
+	static int run(int argc, char **argv);
 };
 
 #endif

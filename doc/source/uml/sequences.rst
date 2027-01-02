@@ -204,7 +204,7 @@ for a curated corpus) in the same process, with the arguments of
 ``src/client/retrieval/index_dir.cpp`` writes into a ``<name>__building``
 collection and commits it only at the end (:ref:`uml_state_vector_collection`).
 When a remote target is configured, ``embedding_embed_remote()`` sends the
-chunks over ssh to ``EmbedWorker::main()``
+chunks over ssh to ``EmbedWorker::run()``
 (``src/client/cli/embed_worker.cpp``)
 in slices of ``SPEARKA_EMBED_REMOTE_BATCH``. Only an ssh failure (exit 255,
 ``SSH_FAILED``) is retried, at most ``REMOTE_ATTEMPTS`` times with a

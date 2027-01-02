@@ -35,7 +35,7 @@ public:
 	 * @return 0, or 1 when the page cannot be written or the browser fails.
 	 */
 
-	static int main(int argc, char **argv);
+	static int run(int argc, char **argv);
 };
 
 #endif

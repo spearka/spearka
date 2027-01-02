@@ -445,7 +445,7 @@ char *RenderIllustration::render(const sp_val *spec)
  *         be read, 2 on a command-line mistake.
  */
 
-int RenderIllustration::main(int argc, char **argv)
+int RenderIllustration::run(int argc, char **argv)
 {
 	Args *ap = Args::create(NULL);
 	const char *root = sp_path_join(sp_app_root(), "doc", "design", NULL);

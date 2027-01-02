@@ -69,7 +69,7 @@ const char *IdentityProof::html(void)
  * @return 0, or 1 when the page cannot be written or the browser fails.
  */
 
-int IdentityProof::main(int argc, char **argv)
+int IdentityProof::run(int argc, char **argv)
 {
 	const char *here = sp_path_join(sp_app_root(), "doc", "design", "logo", NULL);
 	const char *img = sp_path_join(sp_app_root(), "doc", "source", "img", NULL);

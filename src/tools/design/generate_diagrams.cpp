@@ -842,7 +842,7 @@ static int parse_check(const char *content)
  *         a command-line mistake.
  */
 
-int GenerateDiagrams::main(int argc, char **argv)
+int GenerateDiagrams::run(int argc, char **argv)
 {
 	Args *ap = Args::create(NULL);
 	const char *root = sp_path_join(sp_app_root(), "doc", "design", NULL);

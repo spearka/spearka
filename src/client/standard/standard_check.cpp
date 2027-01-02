@@ -38,7 +38,7 @@ static const char *take_error_name(void)
  * @return 0.
  */
 
-int StandardCheck::main(int argc, char **argv)
+int StandardCheck::run(int argc, char **argv)
 {
 	StandardOperator *operator_;
 	StandardStoreRevision *only, *entry;

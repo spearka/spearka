@@ -22,7 +22,7 @@
 
 class EmbedWorker;
 
-/** @brief Name of the executable whose entry point is EmbedWorker::main(). */
+/** @brief Name of the executable whose entry point is EmbedWorker::run(). */
 
 #define EMBED_WORKER_PROGRAM "spearka-chat corpus embed-worker"
 
@@ -44,7 +44,7 @@ public:
 	 * @return 0 on success, 1 on failure.
 	 */
 
-	static int main(int argc, char **argv);
+	static int run(int argc, char **argv);
 };
 
 #endif

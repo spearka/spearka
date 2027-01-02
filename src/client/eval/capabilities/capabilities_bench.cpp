@@ -549,7 +549,7 @@ int CapabilitiesBench::latency_bench(void)
  * @return 0 on success, 2 on a usage error, 1 when the bench fails.
  */
 
-int CapabilitiesBench::main(int argc, char **argv)
+int CapabilitiesBench::run(int argc, char **argv)
 {
 	Args *parser = Args::create(SP_TEMP(struct sp_args_parser_opt, {
 		.description = "Benchmarks for external capability exposure." }));

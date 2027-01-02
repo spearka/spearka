@@ -3957,19 +3957,19 @@ int chat_main(int argc, char **argv)
  */
 
 static const struct sp_command corpus_commands[] = {
-	{ "check", CorpusCheck::main, "which corpora resolved and which are indexed, at container start" },
-	{ "list", CorpusCommand::main, "the registered corpora", true },
-	{ "add", CorpusCommand::main, "register a corpus: add NAME PATH", true },
-	{ "rm", CorpusCommand::main, "unregister a corpus", true },
-	{ "scan", CorpusCommand::main, "register the build-system checkouts found under a directory", true },
-	{ "where", CorpusWhere::main, "the registered corpus the current directory is in" },
+	{ "check", CorpusCheck::run, "which corpora resolved and which are indexed, at container start" },
+	{ "list", CorpusCommand::run, "the registered corpora", true },
+	{ "add", CorpusCommand::run, "register a corpus: add NAME PATH", true },
+	{ "rm", CorpusCommand::run, "unregister a corpus", true },
+	{ "scan", CorpusCommand::run, "register the build-system checkouts found under a directory", true },
+	{ "where", CorpusWhere::run, "the registered corpus the current directory is in" },
 	{ "reindex", CorpusCommand::reindex, "rebuild registered corpora's indexes, as /reindex does" },
 	{ "index", index_corpus_main, "index a build-system checkout into the vector store" },
 	{ "index-dir", index_dir_main, "index any directory (ad-hoc mode)" },
-	{ "status", IndexStatus::main, "the active embedder and every collection of the index" },
-	{ "mount", MountTrees::main, "the host trees a workstation container binds" },
+	{ "status", IndexStatus::run, "the active embedder and every collection of the index" },
+	{ "mount", MountTrees::run, "the host trees a workstation container binds" },
 	{ "mcp", corpus_mcp_main, "the corpus index as an MCP server on stdio" },
-	{ "embed-worker", EmbedWorker::main, "embedding worker: texts on stdin, vectors on stdout" },
+	{ "embed-worker", EmbedWorker::run, "embedding worker: texts on stdin, vectors on stdout" },
 	{ NULL },
 };
 
@@ -3978,8 +3978,8 @@ static const struct sp_command eval_commands[] = {
 	{ "runner", runner_main, "real local-model trials and their manifest" },
 	{ "snr-turn", snr_turn_main, "one greedy turn on the SNR backend, without a template" },
 	{ "snr-chat", snr_chat_main, "text-only diagnostic of the SNR backend, without the harness" },
-	{ "capabilities", CapabilitiesBench::main, "benchmark external capability exposure" },
-	{ "knowledge", KnowledgeBench::main, "benchmark workspace knowledge exposure" },
+	{ "capabilities", CapabilitiesBench::run, "benchmark external capability exposure" },
+	{ "knowledge", KnowledgeBench::run, "benchmark workspace knowledge exposure" },
 	{ "skill-gate", skill_gate_bench_main, "labelled benchmark of the skill gate" },
 	{ "embedders", bench_embedders_main, "embedder bake-off on the retrieval question set" },
 	{ "abstention-assemble", assemble_main, "assemble the trainer records" },
@@ -4005,16 +4005,16 @@ static const struct sp_command setup_commands[] = {
 };
 
 static const struct sp_command standard_commands[] = {
-	{ "check", StandardCheck::main, "which standards the image carries, at container start" },
-	{ "review", StandardReview::main, "human review of a standard's extraction" },
-	{ "structure-review", StandardStructureReview::main, "human review of derived table geometry" },
+	{ "check", StandardCheck::run, "which standards the image carries, at container start" },
+	{ "review", StandardReview::run, "human review of a standard's extraction" },
+	{ "structure-review", StandardStructureReview::run, "human review of derived table geometry" },
 	{ NULL },
 };
 
 static const struct sp_command supervisor_commands[] = {
 	{ "local", local_supervisor_main, "the local supervisor over a bridged session" },
-	{ "worker", SupervisorWorker::main, "start a supervisor plan's worker session and wait for it" },
-	{ "archive", SupervisorArchive::main, "make room in the supervisor's state for a new plan" },
+	{ "worker", SupervisorWorker::run, "start a supervisor plan's worker session and wait for it" },
+	{ "archive", SupervisorArchive::run, "make room in the supervisor's state for a new plan" },
 	{ NULL },
 };
 

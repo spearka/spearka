@@ -147,7 +147,7 @@ public:
 	 * @return 0 on success, 2 on a usage error, 1 when the bench fails.
 	 */
 
-	static int main(int argc, char **argv);
+	static int run(int argc, char **argv);
 };
 
 #endif

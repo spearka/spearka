@@ -139,7 +139,7 @@ public:
 	 * @return 0, or 1 when a file cannot be written.
 	 */
 
-	static int main(int argc, char **argv);
+	static int run(int argc, char **argv);
 };
 
 /**

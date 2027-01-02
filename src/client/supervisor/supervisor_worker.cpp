@@ -122,7 +122,7 @@ static char *console_tail(Client *client, const char *name)
  *         session did not become idle; 2 on a usage error.
  */
 
-int SupervisorWorker::main(int argc, char **argv)
+int SupervisorWorker::run(int argc, char **argv)
 {
 	const char *name = NULL;
 	Client *client;
