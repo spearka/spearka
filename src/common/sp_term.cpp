@@ -29,6 +29,14 @@
 const struct sp_exc_type TermiosError = { "termios.error", &Exception };
 
 static sp_term_input_fn input_hook;
+static thread_local bool (*idle_ready)(void *);
+static thread_local void *idle_context;
+
+void sp_term_set_idle_hook(bool (*ready)(void *), void *ctx)
+{
+	idle_ready = ready;
+	idle_context = ctx;
+}
 
 /** An inclusive range of code points. */
 
@@ -2395,7 +2403,17 @@ static char *edit_line(const char *prompt)
 	edit_render(&le);
 
 	while (!done) {
-		int got = sp_term_read_key(STDIN_FILENO, -1, &key);
+		bool idle = idle_ready && !le.len;
+		int got = sp_term_read_key(STDIN_FILENO, idle ? 0.15 : -1, &key);
+
+		if (!got) {
+			if (idle && idle_ready(idle_context)) {
+				edit_leave(&le, NULL);
+				done = 1;
+				break;
+			}
+			continue;
+		}
 
 		if (got < 0) {
 			done = -1;

@@ -6,6 +6,7 @@
 
 #include <client/cli/event_stream.h>
 #include <client/cli/tool_routing.h>
+#include <client/cli/peer_supervision.h>
 
 #include <common/sp_fs.h>
 
@@ -289,6 +290,9 @@ static const char *port_authorize(void *ctx, const char *name, sp_val *arguments
 	sp_val *keys;
 	bool mutating = sp_streq(name, "patch") || sp_streq(name, "write_file") ||
 			sp_streq(name, "delete_file");
+
+	if (PeerSupervision::active_turn)
+		PeerSupervision::active_turn->send('T', name);
 
 	if (!quiet_tool(name))
 		terminal_ui_tool_step(core_label(name), core_summary(name, arguments),
@@ -779,6 +783,10 @@ static void port_record(void *ctx, ToolRecord *item)
 	const char *code = "";
 	sp_val *effect;
 	sp_val *keys;
+
+	if (PeerSupervision::active_turn)
+		PeerSupervision::active_turn->send('D', std::string(item->name) +
+			(item->refused ? " · refused" : item->ok ? " · ok" : " · failed"));
 
 	if (item->exit_code && !spv_eq(item->exit_code, spv_int(0)))
 		code = sp_fmt(" (exit %s)", spv_to_str(item->exit_code));

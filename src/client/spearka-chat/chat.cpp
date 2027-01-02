@@ -8,6 +8,8 @@
  */
 
 #include <client/spearka-chat/chat.h>
+#include <client/spearka-chat/live_supervision.h>
+#include <common/sp_hash.h>
 
 #include <math.h>
 
@@ -2455,7 +2457,8 @@ static Vec *benchmark_prelude(int64_t turns)
  * @return 0, or -1 with a pending error.
  */
 
-static int model_turn(struct session *s, const char *user_input, sp_val *turn_budget)
+static int model_turn(struct session *s, const char *user_input, sp_val *turn_budget,
+		      LiveSupervision *live)
 {
 	struct turn *turn = SP_NEW(struct turn);
 	const char *project = sp_or(session_workspace_project(), "");
@@ -3117,6 +3120,7 @@ static int model_turn(struct session *s, const char *user_input, sp_val *turn_bu
 
 	/* One record per first-level submission, under the number it was read with. */
 
+	live->finish(task_result);
 	record_terminal_reason(s->turn_index, task_result->terminal_reason, &s->recorded_reason);
 
 	if (task_result->status == TASK_STATUS_INTERRUPTED) {
@@ -3469,8 +3473,26 @@ static int open_session(struct session *s)
 
 	s->lock = ConversationLock::create();
 
-	if (!session_history_fresh_session() &&
-	    s->lock->acquire(session_workspace_history_file()) < 0) {
+	int locked = session_history_fresh_session() ? 0 :
+		     s->lock->acquire(session_workspace_history_file());
+
+	/* Concurrent terminals on one tree must never overwrite each other's history. */
+	if (locked < 0 && sp_err_is(&ConversationError) && !session_workspace_conversation() &&
+	    operator_input_local_operator_terminal() && !event_stream_on() &&
+	    !*sp_env_get(SESSION_REPLAY_REPLAY_ENV, "") && !*sp_env_get(SESSION_REPLAY_RECORD_ENV, "")) {
+		sp_err_clear();
+		const char *name = sp_fmt("live-%s", sp_token_hex(8));
+		const char *path = conversation_sessions_history_file(
+			session_workspace_default_history_file(), name);
+		if (!path || s->lock->acquire(path) < 0)
+			return -1;
+		session_workspace_set_conversation(name);
+		session_workspace_set_history_file(path);
+		sp_print("Default conversation in use · separate history %s", name);
+		locked = 0;
+	}
+
+	if (locked < 0) {
 		if (!sp_err_is(&ConversationError))
 			return -1;
 
@@ -3770,7 +3792,14 @@ static int chat_loop(struct session *s)
 {
 	StatusLine *status = terminal_ui_status();
 	int gate = -1;
+	LiveSupervision live;
+	bool interactive = s->local_shell && !event_stream_on() &&
+			   !*sp_env_get(SESSION_REPLAY_REPLAY_ENV, "") &&
+			   !*sp_env_get(SESSION_REPLAY_RECORD_ENV, "");
+	bool registered = interactive && live.channel.open(chat_settings_state_dir());
 
+	if (registered)
+		sp_print("  Live session · %s", live.channel.id().c_str());
 	session_event(s, true);
 
 	for (;;) {
@@ -3782,7 +3811,12 @@ static int chat_loop(struct session *s)
 		status->end_turn();
 		sp_maintenance::turn_gate_release(gate);
 		event_stream_state(false);
+		if (registered)
+			sp_term_set_idle_hook([](void *p) {
+				return static_cast<PeerSupervision *>(p)->pending();
+			}, &live.channel);
 		line = next_line(s);
+		sp_term_set_idle_hook(nullptr, nullptr);
 
 		if (!line) {
 			if (sp_err_is(&KeyboardInterrupt)) {
@@ -3801,7 +3835,13 @@ static int chat_loop(struct session *s)
 			return -1;
 		}
 
-		if (!line[0])
+		if (!line[0]) {
+			if (registered && live.channel.pending() && turn_admitted(&gate))
+				live.dispatch(s->backend);
+			continue;
+		}
+
+		if (interactive && live.handle(line))
 			continue;
 
 		/* Numbered before the command branches, the way the bridge counts. */
@@ -3865,7 +3905,11 @@ static int chat_loop(struct session *s)
 
 		/* An interrupt before the runtime starts ends the turn, not the session. */
 
-		if (model_turn(s, user_input, turn_budget) < 0) {
+		if (user_input[0] != '/' && line[0] != '/')
+			live.begin(user_input);
+		int outcome = model_turn(s, user_input, turn_budget, &live);
+		live.finish(nullptr);
+		if (outcome < 0) {
 			if (!sp_err_is(&KeyboardInterrupt))
 				return -1;
 

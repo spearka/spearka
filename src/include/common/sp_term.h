@@ -360,6 +360,9 @@ public:
 
 int sp_term_read_key(int fd, double timeout, TermKey *key);
 
+/** Let the top-level chat yield an empty, untouched line for a local event. */
+void sp_term_set_idle_hook(bool (*ready)(void *), void *ctx);
+
 /**
  * @brief Takes the lock that serialises terminal output between threads.
  *

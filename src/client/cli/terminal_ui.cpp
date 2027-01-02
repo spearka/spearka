@@ -8,6 +8,7 @@
  */
 
 #include <client/cli/terminal_ui.h>
+#include <client/cli/peer_supervision.h>
 
 #include <errno.h>
 #include <fcntl.h>
@@ -927,6 +928,8 @@ void Spinner::exit(const sp_val *metrics)
 
 	elapsed = fmt_elapsed(status_global.elapsed(this->state->t0));
 	tokens = progress_text(this->tokens, metrics);
+	if (PeerSupervision::active_turn && metrics && spv_has(metrics, "generated_tokens"))
+		PeerSupervision::active_turn->send('M', std::string(elapsed) + tokens);
 
 	/* Left standing, static: the last thing the harness did holds the line. */
 
