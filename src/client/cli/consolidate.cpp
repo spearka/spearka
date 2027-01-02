@@ -165,7 +165,7 @@ static void print_totals(const sp_val *counts)
  *         2 on a usage error.
  */
 
-int Consolidate::main(int argc, char **argv)
+int Consolidate::run(int argc, char **argv)
 {
 	Args *parser = make_parser();
 	Strv *sources, *workspaces = Strv::create(), *names;

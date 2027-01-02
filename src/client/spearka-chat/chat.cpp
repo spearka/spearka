@@ -4000,7 +4000,7 @@ static const struct sp_command eval_commands[] = {
 static const struct sp_command setup_commands[] = {
 	{ "machine-config", machine_config_main, "write local.conf in the configuration directory" },
 	{ "bake-state", bake_state_main, "write a user's state into an image" },
-	{ "consolidate", Consolidate::main, "merge users' workspace knowledge into the common store" },
+	{ "consolidate", Consolidate::run, "merge users' workspace knowledge into the common store" },
 	{ NULL },
 };
 
