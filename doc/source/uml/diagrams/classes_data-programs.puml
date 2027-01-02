@@ -26,7 +26,7 @@ package "spearka-chat corpus (cli)" {
 
 package "spearka-chat setup (cli)" {
   class Consolidate {
-    +{static} main(int, char**) : int
+    +{static} run(int, char**) : int
   }
 }
 

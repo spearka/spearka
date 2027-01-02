@@ -312,7 +312,7 @@ Publishing a project's knowledge
 *spearka-knowledge-publish merging a user's knowledge into spearka-private/client/knowledge/rag/knowledge.sqlite3*
 
 ``scripts/spearka-knowledge-publish`` needs only docker: it runs the image's own
-``spearka-chat setup consolidate`` (``Consolidate::main()`` in
+``spearka-chat setup consolidate`` (``Consolidate::run()`` in
 ``src/client/cli/consolidate.cpp``) with the user's state mounted read-only
 and ``spearka-private/client/knowledge/rag`` read-write. Without ``--apply`` the common store is an
 in-memory copy, so the run only reports. ``workspace_knowledge_consolidate()``
