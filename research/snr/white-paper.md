@@ -1,5 +1,9 @@
 # SNR — Stateful Distributed Neural Inference for Embedded Software Engineering
 
+> Background notes. The current [manuscript](SNR-white-paper.tex) and
+> [replay protocol](replay-protocol.md) report the batch-width experiment.
+
+
 **REDS Institute (HEIG-VD) — working draft, 2 January 2027**
 
 Publication status: not approved for external dissemination. Maintainers and

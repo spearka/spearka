@@ -1,8 +1,19 @@
 # SNR research programme
 
-Working material for an empirical systems paper on SPEARKA/SNR.
-Status: preliminary research notes, not a submission. No new experimental
-measurements are claimed here.
+The [four-page research manuscript](SNR-white-paper.tex) is the current
+internal white paper. Its central experiment varies batch width while one
+session restores a checkpoint and peers keep advancing. It contrasts replay
+against a session's own continuation with replay against serial execution.
+The [protocol](replay-protocol.md) explains the figures, resources and limits.
+The older outlines and notes document the broader research programme.
+
+Build the paper from this directory.
+
+```sh
+mkdir -p ../../build/snr-article
+latexmk -pdf -halt-on-error -outdir=../../build/snr-article SNR-white-paper.tex
+python3 summarize_replay.py
+```
 
 ## Research question
 

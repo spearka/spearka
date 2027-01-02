@@ -1,0 +1,212 @@
+{
+  "binary_sha256": "a87adafb91bb1477a23d28fc1cedc168696a3782033eae0627e261698848f97d",
+  "trials": [
+    {
+      "target": 0,
+      "prefix_width": 1,
+      "compared": 35,
+      "exact": 15,
+      "replay": [
+        {
+          "width": 1,
+          "same_as_first": 4,
+          "same_as_fifo": 4
+        },
+        {
+          "width": 2,
+          "same_as_first": 0,
+          "same_as_fifo": 0
+        },
+        {
+          "width": 3,
+          "same_as_first": 0,
+          "same_as_fifo": 0
+        }
+      ]
+    },
+    {
+      "target": 0,
+      "prefix_width": 2,
+      "compared": 43,
+      "exact": 3,
+      "replay": [
+        {
+          "width": 1,
+          "same_as_first": 0,
+          "same_as_fifo": 0
+        },
+        {
+          "width": 2,
+          "same_as_first": 4,
+          "same_as_fifo": 0
+        },
+        {
+          "width": 3,
+          "same_as_first": 4,
+          "same_as_fifo": 0
+        }
+      ]
+    },
+    {
+      "target": 0,
+      "prefix_width": 3,
+      "compared": 51,
+      "exact": 3,
+      "replay": [
+        {
+          "width": 1,
+          "same_as_first": 0,
+          "same_as_fifo": 0
+        },
+        {
+          "width": 2,
+          "same_as_first": 4,
+          "same_as_fifo": 0
+        },
+        {
+          "width": 3,
+          "same_as_first": 4,
+          "same_as_fifo": 0
+        }
+      ]
+    },
+    {
+      "target": 1,
+      "prefix_width": 1,
+      "compared": 35,
+      "exact": 15,
+      "replay": [
+        {
+          "width": 1,
+          "same_as_first": 4,
+          "same_as_fifo": 4
+        },
+        {
+          "width": 2,
+          "same_as_first": 0,
+          "same_as_fifo": 0
+        },
+        {
+          "width": 3,
+          "same_as_first": 0,
+          "same_as_fifo": 0
+        }
+      ]
+    },
+    {
+      "target": 1,
+      "prefix_width": 2,
+      "compared": 43,
+      "exact": 3,
+      "replay": [
+        {
+          "width": 1,
+          "same_as_first": 0,
+          "same_as_fifo": 0
+        },
+        {
+          "width": 2,
+          "same_as_first": 4,
+          "same_as_fifo": 0
+        },
+        {
+          "width": 3,
+          "same_as_first": 4,
+          "same_as_fifo": 0
+        }
+      ]
+    },
+    {
+      "target": 1,
+      "prefix_width": 3,
+      "compared": 51,
+      "exact": 3,
+      "replay": [
+        {
+          "width": 1,
+          "same_as_first": 0,
+          "same_as_fifo": 0
+        },
+        {
+          "width": 2,
+          "same_as_first": 4,
+          "same_as_fifo": 0
+        },
+        {
+          "width": 3,
+          "same_as_first": 4,
+          "same_as_fifo": 0
+        }
+      ]
+    },
+    {
+      "target": 2,
+      "prefix_width": 1,
+      "compared": 35,
+      "exact": 15,
+      "replay": [
+        {
+          "width": 1,
+          "same_as_first": 4,
+          "same_as_fifo": 4
+        },
+        {
+          "width": 2,
+          "same_as_first": 0,
+          "same_as_fifo": 0
+        },
+        {
+          "width": 3,
+          "same_as_first": 0,
+          "same_as_fifo": 0
+        }
+      ]
+    },
+    {
+      "target": 2,
+      "prefix_width": 2,
+      "compared": 43,
+      "exact": 3,
+      "replay": [
+        {
+          "width": 1,
+          "same_as_first": 0,
+          "same_as_fifo": 0
+        },
+        {
+          "width": 2,
+          "same_as_first": 4,
+          "same_as_fifo": 0
+        },
+        {
+          "width": 3,
+          "same_as_first": 4,
+          "same_as_fifo": 0
+        }
+      ]
+    },
+    {
+      "target": 2,
+      "prefix_width": 3,
+      "compared": 51,
+      "exact": 3,
+      "replay": [
+        {
+          "width": 1,
+          "same_as_first": 0,
+          "same_as_fifo": 0
+        },
+        {
+          "width": 2,
+          "same_as_first": 4,
+          "same_as_fifo": 0
+        },
+        {
+          "width": 3,
+          "same_as_first": 4,
+          "same_as_fifo": 0
+        }
+      ]
+    }
+  ]
+}

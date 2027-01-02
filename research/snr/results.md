@@ -28,7 +28,7 @@ admission, shared immutable weights, per-session mutable state. A new
 scheduler must be compared against identical model, local/remote split,
 sampling, prefill size, hardware and workloads. Existing qualified logs are
 the historical baseline; repeat only the minimum paired workload necessary
-for this new comparison. No batching results yet.
+for this new comparison. The subsequent pilots are reported below.
 
 ## Continuous batching — initial experiments, 2027-01-02
 
@@ -110,3 +110,13 @@ Evidence: local `build/qualification-20270102-batching/v3-real-*`;
 server `snr-batching-v3-qualification`, `worker-batched.log`,
 `worker-real-batched.log`, `worker-real-opportunistic.log`, JSON and binary
 synthetic outputs. The production daemon was not replaced or stopped.
+
+
+## Replay across batch widths
+
+The [width-switch experiment](replay-protocol.md) exercises nine controlled
+original/replay width pairs per target stream. Both variants passed all 36
+same-width continuation checks. V1 reproduced 60 of 108 target rows relative
+to the original continuation and 12 relative to serial FIFO. V3 reproduced
+108 of 108 by both criteria. Each cell groups dependent rows. These are
+server-side synthetic checks, separate from the timing pilots above.

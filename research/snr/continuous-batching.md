@@ -1,5 +1,9 @@
 # Session-aware continuous batching — proposed design
 
+> Background notes. The current [manuscript](SNR-white-paper.tex) and
+> [replay protocol](replay-protocol.md) report the batch-width experiment.
+
+
 ## Reference (5b0ff326)
 
 One resident shared-weight worker services connections through a FIFO

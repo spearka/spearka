@@ -1,5 +1,9 @@
 # SNR: Stateful Distributed Neural Inference for Agentic LLMs on Heterogeneous Computing Architectures
 
+> Background notes. The current [manuscript](SNR-white-paper.tex) and
+> [replay protocol](replay-protocol.md) report the batch-width experiment.
+
+
 **Working title — not for submission.** Author list TBD.
 
 ## Draft abstract

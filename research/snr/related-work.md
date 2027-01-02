@@ -1,5 +1,9 @@
 # Related work — initial review
 
+> Background notes. The current [manuscript](SNR-white-paper.tex) and
+> [replay protocol](replay-protocol.md) report the batch-width experiment.
+
+
 The review is preliminary, not a claim of exhaustive novelty.
 
 | Work | Relevance and required differentiation |

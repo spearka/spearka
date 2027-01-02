@@ -1,0 +1,205 @@
+\documentclass[10pt,a4paper]{article}
+\usepackage[T1]{fontenc}
+\usepackage{lmodern,geometry,fancyhdr,xcolor,graphicx,tikz,booktabs,multicol}
+\usepackage[numbers,sort&compress]{natbib}
+\geometry{left=20mm,right=20mm,top=23mm,bottom=22mm,headheight=15pt}
+\definecolor{ink}{HTML}{142F44}
+\definecolor{teal}{HTML}{00766F}
+\definecolor{rust}{HTML}{9F4326}
+\definecolor{muted}{HTML}{506671}
+\color{ink}
+\setlength{\columnsep}{7mm}
+\setlength{\parindent}{0pt}
+\setlength{\parskip}{4.7pt}
+\setlength{\bibsep}{3.5pt}
+\setlength{\emergencystretch}{1.5em}
+\pagestyle{fancy}\fancyhf{}
+\fancyhead[L]{\sffamily\small\bfseries\color{teal}SPEARKA \hspace{4pt}/\hspace{4pt} SYSTEMS RESEARCH}
+\fancyhead[R]{\sffamily\small REDS Institute \enspace$\cdot$\enspace HEIG-VD}
+\fancyfoot[L]{\sffamily\footnotesize\color{muted}Research draft \enspace/\enspace 2 January 2027 \enspace/\enspace Internal review}
+\fancyfoot[R]{\sffamily\small SNR \enspace\thepage}
+\renewcommand{\headrulewidth}{.4pt}
+\newcommand{\sect}[2]{\par\vspace{4pt}{\large\sffamily\bfseries\color{teal}#1\hspace{6pt}#2\par}\nobreak}
+\newcommand{\sub}[1]{\par{\sffamily\bfseries #1}\enspace}
+\newcommand{\capline}[2]{\par{\small\textbf{\sffamily\color{teal}#1}\enspace #2\par}}
+\newcommand{\heading}[1]{{\LARGE\sffamily\bfseries #1\par}\vspace{3pt}}
+\begin{document}
+\fontsize{11}{13.8}\selectfont
+{\sffamily\color{teal}\bfseries TECHNICAL WHITE PAPER\hfill INFERENCE SYSTEMS}\par
+\vspace{6pt}
+{\fontsize{25}{28}\selectfont\sffamily\bfseries
+Testing Checkpoint Replay Across Batch\\Sizes in Split Mixture-of-Experts Inference\par}
+\vspace{4pt}
+{\large\sffamily SPEARKA Neural Runtime (SNR) \quad\color{muted}Experimental systems study}\par
+\vspace{6pt}
+\hrule height .65pt
+\vspace{5pt}
+\textbf{\sffamily\color{teal}Abstract}\quad
+A decoder can replay its own continuation exactly and still disagree with the serial execution of the same inputs. We test this distinction at the split boundary of a 40-block hybrid model. We save one session, advance its peers and vary the number of sessions served together before and after restoration. We compare the resulting residuals byte for byte with both the original continuation and a serial reference. A vectorized implementation passed every same-width replay check (36/36), yet matched the serial reference on only 12 of 108 replayed rows. A selective implementation preserving single-row expert operations matched both references on all 108 rows. These results identify a failure that same-width replay alone missed in this system. A separate timing pilot illustrates why a gain in synchronized server throughput may fail to reduce time to answer.
+\vspace{5pt}
+\hrule height .65pt
+\begin{multicols}{2}
+\raggedcolumns
+\sect{1}{Research question}
+An assistant pauses for a local tool call. While the tool runs, another user arrives or leaves. When inference resumes, the server may execute the next step with different companions. Which property should a replay test check?
+
+In SPEARKA, the laptop retains the text, tokenizer, input processing, first block and output head. The remote worker processes blocks 1 through 39. It sees intermediate representations. A comparison at this boundary can expose a numerical difference before the sampling decision hides or amplifies it.
+
+\sub{Contribution}
+We cross the batch width at checkpoint creation with the width at replay. We score the same rows against two references and record the grouping the worker actually performed. The resulting matrix separates a repeatable continuation from agreement with a serial execution. Reversing the direction of the transition tests whether returning to scalar execution suffices after a batched prefix.
+
+\columnbreak
+\sect{2}{Relation to prior work}
+Orca introduced iteration-level scheduling and selective batching \citep{orca2022}. Marconi examines prefix reuse for hybrid models \citep{marconi}. Flide studies exact state forking for decision inference \citep{flide}. These works motivate varying the schedule while keeping one session's inputs fixed.
+
+Deterministic serving research addresses the numerical consequences of scheduling. CoRun uses padding to control execution geometry \citep{corun}. Other approaches fix the reduction order in GPU kernels \citep{goyo}. Vosti specifies and verifies deterministic inference across scheduling and cache reuse \citep{vosti}.
+
+Our question is narrower. Given an existing split runtime and two executable worker variants, can a small test reveal schedule dependence that survives a restore? We report a counterexample and a passing implementation under a recorded workload. We make no priority claim for batching, state reuse or deterministic decoding.
+
+\sub{Scope}
+The measured object is the residual returned to the client. A match establishes equality of those bytes on that input. Internal states, arbitrary future continuations, generated programs and user-visible correctness require additional checks.
+\end{multicols}
+\newpage
+\heading{Protocol and comparison criteria}
+\begin{multicols}{2}
+\raggedcolumns
+\sect{3}{Two reference executions}
+Let $x_{i,t}$ be the fixed input row for session $i$ at step $t$. A worker executes a set of active sessions at each step. For one target, let $p$ be the original width and $q$ the replay width. We denote its original output by $y^p_{i,t}$, its restored output by $r^{p,q}_{i,t}$ and its serial reference by $s_{i,t}$. Write $\equiv$ for byte equality of the complete output row.
+
+For $i$ in three streams and $t$ in positions 5 through 8, the two scores per cell are
+\[
+ A_{pq}=\sum_{i,t}[r^{p,q}_{i,t}\equiv y^p_{i,t}],\qquad
+ B_{pq}=\sum_{i,t}[r^{p,q}_{i,t}\equiv s_{i,t}].
+\]
+Each score ranges from zero to twelve. $A$ asks whether a continuation repeats. $B$ asks whether it agrees with the serial path. When $p=1$, the two share a baseline if the first execution agrees with FIFO.
+
+\sub{Sufficient condition}
+Suppose the target's transition and output depend only on its private state and current row, with identical bitwise operations under each schedule. Suppose restoration recreates every state field that can affect a later output. Starting from equal initial states, induction over the prefix gives identical target states at the checkpoint. Applying the same argument to the restored suffix yields $A_{pq}=B_{pq}=12$ for all cells. Output agreement on a finite suffix cannot establish the converse.
+
+\sub{What the test isolates}
+Replaying fixed residuals prevents the next token choice from changing later inputs. Continuing peers instead of rewinding them tests the saved target against a changing co-schedule. We vary the prefix and the original continuation together, so $A$ alone cannot localize where a divergence first appeared.
+
+\columnbreak
+\sect{4}{Experimental design}
+A resident CUDA worker on an NVIDIA RTX PRO 6000 serves up to three sessions with shared model weights and per-session mutable state. Of 40 blocks, the client retains block zero. The worker runs 29 recurrent and 10 full-attention blocks. The replay driver exercises only this remote partition. Its context limit is 32,768 positions and the worker memory limit is 50,000 MiB.
+
+\sub{Implementations}
+V1 uses a multi-row expert operation for concurrent rows. V3 groups independent single-row expert graphs and retains state on the worker. Preserving the shape of a row's operations is one candidate explanation for a difference between the workers. The comparison changes multiple implementation details together.
+
+\sub{Inputs}
+For target indices $0,1,2$, we use seeds $602100+i$. Each input consists of 8,192 binary32 values drawn uniformly from $[-0.1,0.1]$ and packed in network byte order. We verified that the archived serial fixtures used for the two workers are identical.
+
+\sub{One trial}
+Open three new sessions. Give the two peers a lead of one and two steps. Advance the target four steps at width $p$ and save only its state. Record its next four outputs, still at $p$.
+
+For each $q=1,2,3$ in order, restore the target to position four. Feed the same four rows with $q-1$ peers. Peers keep advancing. At width two the replay uses the other companion. We synchronize submissions and allow a 10 ms gather window.
+
+\sub{Accounting}
+Nine trials per worker produce 87 single, 60 double and 60 triple dispatches, confirmed in each isolated worker log. Their 387 rows comprise 27 lead-in rows, 144 original rows and 216 replay rows including peers. Exactly 108 target rows enter each matrix. Dispatch counts confirm the aggregate schedule. They do not label each session within a batch.
+\end{multicols}
+\newpage
+\heading{Replaying at a different width}
+\newcommand{\matrixpanel}[4]{
+\begin{tikzpicture}[x=.93cm,y=.75cm,font=\small\sffamily]
+\node[font=\sffamily\bfseries] at (2,4.35) {#1};
+\foreach \x in {1,2,3}{
+ \node at (\x,3.64) {\x};
+ \node at (.17,4-\x) {\x};
+}
+\node[rotate=90,font=\footnotesize\sffamily] at (-.38,2) {Original $p$};
+\foreach \r/\c/\z in {#2}{
+ \ifnum\z=12\def\shade{teal}\def\letter{white}\else\def\shade{rust!13}\def\letter{rust}\fi
+ \fill[\shade] (\c-.48,4-\r-.48) rectangle (\c+.48,4-\r+.48);
+ \node[text=\letter,font=\bfseries\sffamily] at (\c,4-\r) {\z};
+}
+\node at (2,.13) {Replay $q$};
+\node[font=\bfseries\sffamily,text=#4] at (2,-.62) {#3};
+\end{tikzpicture}}
+\begin{center}
+\matrixpanel{V1 vs.\ original}{1/1/12,1/2/0,1/3/0,2/1/0,2/2/12,2/3/12,3/1/0,3/2/12,3/3/12}{60 / 108}{ink}\hfill
+\matrixpanel{V1 vs.\ serial}{1/1/12,1/2/0,1/3/0,2/1/0,2/2/0,2/3/0,3/1/0,3/2/0,3/3/0}{12 / 108}{rust}\hfill
+\matrixpanel{V3 vs.\ either}{1/1/12,1/2/12,1/3/12,2/1/12,2/2/12,2/3/12,3/1/12,3/2/12,3/3/12}{108 / 108}{teal}
+\end{center}
+\capline{Figure 1}{Number of bitwise matches among twelve replayed target residuals per cell. Each row fixes the original execution width. The first column tests replay in isolation. The two matrices for V3 coincide.}
+\vspace{5pt}\hrule
+\begin{multicols}{2}
+\raggedcolumns
+\sect{5}{Results}
+\sub{The diagonal hides a failure}
+A regression suite checking only $A_{11}$, $A_{22}$ and $A_{33}$ accepts V1. All 36 rows repeated. Even switching between two and three sessions preserved the original continuation. The serial comparison reverses that interpretation. In the four cells where both widths exceed one, all 48 rows reproduced outputs that differed from FIFO.
+
+\sub{Returning to width one}
+The first column offers a useful control. In V1 the isolated replay matches FIFO after a scalar prefix. After a width-two or width-three prefix, none of the 24 isolated replay rows match FIFO. Switching to scalar processing at restore time did not recover the serial trajectory in this workload.
+
+One hypothesis is that a different numerical path before the checkpoint changed the stored state. An omitted restore field or a schedule-dependent operation could also contribute. Distinguishing these cases requires comparing per-block states before saving and immediately after restoration.
+
+\sub{Selective execution}
+In V3 every target continuation agreed with both references. Including peers and lead-ins, 387 of 387 outputs agreed with FIFO, compared with 63 of 387 for V1. This broader check covers peer progress as well as restored targets.
+
+\columnbreak
+\sect{6}{Performance as a second gate}
+A separate pilot used the same resident-worker design. The server benchmark synchronized 32 rows per stream. The client benchmark used two or three concurrent CPU clients on one laptop, 182 prompt positions, 64 cached positions and 32 output tokens per first request. We divide total generated tokens by the longest request time, including prefill.
+
+\begin{center}
+\small
+\begin{tabular*}{\linewidth}{@{\extracolsep{\fill}}lrr@{}}
+\toprule
+Mode & Two & Three\\
+\midrule
+\multicolumn{3}{@{}l}{\textit{Server rows/s}}\\
+FIFO & 40.32 & 75.63\\
+V3 & 47.99 & 83.91\\
+\midrule
+\multicolumn{3}{@{}l}{\textit{Aggregate tokens/s}}\\
+FIFO & 16.35 & 17.74\\
+V3, 8 ms wait & 14.65 & 16.65\\
+V3, no wait & 16.35 & 18.61\\
+\bottomrule
+\end{tabular*}
+\end{center}
+\capline{Table 1}{Single pilot observations. The two panels have different units and workloads.}
+
+Across first requests and follow-ups, the 8 ms setting formed 31 pairs, compared with five without waiting. Neither formed triples. The setting that formed more pairs was slower on both first-request workloads. A dispatch count alone provides little guidance about interactive latency.
+\end{multicols}
+\newpage
+\normalsize
+\heading{Interpretation and reproducibility}
+\begin{multicols}{2}
+\raggedcolumns
+\sect{7}{Limits of the evidence}
+\sub{Dependence}
+The twelve comparisons in each cell come from three streams, each with four adjacent positions. They share checkpoints, input prefixes and hardware. We treat these as observations on a fixed workload. Estimating a population failure rate from 108 independent Bernoulli trials would be unwarranted.
+
+\sub{Coverage}
+We tested a short prefix, one model configuration, a single accelerator and widths up to three. The driver supplies synthetic input rows. Longer prefixes, more users, different kernels and distributions produced by actual clients remain open. We did not inspect every state tensor or measure application quality in this experiment.
+
+\sub{Timing}
+The timing pilot used single runs with other GPU activity. It cannot provide confidence intervals, causal speedups or a capacity guarantee. The 10 ms window used to form controlled replay batches is separate from the latency pilot.
+
+\sub{Data exposure}
+Keeping input text local leaves intermediate activations visible to the worker. The experiment evaluates consistency and scheduling. It provides no bound on what an observer can infer from those activations.
+
+\sect{8}{Artifact}
+The accompanying directory contains the replay driver, per-target aggregate counts and a standalone summarizer. Binary digests identify the compared executables. V3 corresponds to the selective scheduling work recorded at revision \texttt{c135f6a0}. V1 is an archived experimental executable. A complete V1 source reconstruction is unavailable in the artifact.
+
+\columnbreak
+\sub{Reproduction levels}
+Readers can recompute Figure 1 directly from the supplied counts with Python. This checks the arithmetic. Independently reproducing the measured rows requires the model assets, worker builds, original serial fixtures and a compatible GPU environment. Details are in the accompanying protocol.
+
+\sub{Next discriminating experiment}
+Save two checkpoints for the same stream, one under scalar execution and one under a wider batch. Compare the state of each layer before and after restore, then replay both at a fixed scalar width. Repeat with only the expert operation changed. This would locate the earliest observable divergence and separate a state-copy defect from an earlier numerical difference.
+
+\sect{9}{Conclusion}
+The strongest diagnostic cell in this study is a batched prefix followed by an isolated replay. V1 reproduced its original continuation at the same width yet failed every serial check in that cell. V3 passed the full observed matrix. Future scheduling changes should therefore be checked against both original and serial continuations, followed by a separate measurement of user-visible latency.
+
+\vspace{7pt}
+\hrule
+\vspace{6pt}
+{\small\sffamily\color{muted}\textbf{Review status}\quad This internal manuscript records pilot evidence. Authorship, independent reproduction and clearance for external distribution remain pending.}
+\end{multicols}
+\begingroup\small
+\renewcommand{\refname}{\large\sffamily\color{teal}References}
+\bibliographystyle{unsrtnat}
+\bibliography{references,replay}
+\endgroup
+\end{document}
