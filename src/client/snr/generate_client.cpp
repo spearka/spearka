@@ -104,10 +104,18 @@ class SplitEngine final : public generation::Engine
 	/* Live Qwen4 uses four independent snapshots and a branch-local KV cursor.
 	 * Keep the total number of copied KV rows bounded, including the warmup. */
 	static constexpr uint32_t stable_limit = 8192;
+
+	/* Two stable prefixes of this total length, the exchange and the recurrent
+	 * states fit the checkpoint budget of the worker, which refuses more. */
+
+	static constexpr size_t stable_total = 13824;
+	static constexpr uint32_t shared_boundary = 1024;
+	uint32_t recent_stable = 2;
 	static constexpr uint32_t exchange_limit = 17408;
 	bool adaptive = false, auxiliary = false, main_live = false;
 	size_t stable = 0;
 	int save_prefix(uint32_t slot, const std::vector<int32_t> &tokens);
+	int save_stable(const std::vector<int32_t> &tokens);
 	std::vector<int32_t> observed;
 	int checkpoint_prefill(const std::vector<int32_t> &tokens, uint32_t position);
 
@@ -157,7 +165,7 @@ public:
 		if (adaptive) {
 			if (auxiliary)
 				return position < 64 ? std::min(batch, 64u - position) : batch;
-			for (uint32_t boundary : {1024u, static_cast<uint32_t>(stable)})
+			for (uint32_t boundary : {shared_boundary, static_cast<uint32_t>(stable)})
 				if (position < boundary)
 					return std::min(batch, boundary - position);
 			return batch;
@@ -362,8 +370,14 @@ int SplitEngine::prepare(const std::vector<int32_t> &fresh, std::vector<int32_t>
 		if (adaptive && (auxiliary != (i == 0)))
 			continue;
 		const auto &tokens = prefixes[i].tokens;
-		if (tokens.size() > best && tokens.size() < fresh.size() &&
-		    generation::common_prefix(tokens, fresh) == tokens.size()) {
+		const bool matches = !tokens.empty() && tokens.size() < fresh.size() &&
+			generation::common_prefix(tokens, fresh) == tokens.size();
+
+		/* A view stays recent even when a longer snapshot of it is restored. */
+
+		if (adaptive && matches && (i == 1 || i == 2) && tokens.size() > shared_boundary)
+			recent_stable = static_cast<uint32_t>(i + 1);
+		if (matches && tokens.size() > best) {
 			best = tokens.size();
 			slot = static_cast<uint32_t>(i + 1);
 			reuse_current = false;
@@ -404,7 +418,27 @@ int SplitEngine::save_prefix(uint32_t slot, const std::vector<int32_t> &tokens)
 	return runner.save_local(&entry.local);
 }
 
+/**
+ * @brief Keep the stable prefixes of the two latest prompt views in slots 2 and 3.
+ *
+ * The phase of a turn changes the instructions near the start of the prompt.
+ * With a single slot, alternating phases would recompute it every time.
+ */
+
+int SplitEngine::save_stable(const std::vector<int32_t> &tokens)
+{
+	for (uint32_t slot : {5 - recent_stable, recent_stable}) {
+		if (prefixes[5 - slot - 1].tokens.size() + tokens.size() > stable_total)
+			continue;
+		recent_stable = slot;
+		return save_prefix(slot, tokens);
+	}
+
+	return 0;
+}
+
 /** @brief Save prefix checkpoints after complete prefill batches. */
+
 int SplitEngine::checkpoint_prefill(const std::vector<int32_t> &tokens, uint32_t position)
 {
 	if (!block::checkpointed_version(mode.version))
@@ -416,8 +450,12 @@ int SplitEngine::checkpoint_prefill(const std::vector<int32_t> &tokens, uint32_t
 		if (auxiliary)
 			return observed.size() == 64 ? save_prefix(1, observed) : 0;
 		if (observed.size() == stable)
-			return save_prefix(3, observed);
-		return observed.size() == 1024 ? save_prefix(2, observed) : 0;
+			return save_stable(observed);
+
+		/* The common start of all views helps until a second view needs its slot. */
+
+		return observed.size() == shared_boundary && prefixes[1].tokens.size() <= shared_boundary ?
+			save_prefix(2, observed) : 0;
 	}
 	constexpr size_t thresholds[] = {64, 256, 1024, 4096};
 	for (size_t i = 0; i < prefixes.size(); i++) {
