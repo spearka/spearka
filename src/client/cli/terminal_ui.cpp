@@ -799,7 +799,7 @@ static char *fmt_tokens(int64_t n)
 }
 
 /** @brief A native session ticks on input and decode. Only its report counts output. */
-const char *Spinner::progress_text(int64_t positions, const sp_val *metrics)
+const char *Spinner::progress_text(int64_t tokens, const sp_val *metrics)
 {
 	if (metrics && spv_has(metrics, "prefill_tokens") && spv_has(metrics, "generated_tokens")) {
 		const int64_t fresh = spv_get_int(metrics, "prefill_tokens", 0);
@@ -812,7 +812,7 @@ const char *Spinner::progress_text(int64_t positions, const sp_val *metrics)
 			      ms > 0 ? sp_fmt(" (%.1f tok/s)", 1000.0 * out / ms) : "");
 	}
 
-	return positions ? sp_fmt(" · %s positions (input + decode)", fmt_tokens(positions)) : "";
+	return tokens ? sp_fmt(" · %s tokens (input + decode)", fmt_tokens(tokens)) : "";
 }
 
 /**

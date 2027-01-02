@@ -112,7 +112,7 @@ static void test_liveness(void)
 	SP_EXPECT(clock->step == NULL);
 }
 
-/** @brief The last selected token may require no extra evaluated position. */
+/** @brief The last selected token may require no extra evaluated token. */
 static void test_session_measurements(void)
 {
 	sp_val *m = spv_dict_of("prefill_tokens", spv_int(26289),
@@ -121,7 +121,7 @@ static void test_session_measurements(void)
 				"generation_ms", spv_float(20238.6), NULL);
 
 	SP_EXPECT_STR(Spinner::progress_text(0, NULL), "");
-	SP_EXPECT_STR(Spinner::progress_text(26763, NULL), " · 27k positions (input + decode)");
+	SP_EXPECT_STR(Spinner::progress_text(26763, NULL), " · 27k tokens (input + decode)");
 	SP_EXPECT_STR(Spinner::progress_text(26763, m),
 		      " · prefill 26289 · cached 2944 · generated 475 (23.5 tok/s)");
 	spv_set(m, "generation_ms", spv_float(0));

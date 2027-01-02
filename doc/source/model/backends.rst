@@ -58,12 +58,12 @@ the mode allows; ModelInference adds nothing, searches nothing and looks nothing
 Reading the progress line
 -------------------------
 
-A running SNR call counts evaluated positions. This includes fresh input
+A running SNR call counts evaluated tokens. This includes fresh input
 and decode steps. The last token can be selected without another step.
 Use the completed call's measurements to distinguish the phases.
 
-* **prefill** counts the new input positions.
-* **cached** counts the prompt positions reused from the preceding state.
+* **prefill** counts the new input tokens.
+* **cached** counts the prompt tokens reused from the preceding state.
 * **generated** counts selected output tokens. The rate uses only the
   generation time reported by the runtime.
 
@@ -252,6 +252,11 @@ of the current attention cache is valid. A restore clears discarded rows
 without copying the entire long KV cache. Restoring an independent snapshot
 or resetting the session invalidates the rolling checkpoint. A divergent
 request can still require a longer replay if it changes an earlier prefix.
+
+A live 40-block v11 chat places its four snapshots differently. One serves the
+classifier, one holds the latest exchange, and two keep the stable start of the
+prompt for the two latest phases of work, since each phase has its own
+instructions. Turns that alternate between reading and editing then reuse both.
 
 The checkpoint snapshots share a 1 GiB host budget separate from model
 weights and active caches. No token IDs or text cross the wire. State is
