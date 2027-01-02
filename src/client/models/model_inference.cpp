@@ -1160,6 +1160,9 @@ ModelTurn *ModelInference::complete(const char *system, const Vec *conversation,
 
 	if (!result.error) {
 		request.max_new_tokens = this->max_new_tokens;
+		if (AuxiliaryInference::reply_cap > 0)
+			request.max_new_tokens = std::min(request.max_new_tokens,
+							  AuxiliaryInference::reply_cap);
 		request.on_token = on_token;
 		request.on_token_ctx = on_token_ctx;
 

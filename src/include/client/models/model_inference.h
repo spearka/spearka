@@ -365,8 +365,13 @@ int snr_backend_context_from_env(int64_t *context);
  */
 struct AuxiliaryInference {
 	inline static thread_local unsigned depth = 0;
-	AuxiliaryInference() { ++depth; }
-	~AuxiliaryInference() { --depth; }
+	inline static thread_local int64_t reply_cap = 0;
+	const int64_t outer_cap = reply_cap;
+
+	/** A positive cap bounds the replies of complete() in this scope. */
+
+	explicit AuxiliaryInference(int64_t cap = 0) { ++depth; reply_cap = cap; }
+	~AuxiliaryInference() { --depth; reply_cap = outer_cap; }
 	AuxiliaryInference(const AuxiliaryInference &) = delete;
 	AuxiliaryInference &operator=(const AuxiliaryInference &) = delete;
 };

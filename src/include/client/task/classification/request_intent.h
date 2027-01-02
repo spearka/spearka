@@ -28,6 +28,16 @@
 class ModelInference;
 class BudgetManager;
 
+/** Room for the one-word verdict. A longer reply is not a verdict. */
+
+#define REQUEST_INTENT_REPLY_TOKENS 8
+
+/** What follows the quoted message, so that the model judges it instead of answering it. */
+
+#define REQUEST_INTENT_QUESTION                                                       \
+	"\n</message>\n\nDo not answer the message. Does its author want files to be "  \
+	"changed? Reply with one word: WRITE or ASK."
+
 /**
  * @brief System prompt of the one-word WRITE / ASK classification.
  */
@@ -39,7 +49,8 @@ class BudgetManager;
 	"or removed, however they phrase it, including indirectly ('this should "     \
 	"follow the rule', 'that is wrong').\n"                                       \
 	"ASK — the operator wants an explanation, an opinion, a review or an "        \
-	"answer, and no change to the files. A question about whether or how "        \
+	"answer, and no change to the files. Reading, searching, counting or "        \
+	"checking files to report a result is ASK. A question about whether or how "        \
 	"something COULD be changed ('could we move X?', 'would it be possible "      \
 	"to ...?', 'how could we ...?') is ASK: it asks for feasibility, not for "    \
 	"the change. If unsure, answer ASK."

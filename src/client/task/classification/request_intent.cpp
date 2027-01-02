@@ -403,7 +403,9 @@ sp_val *request_intent_judge(ModelInference *backend, const char *question,
 	}
 
 	message = ConversationMessage::of("user", NULL,
-					  TextBlock::create(sp_cpslice(question, 0, 2000)), NULL);
+					  TextBlock::create(
+						  sp_cat("<message>\n", sp_cpslice(question, 0, 2000),
+							 REQUEST_INTENT_QUESTION, NULL)), NULL);
 
 	if (!message)
 		return NULL;
