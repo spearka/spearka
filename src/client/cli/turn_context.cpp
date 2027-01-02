@@ -1152,25 +1152,16 @@ static sp_val *render_phase(const struct turn_context_select_turn_context_opts *
 		"coding_context", spv_str(""),
 		NULL);
 
-	coding->add(spv_get_str(out, "global_rules"));
-	coding->add(spv_get_str(out, "project_rules"));
-	coding->add(spv_get_str(out, "memories"));
-	coding->add(spv_get_str(out, "skills"));
-	coding->add(knowledge);
+	/* From the most to the least shared between turns, so that the model keeps
+	 * the longest start of the prompt when the phase changes. */
 
 	if (on_core)
 		coding->add(RUNTIME_STATUS_HINT);
 
-	/*
-	 * A new workspace must be able to learn its first fact; proposals stay
-	 * inert until the operator reviews them.
-	 */
-
-	if (on_core && (!sp_empty(knowledge) || opts->write))
-		spv_set(out, "knowledge_door",
-			spv_ptr(WorkspaceKnowledgeDoor::create(store, workspace->workspace_id),
-				"workspace_knowledge_door"));
-
+	coding->add(spv_get_str(out, "global_rules"));
+	coding->add(spv_get_str(out, "project_rules"));
+	coding->add(spv_get_str(out, "memories"));
+	coding->add(spv_get_str(out, "skills"));
 	if (on_core && opts->write)
 		coding->add(
 			   "\n\n## Learning from this task\n"
@@ -1181,6 +1172,18 @@ static sp_val *render_phase(const struct turn_context_select_turn_context_opts *
 			   "Do not record transient failures, guesses or secrets. Proposals are "
 			   "not active knowledge until reviewed; no extra work is required "
 			   "merely to produce a proposal.\n");
+
+	coding->add(knowledge);
+
+	/*
+	 * A new workspace must be able to learn its first fact; proposals stay
+	 * inert until the operator reviews them.
+	 */
+
+	if (on_core && (!sp_empty(knowledge) || opts->write))
+		spv_set(out, "knowledge_door",
+			spv_ptr(WorkspaceKnowledgeDoor::create(store, workspace->workspace_id),
+				"workspace_knowledge_door"));
 
 	if (!sp_empty(knowledge) && on_core)
 		store->audit(store->audit_ctx, "knowledge_selected",

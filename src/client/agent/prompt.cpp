@@ -230,28 +230,11 @@ char *prompt_build(const char *cwd, const Strv *tool_names, const char *model,
 				   sp_os_system(), sp_os_release(), home, cwd));
 	parts->push(prompt_coding_block(names));
 
-	workspace = tools_workspace_block(cwd);
-	if (!workspace)
-		return NULL;
-	if (*workspace)
-		parts->push(workspace);
-
 	probe = toolchain_probe();
 	if (!probe)
 		return NULL;
 	if (*probe)
 		parts->push(probe);
-
-	if (opts && opts->stable_prefix)
-		goto join_parts;
-
-	if (*sp_strip(project_rules))
-		parts->push(sp_cat("# Project Context\n\nThe following project context "
-					   "files have been loaded and should be followed:\n\n",
-					   sp_strip(project_rules), NULL));
-
-	if (opts && opts->remote_hosts && names->contains("terminal"))
-		parts->push(opts->remote_hosts);
 
 	if (names->contains("search_internet"))
 		parts->push(WEB_EVIDENCE);
@@ -265,7 +248,28 @@ char *prompt_build(const char *cwd, const Strv *tool_names, const char *model,
 	parts->push(sp_fmt("Conversation started: %s\nModel: %s",
 				   now.strftime("%A, %B %d, %Y"), model));
 
-	/* Keep volatile evidence after the stable policies and workspace. */
+	if (opts && opts->stable_prefix)
+		goto join_parts;
+
+	if (opts && opts->remote_hosts && names->contains("terminal"))
+		parts->push(opts->remote_hosts);
+
+	/* The rules follow the phase of the turn. Everything above is shared by all
+	 * phases, and a changed token makes the model read again all that follows. */
+
+	if (*sp_strip(project_rules))
+		parts->push(sp_cat("# Project Context\n\nThe following project context "
+					   "files have been loaded and should be followed:\n\n",
+					   sp_strip(project_rules), NULL));
+
+	/* Each edit or commit changes the snapshot: it comes after what is stable. */
+
+	workspace = tools_workspace_block(cwd);
+	if (!workspace)
+		return NULL;
+	if (*workspace)
+		parts->push(workspace);
+
 	if (*reasoning)
 		parts->push(sp_cat("# Experimental reasoning\n\n", reasoning, NULL));
 

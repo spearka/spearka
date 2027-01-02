@@ -12,6 +12,13 @@
 
 namespace snr::conversation {
 
+/** @brief Token lengths of the starts of a prompt that later turns can reuse. */
+
+struct Boundaries {
+	size_t shared = 0; /**< Common to every phase of work; 0 when there is none. */
+	size_t stable = 0; /**< Common to the turns of one phase; 0 when there is none. */
+};
+
 /**
  * @brief Renders a conversation with the template of the client package, and tokenizes it.
  *
@@ -30,7 +37,7 @@ namespace snr::conversation {
  */
 
 int tokenize(const text::TextModel &model, const std::string &json, std::vector<int32_t> *tokens,
-	     size_t *stable = nullptr);
+	     Boundaries *boundaries = nullptr);
 
 }
 

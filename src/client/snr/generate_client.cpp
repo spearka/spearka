@@ -109,13 +109,19 @@ class SplitEngine final : public generation::Engine
 	 * states fit the checkpoint budget of the worker, which refuses more. */
 
 	static constexpr size_t stable_total = 13824;
-	static constexpr uint32_t shared_boundary = 1024;
 	uint32_t recent_stable = 2;
+
+	/* Slot 2 first holds the start common to all phases, until a second phase
+	 * needs it. */
+
+	static constexpr size_t default_shared = 1024;
+	bool slot_shared = true;
 	static constexpr uint32_t exchange_limit = 17408;
 	bool adaptive = false, auxiliary = false, main_live = false;
-	size_t stable = 0;
+	size_t shared = default_shared, stable = 0;
 	int save_prefix(uint32_t slot, const std::vector<int32_t> &tokens);
 	int save_stable(const std::vector<int32_t> &tokens);
+	int save_shared(const std::vector<int32_t> &tokens);
 	std::vector<int32_t> observed;
 	int checkpoint_prefill(const std::vector<int32_t> &tokens, uint32_t position);
 
@@ -150,6 +156,13 @@ public:
 	void set_auxiliary(bool value) { auxiliary = adaptive && value; }
 	void warmed() { main_live = true; }
 
+	/** @brief Keeps the start read before the first request, for every phase. */
+
+	int keep_warm(const std::vector<int32_t> &tokens)
+	{
+		return adaptive && !tokens.empty() ? save_shared(tokens) : 0;
+	}
+
 	int begin(void) override;
 	int step(int32_t token, uint32_t position, floats *logits) override;
 	unsigned draft_limit() const override
@@ -165,7 +178,7 @@ public:
 		if (adaptive) {
 			if (auxiliary)
 				return position < 64 ? std::min(batch, 64u - position) : batch;
-			for (uint32_t boundary : {shared_boundary, static_cast<uint32_t>(stable)})
+			for (uint32_t boundary : {static_cast<uint32_t>(shared), static_cast<uint32_t>(stable)})
 				if (position < boundary)
 					return std::min(batch, boundary - position);
 			return batch;
@@ -297,9 +310,11 @@ int SplitEngine::tokenize(const std::string &text, bool parse_special,
 {
 	stable = 0;
 	if (chat) {
+		conversation::Boundaries found;
 		int rc = conversation::tokenize(vocabulary, text, tokens,
-						adaptive && !auxiliary ? &stable : nullptr);
-		stable = std::min<size_t>(stable, stable_limit);
+						adaptive && !auxiliary ? &found : nullptr);
+		stable = std::min<size_t>(found.stable, stable_limit);
+		shared = found.shared ? std::min(found.shared, stable) : default_shared;
 		return rc;
 	}
 
@@ -375,7 +390,7 @@ int SplitEngine::prepare(const std::vector<int32_t> &fresh, std::vector<int32_t>
 
 		/* A view stays recent even when a longer snapshot of it is restored. */
 
-		if (adaptive && matches && (i == 1 || i == 2) && tokens.size() > shared_boundary)
+		if (adaptive && matches && (i == 2 || (i == 1 && !slot_shared)))
 			recent_stable = static_cast<uint32_t>(i + 1);
 		if (matches && tokens.size() > best) {
 			best = tokens.size();
@@ -431,10 +446,22 @@ int SplitEngine::save_stable(const std::vector<int32_t> &tokens)
 		if (prefixes[5 - slot - 1].tokens.size() + tokens.size() > stable_total)
 			continue;
 		recent_stable = slot;
+		if (slot == 2)
+			slot_shared = false;
 		return save_prefix(slot, tokens);
 	}
 
 	return 0;
+}
+
+/** @brief Keep the start common to all phases while slot 2 is free for it. */
+
+int SplitEngine::save_shared(const std::vector<int32_t> &tokens)
+{
+	if (!slot_shared || prefixes[2].tokens.size() + tokens.size() > stable_total)
+		return 0;
+
+	return save_prefix(2, tokens);
 }
 
 /** @brief Save prefix checkpoints after complete prefill batches. */
@@ -451,11 +478,7 @@ int SplitEngine::checkpoint_prefill(const std::vector<int32_t> &tokens, uint32_t
 			return observed.size() == 64 ? save_prefix(1, observed) : 0;
 		if (observed.size() == stable)
 			return save_stable(observed);
-
-		/* The common start of all views helps until a second view needs its slot. */
-
-		return observed.size() == shared_boundary && prefixes[1].tokens.size() <= shared_boundary ?
-			save_prefix(2, observed) : 0;
+		return observed.size() == shared ? save_shared(observed) : 0;
 	}
 	constexpr size_t thresholds[] = {64, 256, 1024, 4096};
 	for (size_t i = 0; i < prefixes.size(); i++) {
@@ -794,7 +817,7 @@ static int session_prewarm(const ClientOptions &opts, SplitEngine *engine, int c
 	}
 	fprintf(stderr, "SNR background prefill tokens=%zu candidate=%zu ms=%.6g\n",
 		kept->size(), limit, block::now_ms() - start);
-	return 0;
+	return engine->keep_warm(*kept);
 }
 
 /**

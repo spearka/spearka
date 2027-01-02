@@ -281,7 +281,7 @@ static int tokenize_prompt(const text::TextModel &model, const common_chat_promp
 }
 
 int tokenize(const text::TextModel &model, const std::string &json, std::vector<int32_t> *tokens,
-	     size_t *stable)
+	     Boundaries *boundaries)
 {
 	std::vector<Message> messages;
 	common_json native = common_json::array(), tools = common_json::array();
@@ -306,27 +306,39 @@ int tokenize(const text::TextModel &model, const std::string &json, std::vector<
 		if (render(model, native, tools, &prompt) < 0 ||
 		    tokenize_prompt(model, prompt, tokens) < 0)
 			return -1;
-		if (stable)
-			*stable = 0;
-		if (stable && !tools.empty() && native.front().at("role") == "system") {
+		if (boundaries)
+			*boundaries = {};
+		if (boundaries && !tools.empty() && native.front().at("role") == "system") {
+			const auto system = native.front().at("content").get<std::string>();
+
 			/* Re-render with a different tail to locate the exact token boundary
 			 * even when the template prepends tools or merges adjacent bytes. */
-			auto system = native.front().at("content").get<std::string>();
-			size_t cut = system.size();
-			for (auto marker : {"\n\n# Experimental reasoning\n", "\n\n# Retrieved project evidence\n",
-					    "\n\n# Current operator objective\n"})
-				cut = std::min(cut, system.find(marker));
-			if (cut < system.size()) {
-				native.front()["content"] = system.substr(0, cut) + "X";
+
+			auto locate = [&](std::initializer_list<const char *> markers, size_t *length) {
+				size_t cut = system.size();
 				common_chat_prompt alternative;
 				std::vector<int32_t> candidate;
+
+				for (const char *marker : markers)
+					cut = std::min(cut, system.find(marker));
+				if (cut == system.size())
+					return 0;
+				native.front()["content"] = system.substr(0, cut) + "X";
 				if (render(model, native, tools, &alternative) < 0 ||
 				    tokenize_prompt(model, alternative, &candidate) < 0)
 					return -1;
-				while (*stable < tokens->size() && *stable < candidate.size() &&
-				       (*tokens)[*stable] == candidate[*stable])
-					++*stable;
-			}
+				while (*length < tokens->size() && *length < candidate.size() &&
+				       (*tokens)[*length] == candidate[*length])
+					++*length;
+				return 0;
+			};
+
+			if (locate({"\n\n# Project Context\n"}, &boundaries->shared) < 0 ||
+			    locate({"\n\nWorkspace (snapshot at session start",
+				    "\n\n# Experimental reasoning\n",
+				    "\n\n# Retrieved project evidence\n",
+				    "\n\n# Current operator objective\n"}, &boundaries->stable) < 0)
+				return -1;
 		}
 	} catch (const std::exception &) {
 		return SP_RAISE_INT(&ValueError, "the chat template of the model cannot render this "

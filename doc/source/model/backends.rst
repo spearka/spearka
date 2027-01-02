@@ -257,6 +257,9 @@ A live 40-block v11 chat places its four snapshots differently. One serves the
 classifier, one holds the latest exchange, and two keep the stable start of the
 prompt for the two latest phases of work, since each phase has its own
 instructions. Turns that alternate between reading and editing then reuse both.
+Until a second phase appears, its slot holds the start common to all phases.
+The prompt is ordered for this: shared instructions, then the rules of the
+phase, then the git snapshot, the retrieved passages and the request.
 
 The checkpoint snapshots share a 1 GiB host budget separate from model
 weights and active caches. No token IDs or text cross the wire. State is
