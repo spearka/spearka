@@ -51,4 +51,4 @@ authorized experimental data.
 5. Run the pre-registered comparison matrix, including privacy analysis.
 6. Complete the paper and artifact; review claims with research collaborators.
 
-Version 2027-01-02; author list and target venue to be agreed by the team.
+Dr Daniel Rossier, REDS Institute, HEIG-VD. Draft dated 2 January 2027. The target venue remains open.

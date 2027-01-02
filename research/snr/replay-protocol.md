@@ -42,5 +42,4 @@ python3 replay_width.py "$WORKER" "$FIFO" --check-log "$WORKER/worker.log"
 Both retained logs reported 87 single, 60 double and 60 triple dispatches.
 A different count invalidates this schedule comparison. These totals do
 not measure throughput. Timing measurements and their workloads are in
-[results.md](results.md). Public release still requires authorship and
-artifact review.
+[results.md](results.md). The artifact still awaits review for external release.

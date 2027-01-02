@@ -4,7 +4,7 @@
 > [replay protocol](replay-protocol.md) report the batch-width experiment.
 
 
-**Working title — not for submission.** Author list TBD.
+**Working title — not for submission.** Dr Daniel Rossier, REDS Institute, HEIG-VD.
 
 ## Draft abstract
 

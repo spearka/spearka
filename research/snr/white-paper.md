@@ -6,8 +6,7 @@
 
 **REDS Institute (HEIG-VD) — working draft, 2 January 2027**
 
-Publication status: not approved for external dissemination. Maintainers and
-authors to be confirmed. This technical white paper is intended to evolve
+Publication status: not approved for external dissemination. Written by Dr Daniel Rossier, REDS Institute, HEIG-VD. This technical white paper is intended to evolve
 alongside the academic study in [paper.md](paper.md).
 
 ## Motivation
