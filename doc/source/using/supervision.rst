@@ -62,7 +62,9 @@ partially typed line answers only once it returns to an empty prompt.
   the target directly and inspect its reported outcome in the supervisor.
   Tests never enter the conversation history or the shell. A new human
   turn takes priority over a queued test. A test reply cannot start a
-  further test.
+  further test. If a test response or analysis reaches the output limit,
+  the terminal marks the excerpt with ``[réponse tronquée]``. An incomplete
+  generated question is discarded before it can be sent.
 * Say ``arrête la supervision`` in either terminal or close a session to
   disconnect. Each chat can then continue independently.
 
