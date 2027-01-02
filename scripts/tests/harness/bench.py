@@ -196,6 +196,13 @@ def run(args):
             path.parent.mkdir(parents=True, exist_ok=True)
             path.write_text(content)
 
+    # A repository, as in real use: its state is part of every prompt.
+
+    git = ["git", "-C", str(work), "-c", "user.name=bench", "-c", "user.email=bench@localhost",
+           "-c", "commit.gpgsign=false", "-c", "core.hooksPath=/dev/null"]
+    for command in (["init", "-q", "-b", "main"], ["add", "-A"], ["commit", "-qm", "Fixtures"]):
+        subprocess.run([*git, *command], check=True)
+
     rows, error, cold = [], None, None
     chat = Chat(args, out, work)
     try:

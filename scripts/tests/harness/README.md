@@ -23,6 +23,8 @@ status 1 if a task that passed now fails. The SNR settings come from
 - The chat runs with `--auto --no-network` under bubblewrap and can write only
   below its output directory. The cases and the previous runs of the same
   parent directory are hidden from it. Retrieval is off.
+- The workspace is a git repository whose state changes with each edit, since
+  the prompt describes it.
 - Run one benchmark at a time, with no other chat open: they share the GPUs
   and one worker. Small timing differences need repeated runs.
 
