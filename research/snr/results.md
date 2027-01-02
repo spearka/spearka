@@ -29,3 +29,43 @@ scheduler must be compared against identical model, local/remote split,
 sampling, prefill size, hardware and workloads. Existing qualified logs are
 the historical baseline; repeat only the minimum paired workload necessary
 for this new comparison. No batching results yet.
+
+## Continuous batching — initial experiments, 2027-01-02
+
+These are new, small, non-repeated experiments, not publication-ready
+statistics. REDS RTX PRO 6000 (CUDA), 40-block model, 39 remote stages,
+32,768 logical positions, 64 initial physical positions, 3 admitted
+sessions, 50,000 MiB memory limit for the isolated worker. The production
+worker and an unrelated GPU process remained resident. No user text
+was sent in the synthetic experiment.
+
+| Variant | Sessions | Serial FIFO rows/s | Batched rows/s | Numerics |
+| --- | ---: | ---: | ---: | --- |
+| V1 vector MoE | 2 | 40.74 | 43.37 | Different residuals |
+| V1 vector MoE | 3 | 75.78 | 87.39 | Different residuals |
+| V2 grouped scalar graphs | 2 | 73.05 | 77.16 | Byte-exact |
+| V2 grouped scalar graphs | 3 | 75.90 | 81.76 | Byte-exact |
+
+Workload: server-local, two or three deterministic independent synthetic
+streams, 32 residual rows per session, synchronized arrivals, checkpoint
+at position four and one replay (outside timing). Each V1/V2 batched
+worker reported 33 dual and 33 triple batches. V1 relative L2 difference
+across all output residuals was 0.412–0.453; V2 matched all 165
+outputs including replay byte-for-byte against FIFO. V1 was rejected.
+Independent scalar graphs used a different dispatch strategy without
+changing the per-row matmul shape. Absolute timings varied across
+experiments and GPU background load was uncontrolled. These rows/s
+are remote-layer service throughput, not end-to-end generated tokens/s.
+
+The initial V1 end-to-end run (two CPU clients, different server context
+cap) produced identical tokens and final logits to earlier saved references
+but did not form any actual batches (84 single frames, zero dual/triple).
+It was slower than the historical baseline. The three-client run was
+interrupted during local loading; not a valid observation. A small gather
+window alone does not guarantee batching on asynchronous clients.
+
+Raw evidence on the operator host: `build/qualification-20270102-batching`.
+Isolated REDS artifacts: `snr-batching-v1-qualification` and
+`snr-batching-v2-qualification` under the SPEARKA server directory.
+Keep synthetic residual files and machine-specific logs out of Git;
+publish sanitized aggregates after repeated matched tests.
