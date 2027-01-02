@@ -14,6 +14,7 @@ on heterogeneous CPU/GPU systems?
 ## Contents
 
 - [Paper outline](paper.md): draft abstract, contributions and scope.
+- [Technical white paper](white-paper.md): working report for a wider engineering audience.
 - [Related work](related-work.md) and [bibliography](references.bib):
   initial literature review, to be extended systematically.
 - [Experimental protocol](experiments.md): baselines, workloads, metrics,
