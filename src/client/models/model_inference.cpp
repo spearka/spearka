@@ -790,6 +790,12 @@ static int generate_in(ModelInference *model, const struct snr_request *request,
 	const char *marker = sp_path_join(dir, ".complete", NULL);
 	const char *reset = sp_path_join(requests, sp_fmt("%s.reset", name), NULL);
 	const char *progress = sp_path_join(model->session_directory, "progress", NULL);
+	/* The directory is private and ready before the transport starts. Older
+	 * clients ignore this optional marker and still read the same frame. */
+	if (AuxiliaryInference::depth &&
+	    sp_fs_write_file(sp_path_join(model->session_directory, sp_fmt("%s.aux", name), NULL),
+			     "", 0, O_WRONLY | O_CREAT | O_EXCL, 0600) < 0)
+		return -1;
 	if (send_bytes(model, reinterpret_cast<const char *>(frame), sizeof(frame),
 		       request, deadline, result) < 0)
 		return -1;

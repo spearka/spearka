@@ -360,6 +360,17 @@ public:
 
 int snr_backend_context_from_env(int64_t *context);
 
+/** Marks a nested, synchronous inference as independent of the chat history.
+ * Recording wrappers forward on this same thread. No prompt metadata goes on SSH.
+ */
+struct AuxiliaryInference {
+	inline static thread_local unsigned depth = 0;
+	AuxiliaryInference() { ++depth; }
+	~AuxiliaryInference() { --depth; }
+	AuxiliaryInference(const AuxiliaryInference &) = delete;
+	AuxiliaryInference &operator=(const AuxiliaryInference &) = delete;
+};
+
 class ModelInference : public Object {
 public:
 	Strv *command = nullptr; /**< Native inference transport configuration. */

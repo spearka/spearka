@@ -280,7 +280,8 @@ static int tokenize_prompt(const text::TextModel &model, const common_chat_promp
 	return 0;
 }
 
-int tokenize(const text::TextModel &model, const std::string &json, std::vector<int32_t> *tokens)
+int tokenize(const text::TextModel &model, const std::string &json, std::vector<int32_t> *tokens,
+	     size_t *stable)
 {
 	std::vector<Message> messages;
 	common_json native = common_json::array(), tools = common_json::array();
@@ -302,14 +303,37 @@ int tokenize(const text::TextModel &model, const std::string &json, std::vector<
 			for (const Message &message : messages)
 				native.push_back({{"role", message.role}, {"content", message.content}});
 		}
-		if (render(model, native, tools, &prompt) < 0)
+		if (render(model, native, tools, &prompt) < 0 ||
+		    tokenize_prompt(model, prompt, tokens) < 0)
 			return -1;
+		if (stable)
+			*stable = 0;
+		if (stable && !tools.empty() && native.front().at("role") == "system") {
+			/* Re-render with a different tail to locate the exact token boundary
+			 * even when the template prepends tools or merges adjacent bytes. */
+			auto system = native.front().at("content").get<std::string>();
+			size_t cut = system.size();
+			for (auto marker : {"\n\n# Experimental reasoning\n", "\n\n# Retrieved project evidence\n",
+					    "\n\n# Current operator objective\n"})
+				cut = std::min(cut, system.find(marker));
+			if (cut < system.size()) {
+				native.front()["content"] = system.substr(0, cut) + "X";
+				common_chat_prompt alternative;
+				std::vector<int32_t> candidate;
+				if (render(model, native, tools, &alternative) < 0 ||
+				    tokenize_prompt(model, alternative, &candidate) < 0)
+					return -1;
+				while (*stable < tokens->size() && *stable < candidate.size() &&
+				       (*tokens)[*stable] == candidate[*stable])
+					++*stable;
+			}
+		}
 	} catch (const std::exception &) {
 		return SP_RAISE_INT(&ValueError, "the chat template of the model cannot render this "
 				    "conversation");
 	}
 
-	return tokenize_prompt(model, prompt, tokens);
+	return 0;
 }
 
 }

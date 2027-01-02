@@ -661,6 +661,7 @@ bool agent_notes_wants_write(AgentContext *context, const char *question)
 		if (!activity)
 			return false;
 
+		AuxiliaryInference auxiliary;
 		model = request_intent_judge(context->backend, question, context->budget_manager,
 					     BUDGET_KIND_AUXILIARY_MODEL_CALLS, activity->tick,
 					     activity->tick_ctx);

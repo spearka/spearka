@@ -101,6 +101,13 @@ class SplitEngine final : public generation::Engine
 	};
 	std::array<Prefix, block::checkpoint_slots> prefixes;
 	Prefix rolling;
+	/* Live Qwen4 uses four independent snapshots and a branch-local KV cursor.
+	 * Keep the total number of copied KV rows bounded, including the warmup. */
+	static constexpr uint32_t stable_limit = 8192;
+	static constexpr uint32_t exchange_limit = 17408;
+	bool adaptive = false, auxiliary = false, main_live = false;
+	size_t stable = 0;
+	int save_prefix(uint32_t slot, const std::vector<int32_t> &tokens);
 	std::vector<int32_t> observed;
 	int checkpoint_prefill(const std::vector<int32_t> &tokens, uint32_t position);
 
@@ -132,6 +139,8 @@ public:
 	int tokenize(const std::string &text, bool parse_special, std::vector<int32_t> *tokens) override;
 	/** @brief Chooses the longest exact available prefix and restores both sides. */
 	int prepare(const std::vector<int32_t> &fresh, std::vector<int32_t> *kept);
+	void set_auxiliary(bool value) { auxiliary = adaptive && value; }
+	void warmed() { main_live = true; }
 
 	int begin(void) override;
 	int step(int32_t token, uint32_t position, floats *logits) override;
@@ -145,6 +154,14 @@ public:
 	unsigned prefill_batch(void) const override { return batch; }
 	unsigned prefill_limit(uint32_t position) const override
 	{
+		if (adaptive) {
+			if (auxiliary)
+				return position < 64 ? std::min(batch, 64u - position) : batch;
+			for (uint32_t boundary : {1024u, static_cast<uint32_t>(stable)})
+				if (position < boundary)
+					return std::min(batch, boundary - position);
+			return batch;
+		}
 		if (mode.version == block::large_checkpoint_version || block::grouped_version(mode.version)) {
 			for (uint32_t boundary : {64u, 256u, 1024u, 4096u})
 				if (position < boundary)
@@ -209,6 +226,14 @@ int SplitEngine::create(const ClientOptions &opts)
 	    head::OutputHead::create(&output, opts.head, NULL) < 0 || check_model() < 0)
 		return -1;
 
+	uint32_t kv = 0, width = 0;
+	if (opts.session_live && chat && mode.version == block::vector_prefill_version &&
+	    mode.blocks == 40 && vocabulary.number("qwen4exp.attention.head_count_kv", true, &kv) == 0 &&
+	    vocabulary.number("qwen4exp.attention.key_length", true, &width) == 0)
+		adaptive = kv == 2 && width == 256;
+	if (sp_err())
+		return -1;
+
 	/* Only placement itself can trigger auto fallback. Model/package errors above stay fatal. */
 	int rc = 0;
 	if (opts.packages.hc_device >= 0)
@@ -262,8 +287,13 @@ void SplitEngine::report(void)
 int SplitEngine::tokenize(const std::string &text, bool parse_special,
 			  std::vector<int32_t> *tokens)
 {
-	if (chat)
-		return conversation::tokenize(vocabulary, text, tokens);
+	stable = 0;
+	if (chat) {
+		int rc = conversation::tokenize(vocabulary, text, tokens,
+						adaptive && !auxiliary ? &stable : nullptr);
+		stable = std::min<size_t>(stable, stable_limit);
+		return rc;
+	}
 
 	return vocabulary.tokenize(text, true, parse_special, tokens);
 }
@@ -316,11 +346,21 @@ int SplitEngine::prepare(const std::vector<int32_t> &fresh, std::vector<int32_t>
 {
 	if (!block::checkpointed_version(mode.version))
 		return 0;
-	size_t best = generation::common_prefix(*kept, fresh) == kept->size() &&
+	/* A short classifier or peer probe uses a private branch. Park the main
+	 * cursor once, even across consecutive probes. Never snapshot an
+	 * unbounded attention cache on the host. */
+	if (adaptive && auxiliary && main_live && !kept->empty() &&
+	    kept->size() <= exchange_limit && save_prefix(4, *kept) < 0)
+		return -1;
+	const bool same_lane = !adaptive || main_live == !auxiliary;
+	main_live = !auxiliary;
+	size_t best = same_lane && generation::common_prefix(*kept, fresh) == kept->size() &&
 		kept->size() < fresh.size() ? kept->size() : 0;
 	bool reuse_current = best == kept->size() && kept->size() < fresh.size();
 	uint32_t slot = 0;
 	for (size_t i = 0; i < prefixes.size(); i++) {
+		if (adaptive && (auxiliary != (i == 0)))
+			continue;
 		const auto &tokens = prefixes[i].tokens;
 		if (tokens.size() > best && tokens.size() < fresh.size() &&
 		    generation::common_prefix(tokens, fresh) == tokens.size()) {
@@ -329,7 +369,7 @@ int SplitEngine::prepare(const std::vector<int32_t> &fresh, std::vector<int32_t>
 			reuse_current = false;
 		}
 	}
-	if (rolling.tokens.size() > best && rolling.tokens.size() < fresh.size() &&
+	if (!auxiliary && rolling.tokens.size() > best && rolling.tokens.size() < fresh.size() &&
 	    generation::common_prefix(rolling.tokens, fresh) == rolling.tokens.size()) {
 		best = rolling.tokens.size();
 		slot = block::rolling_slot;
@@ -352,7 +392,19 @@ int SplitEngine::prepare(const std::vector<int32_t> &fresh, std::vector<int32_t>
 	return 0;
 }
 
-/** @brief Save geometric prefix checkpoints after complete prefill batches. */
+/** @brief Save matching PLE, local block and remote state at a complete token. */
+int SplitEngine::save_prefix(uint32_t slot, const std::vector<int32_t> &tokens)
+{
+	Prefix &entry = slot == block::rolling_slot ? rolling : prefixes.at(slot - 1);
+	if (entry.tokens == tokens)
+		return 0;
+	if (client->control(block::checkpoint_op, slot, static_cast<uint32_t>(tokens.size())) < 0)
+		return -1;
+	entry = {tokens, runner.sequence(), {}};
+	return runner.save_local(&entry.local);
+}
+
+/** @brief Save prefix checkpoints after complete prefill batches. */
 int SplitEngine::checkpoint_prefill(const std::vector<int32_t> &tokens, uint32_t position)
 {
 	if (!block::checkpointed_version(mode.version))
@@ -360,6 +412,13 @@ int SplitEngine::checkpoint_prefill(const std::vector<int32_t> &tokens, uint32_t
 	if (observed.size() != position)
 		return SP_RAISE_INT(&ValueError, "misaligned local checkpoint tokens");
 	observed.insert(observed.end(), tokens.begin(), tokens.end());
+	if (adaptive) {
+		if (auxiliary)
+			return observed.size() == 64 ? save_prefix(1, observed) : 0;
+		if (observed.size() == stable)
+			return save_prefix(3, observed);
+		return observed.size() == 1024 ? save_prefix(2, observed) : 0;
+	}
 	constexpr size_t thresholds[] = {64, 256, 1024, 4096};
 	for (size_t i = 0; i < prefixes.size(); i++) {
 		if (position >= thresholds[i] || observed.size() < thresholds[i])
@@ -389,7 +448,7 @@ int SplitEngine::prefill(const std::vector<int32_t> &tokens, uint32_t position, 
 	prefill_embedding_ms += block::now_ms() - start;
 	/* Keep one complete batch boundary before the changing tail. A restore to
 	 * a different branch invalidates this slot on both peers. */
-	if (last && block::checkpointed_version(mode.version) && position >= block::max_batch_context &&
+	if (!adaptive && last && block::checkpointed_version(mode.version) && position >= block::max_batch_context &&
 	    observed.size() == position && rolling.tokens != observed) {
 		if (client->control(block::checkpoint_op, block::rolling_slot, position) < 0)
 			return -1;
@@ -405,6 +464,10 @@ int SplitEngine::prefill(const std::vector<int32_t> &tokens, uint32_t position, 
 		return -1;
 	}
 	if (checkpoint_prefill(tokens, position) < 0)
+		return -1;
+	if (adaptive && !auxiliary && last && observed.size() < mode.context &&
+	    save_prefix(observed.size() >= block::max_batch_context ? block::rolling_slot : 4,
+			observed) < 0)
 		return -1;
 	start = block::now_ms();
 	logits->assign(n, {});
@@ -733,6 +796,7 @@ static int client_session(const ClientOptions &opts, SplitEngine *engine, int co
 		goto out;
 	if (opts.prewarm && session_prewarm(opts, engine, control, &kept) < 0)
 		goto out;
+	engine->warmed();
 	if (session_prompt(opts, control, &prompt, &max_tokens) < 0)
 		goto out;
 
@@ -752,6 +816,10 @@ static int client_session(const ClientOptions &opts, SplitEngine *engine, int co
 			SP_RAISE_INT(&ValueError, "invalid request reply cap");
 			goto out;
 		}
+		const std::string marker = std::string(opts.session) + "/../request-" +
+					   std::to_string(number + 1) + ".aux";
+		const bool auxiliary = opts.session_live && unlink(marker.c_str()) == 0;
+		engine->set_auxiliary(auxiliary);
 		status = session_request(engine, opts, prompt, &kept, &result, progress, max_tokens);
 		if (status < 0) {
 			if (status == -2 && opts.session_live) {
@@ -768,12 +836,13 @@ static int client_session(const ClientOptions &opts, SplitEngine *engine, int co
 			goto out;
 		fprintf(stderr, "SNR session request=%u prompt_tokens=%zu generated_tokens=%zu "
 			"reused=%zu new_prefill=%zu evaluated=%zu prefill_ms=%.6g decode_ms=%.6g "
-			"stop=%s\n", number, result.prompt, result.tokens.size() - result.prompt,
+			"stop=%s lane=%s\n", number, result.prompt, result.tokens.size() - result.prompt,
 			result.reused, result.prompt - result.reused, result.evaluated,
 			result.prefill_ms, result.decode_ms,
 			result.stop == generation::Stop::EOG ? "eog" :
 			result.stop == generation::Stop::MAX_TOKENS ? "max_tokens" :
-			result.stop == generation::Stop::CONTEXT ? "context" : "none");
+			result.stop == generation::Stop::CONTEXT ? "context" : "none",
+			auxiliary ? "auxiliary" : "main");
 	}
 
 out:

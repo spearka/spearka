@@ -29,7 +29,8 @@ namespace snr::conversation {
  *                       render it.
  */
 
-int tokenize(const text::TextModel &model, const std::string &json, std::vector<int32_t> *tokens);
+int tokenize(const text::TextModel &model, const std::string &json, std::vector<int32_t> *tokens,
+	     size_t *stable = nullptr);
 
 }
 
