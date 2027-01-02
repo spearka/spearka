@@ -26,6 +26,7 @@
 #include <signal.h>
 #include <cerrno>
 #include <atomic>
+#include <algorithm>
 #include <mutex>
 #include <set>
 #include <condition_variable>
@@ -82,6 +83,13 @@ struct ConnectionState {
 	bool shared = false;
 };
 
+/** @brief A single-token frame and its private state; the caller owns the buffers. */
+struct DecodeFrame {
+	ConnectionState *state;
+	const std::vector<std::vector<float>> *rows;
+	std::vector<std::vector<float>> *results;
+};
+
 /* Host-memory budget for the private checkpoint slots. */
 constexpr size_t grouped_hc_budget = size_t{1024} * 1024 * 1024;
 
@@ -100,7 +108,8 @@ class BlockWorker final : public Stages
 	ggml_backend_t placement = NULL;
 	bool room(uint64_t bytes) const;
 	uint64_t estimate(uint32_t capacity) const;
-	int ensure_capacity(uint32_t rows);
+	int ensure_capacity(ConnectionState *state, uint32_t rows);
+	void activate_shared_layer(uint32_t layer, ConnectionState *state);
 	moe::Result scratch;
 	bool device_graphs = false;
 	bool vector_prefill = false;
@@ -124,7 +133,7 @@ public:
 	 */
 
 	int create(ggml_backend_t backend, const std::vector<std::string> &paths,
-		   const BlockPlan &plan, uint32_t context, const std::string &hc_dir, bool first_on_client, bool vectorized, bool speculative);
+		   const BlockPlan &plan, uint32_t context, const std::string &hc_dir, bool first_on_client, bool vectorized, bool speculative, unsigned decode_batch);
 
 	/** @brief Releases the weights and graphs, not the backend or the private states. */
 
@@ -144,6 +153,8 @@ public:
 		    std::vector<std::vector<float>> *results) override;
 	int restore(uint32_t slot, uint32_t position) override;
 
+	/** @brief Decode independent one-token frames with shared, stateless MoE rows. */
+	int grouped_decode(DecodeFrame *const *frames, size_t count);
 };
 
 /**
@@ -174,7 +185,7 @@ int BlockWorker::create_mixer(BlockStages *block, ggml_backend_t backend,
 }
 
 int BlockWorker::create(ggml_backend_t backend, const std::vector<std::string> &paths,
-			const BlockPlan &plan, uint32_t context, const std::string &hc_dir, bool first_on_client, bool vectorized, bool speculative)
+			const BlockPlan &plan, uint32_t context, const std::string &hc_dir, bool first_on_client, bool vectorized, bool speculative, unsigned decode_batch)
 {
 	uint32_t layer;
 	int64_t width;
@@ -199,8 +210,10 @@ int BlockWorker::create(ggml_backend_t backend, const std::vector<std::string> &
 		    moe::Stage::create(&block.mixture, backend, paths, layer) < 0)
 			return -1;
 
-		if (cuda && block.mixture.enable_device_graph(&device_graph_budget) < 0)
-			return -1;
+		if (cuda)
+			for (unsigned rows = 1; rows <= decode_batch; rows++)
+				if (block.mixture.enable_device_graph(&device_graph_budget, rows) < 0)
+					return -1;
 		if (layer && !hc_dir.empty()) {
 			const std::string package = hc_dir + "/" + std::to_string(layer) + ".gguf";
 			if (hc::HyperConnection::create(&block.attn_hc, package.c_str(), "attn", layer) < 0 ||
@@ -332,33 +345,33 @@ void BlockWorker::activate(ConnectionState *state)
 	active = state;
 }
 
-int BlockWorker::ensure_capacity(uint32_t rows)
+int BlockWorker::ensure_capacity(ConnectionState *state, uint32_t rows)
 {
-	if (!active->shared)
+	if (!state->shared)
 		return 0;
 	uint64_t end = 0;
 	for (size_t i = first_layer; i < blocks.size(); i++)
 		if (blocks[i].cached) {
-			end = static_cast<uint64_t>(blocks[i].sequence->cache.tokens) + rows;
+			end = static_cast<uint64_t>(state->blocks[i].cache.tokens) + rows;
 			break;
 		}
-	if (end <= active->capacity)
+	if (end <= state->capacity)
 		return 0;
-	if (end > active->context)
+	if (end > state->context)
 		return SP_RAISE_INT(&ValueError, "shared SNR context exceeded");
-	const uint32_t capacity = static_cast<uint32_t>(std::min<uint64_t>(active->context,
-		std::max<uint64_t>(end, static_cast<uint64_t>(active->capacity) * 2)));
+	const uint32_t capacity = static_cast<uint32_t>(std::min<uint64_t>(state->context,
+		std::max<uint64_t>(end, static_cast<uint64_t>(state->capacity) * 2)));
 	const uint64_t bytes = estimate(capacity);
-	const uint64_t transient = (active->reserved - fixed_bytes + full_count - 1) / full_count;
-	if (bytes - active->reserved + transient > state_budget - state_reserved ||
-	    !room(bytes - active->reserved + transient))
+	const uint64_t transient = (state->reserved - fixed_bytes + full_count - 1) / full_count;
+	if (bytes - state->reserved + transient > state_budget - state_reserved ||
+	    !room(bytes - state->reserved + transient))
 		return SP_RAISE_INT(&MemoryError, "SNR shared cache growth exceeds memory budget");
-	state_reserved += bytes - active->reserved;
-	active->reserved = bytes;
+	state_reserved += bytes - state->reserved;
+	state->reserved = bytes;
 	for (size_t i = first_layer; i < blocks.size(); i++)
-		if (blocks[i].cached && blocks[i].full.grow(&blocks[i].sequence->cache, capacity) < 0)
+		if (blocks[i].cached && blocks[i].full.grow(&state->blocks[i].cache, capacity) < 0)
 			return -1;
-	active->capacity = capacity;
+	state->capacity = capacity;
 	fprintf(stderr, "SNBK shared cache capacity=%u reserved_bytes=%llu\n", capacity,
 		static_cast<unsigned long long>(state_reserved));
 	return 0;
@@ -391,7 +404,7 @@ int BlockWorker::grouped(const std::vector<std::vector<float>> &rows,
 {
 	if (blocks.size() != main_blocks || rows.empty())
 		return SP_RAISE_INT(&ValueError, "invalid grouped worker state");
-	if (ensure_capacity(static_cast<uint32_t>(rows.size())) < 0)
+	if (ensure_capacity(active, static_cast<uint32_t>(rows.size())) < 0)
 		return -1;
 	*results = rows;
 	if (vector_prefill && rows.size() > 1)
@@ -467,6 +480,105 @@ int BlockWorker::grouped(const std::vector<std::vector<float>> &rows,
 		}
 	}
 	return 0;
+}
+
+/**
+ * @brief Switch just one recurrent stage during a multi-session decode.
+ *
+ * Every resident recurrent tensor has exactly one owner, recorded by sequence.
+ * This is used only for shared sessions. At a frame boundary all stages
+ * are normalized to a single active connection, as for the serial worker.
+ */
+void BlockWorker::activate_shared_layer(uint32_t layer, ConnectionState *state)
+{
+	BlockStages &block = blocks[layer];
+	BlockPrivate *next = &state->blocks[layer];
+	if (block.sequence == next)
+		return;
+	if (!block.cached) {
+		if (block.sequence)
+			block.mixer.copy_slot(&block.sequence->device, false);
+		block.mixer.copy_slot(&next->device, true);
+	}
+	block.sequence = next;
+}
+
+/** @brief Selectively batch stateless experts, not the causal mixers. */
+int BlockWorker::grouped_decode(DecodeFrame *const *frames, size_t count)
+{
+	if (!device_graphs || count < 2 || count > 3 || blocks.size() != main_blocks)
+		return SP_RAISE_INT(&ValueError, "invalid shared decode batch");
+	for (size_t n = 0; n < count; n++) {
+		if (!frames[n]->state->shared || frames[n]->rows->size() != 1)
+			return SP_RAISE_INT(&ValueError, "shared decode requires one row and a private state");
+		if (ensure_capacity(frames[n]->state, 1) < 0)
+			return -1;
+		*frames[n]->results = *frames[n]->rows;
+	}
+	/* Once computation starts, any error closes every participating stream.
+	 * Normalize resident ownership even if a layer failed or allocation threw,
+	 * so subsequent unrelated sessions never see a mixed active connection. */
+	/* Start with the current owner, when present, saving one round-trip
+	 * through the recurrent slots for every layer. Keep the row map intact. */
+	size_t first = 0;
+	for (size_t n = 0; n < count; n++)
+		if (frames[n]->state == active)
+			first = n;
+	auto normalize = [&]() {
+		ConnectionState *last = frames[(first + count - 1) % count]->state;
+		for (uint32_t layer = 1; layer < blocks.size(); layer++)
+			activate_shared_layer(layer, last);
+		last->initialized = true;
+		active = last;
+	};
+	auto compute = [&]() -> int {
+		std::array<std::vector<float>, 3> middle, inject;
+		std::vector<float> mixed, attended, expert_input, projected, row_output;
+		expert_input.reserve(count * hidden);
+		for (uint32_t layer = 1; layer < blocks.size(); layer++) {
+			BlockStages &block = blocks[layer];
+			expert_input.clear();
+			expert_input.resize(count * hidden);
+			for (size_t k = 0; k < count; k++) {
+				const size_t n = (first + k) % count;
+				ConnectionState *state = frames[n]->state;
+				auto &row = frames[n]->results->front();
+				activate_shared_layer(layer, state);
+				if (!block.cached) {
+					if (block.mixer.run_mixed(row, &block.sequence->state, &inject[n], &attended) < 0)
+						return -1;
+				} else if (block.attn_hc.pre(row, &mixed, &inject[n]) < 0 ||
+					   attention(layer, mixed, &attended) < 0) {
+					return -1;
+				}
+				if (block.attn_hc.post(row, attended, inject[n], &middle[n]) < 0 ||
+				    block.ffn_hc.pre(middle[n], &mixed, &inject[n]) < 0)
+					return -1;
+				if (mixed.size() != hidden)
+					return SP_RAISE_INT(&RuntimeError, "invalid shared expert input size");
+				std::copy(mixed.begin(), mixed.end(), expert_input.begin() + n * hidden);
+				state->initialized = true;
+			}
+			if (block.mixture.run_independent(expert_input, &projected) < 0)
+				return -1;
+			if (projected.size() != count * hidden)
+				return SP_RAISE_INT(&RuntimeError, "invalid shared expert output size");
+			for (size_t n = 0; n < count; n++) {
+				row_output.assign(projected.begin() + n * hidden, projected.begin() + (n + 1) * hidden);
+				if (block.ffn_hc.post(middle[n], row_output, inject[n], &frames[n]->results->front()) < 0)
+					return -1;
+			}
+		}
+		return 0;
+	};
+	try {
+		const int rc = compute();
+		normalize();
+		return rc;
+	} catch (const std::bad_alloc &) {
+		normalize();
+		return SP_RAISE_INT(&MemoryError, "cannot allocate shared decode batch");
+	}
 }
 
 int BlockWorker::checkpoint(uint32_t slot, uint32_t position)
@@ -588,6 +700,7 @@ struct Options {
 	std::string hc_dir;
 	std::string listen_path, connect_path;
 	unsigned max_sessions = 3, initial_context = 4096;
+	unsigned decode_batch = 1, batch_wait_us = 0;
 };
 
 /** @brief Parses the worker arguments. @exception ValueError on invalid options. */
@@ -612,6 +725,12 @@ static int block_options(int argc, char **argv, Options *opts)
 			opts->connect_path = value;
 		} else if (!strcmp(key, "--max-sessions")) {
 			if (ffn::FfnProtocol::number(value, 1, 32, &opts->max_sessions) < 0)
+				return -1;
+		} else if (!strcmp(key, "--decode-batch")) {
+			if (ffn::FfnProtocol::number(value, 1, 3, &opts->decode_batch) < 0)
+				return -1;
+		} else if (!strcmp(key, "--batch-wait-us")) {
+			if (ffn::FfnProtocol::number(value, 0, 10000, &opts->batch_wait_us) < 0)
 				return -1;
 		} else if (!strcmp(key, "--initial-context")) {
 			if (ffn::FfnProtocol::number(value, 1, max_persistent_context, &opts->initial_context) < 0)
@@ -667,6 +786,8 @@ static int block_options(int argc, char **argv, Options *opts)
 	    (opts->mode.version != vector_prefill_version || !opts->memory_limit ||
 	     (!opts->listen_path.empty() && !opts->connect_path.empty())))
 		return SP_RAISE_INT(&ValueError, "shared SNR requires v11, a memory limit and one socket mode");
+	if (opts->decode_batch > 1 && opts->listen_path.empty())
+		return SP_RAISE_INT(&ValueError, "decode batching requires a shared listener");
 	if (!opts->cuda)
 		return 0;
 	if (opts->mode.version == batch_version)
@@ -855,27 +976,111 @@ static std::string shared_identity(const Options &opts)
 	return result;
 }
 
-/** @brief A FIFO ticket admits one frame's compute at a time; I/O stays concurrent. */
+/** @brief FIFO frame coordinator; consecutive single-token CUDA frames may coalesce.
+ *
+ * Admission, release, checkpoint, restore and multi-row prefill use Guard
+ * barriers. A leader owns backend access until every selected frame completes.
+ * Waiters retain their buffers and never run another operation concurrently.
+ */
 class SharedGate {
+	struct Entry {
+		DecodeFrame *decode = nullptr;
+		bool done = false;
+		int result = -1;
+	};
 	std::mutex mutex;
 	std::condition_variable changed;
-	uint64_t next = 0, serving = 0;
+	std::deque<Entry *> queue;
+	bool busy = false;
+	std::array<size_t, 4> completed = {};
+	bool ready(Entry *entry) const {
+		return !busy && !queue.empty() && queue.front() == entry;
+	}
 public:
 	class Guard {
 		SharedGate &gate;
+		Entry entry;
 	public:
 		explicit Guard(SharedGate &g) : gate(g) {
 			std::unique_lock<std::mutex> lock(g.mutex);
-			const uint64_t ticket = g.next++;
-			g.changed.wait(lock, [&] { return ticket == g.serving; });
+			g.queue.push_back(&entry);
+			g.changed.notify_all();
+			g.changed.wait(lock, [&] { return g.ready(&entry); });
+			g.queue.pop_front();
+			g.busy = true;
 		}
 		~Guard() {
 			std::lock_guard<std::mutex> lock(gate.mutex);
-			gate.serving++;
+			gate.busy = false;
 			gate.changed.notify_all();
 		}
 		Guard(const Guard &) = delete;
 	};
+
+	int decode(BlockWorker &worker, DecodeFrame *frame, unsigned limit,
+		   unsigned wait_us, const std::atomic<unsigned> &clients) {
+		Entry entry;
+		entry.decode = frame;
+		std::unique_lock<std::mutex> lock(mutex);
+		queue.push_back(&entry);
+		changed.notify_all();
+		changed.wait(lock, [&] { return entry.done || ready(&entry); });
+		if (entry.done)
+			return entry.result < 0 ? SP_RAISE_INT(&RuntimeError, "shared decode batch failed") : 0;
+
+		/* While the head waits, no following entry can start or skip a barrier. */
+		const auto deadline = std::chrono::steady_clock::now() + std::chrono::microseconds(wait_us);
+		auto pending = [&]() {
+			size_t n = 0;
+			for (const Entry *candidate : queue) {
+				if (!candidate->decode)
+					return static_cast<size_t>(limit);
+				if (++n >= limit)
+					break;
+			}
+			return n;
+		};
+		if (clients.load() > 1 && pending() < limit)
+			changed.wait_until(lock, deadline, [&] {
+				return pending() >= std::min(limit, clients.load());
+			});
+		std::array<Entry *, 3> batch = {};
+		std::array<DecodeFrame *, 3> frames = {};
+		size_t n = 0;
+		while (n < limit && !queue.empty() && queue.front()->decode) {
+			batch[n] = queue.front();
+			frames[n] = batch[n]->decode;
+			queue.pop_front();
+			n++;
+		}
+		busy = true;
+		lock.unlock();
+		int rc;
+		try {
+			if (n == 1) {
+				worker.activate(frame->state);
+				rc = worker.grouped(*frame->rows, frame->results);
+			} else {
+				rc = worker.grouped_decode(frames.data(), n);
+			}
+		} catch (const std::bad_alloc &) {
+			rc = SP_RAISE_INT(&MemoryError, "cannot allocate shared decode frame");
+		}
+		lock.lock();
+		if (rc == 0)
+			completed[n]++;
+		for (size_t i = 0; i < n; i++) {
+			batch[i]->result = rc;
+			batch[i]->done = true;
+		}
+		busy = false;
+		changed.notify_all();
+		return rc;
+	}
+	void report() const {
+		fprintf(stderr, "SNBK shared decode batches single=%zu dual=%zu triple=%zu\n",
+			completed[1], completed[2], completed[3]);
+	}
 };
 
 struct SharedServer {
@@ -907,6 +1112,11 @@ public:
 	}
 	int grouped(const std::vector<std::vector<float>> &rows,
 		    std::vector<std::vector<float>> *results) override {
+		if (server.backend == backend_cuda && server.opts.decode_batch > 1 && rows.size() == 1) {
+			DecodeFrame frame{&state, &rows, results};
+			return server.gate.decode(server.worker, &frame, server.opts.decode_batch,
+				server.opts.batch_wait_us, server.count);
+		}
 		SharedGate::Guard guard(server.gate);
 		server.worker.activate(&state);
 		return server.worker.grouped(rows, results);
@@ -1018,8 +1228,9 @@ static int shared_listen(BlockWorker &worker, const Options &opts, uint32_t back
 	sigaction(SIGINT, &stop, NULL);
 	signal(SIGPIPE, SIG_IGN);
 	SharedServer server(worker, opts, backend);
-	fprintf(stderr, "SNBK shared ready backend=%s sessions=%u context=%u initial=%u\n",
-		backend == backend_cuda ? "cuda" : "cpu", opts.max_sessions, opts.mode.context, opts.initial_context);
+	fprintf(stderr, "SNBK shared ready backend=%s sessions=%u context=%u initial=%u decode_batch=%u wait_us=%u\n",
+		backend == backend_cuda ? "cuda" : "cpu", opts.max_sessions, opts.mode.context, opts.initial_context,
+		backend == backend_cuda ? opts.decode_batch : 1, opts.batch_wait_us);
 	int result = 0;
 	while (!shared_stop) {
 		struct pollfd ready = {listener, POLLIN, 0};
@@ -1068,6 +1279,7 @@ static int shared_listen(BlockWorker &worker, const Options &opts, uint32_t back
 	}
 	while (server.count.load())
 		usleep(10000);
+	server.gate.report();
 	return result;
 }
 
@@ -1168,7 +1380,7 @@ static int block_run(const Options &opts, int out)
 
 		BlockWorker worker;
 		int rc = worker.create(backend, opts.paths, plan, opts.mode.context, opts.hc_dir, local_first(opts.mode.version), opts.vectorized,
-				       opts.mode.version == speculative_version);
+				       opts.mode.version == speculative_version, opts.decode_batch);
 		ConnectionState single;
 		if (!rc && opts.listen_path.empty())
 			rc = worker.open_state(&single, opts.mode.context, opts.mode.context, false);
@@ -1218,7 +1430,7 @@ SP_PROGRAM int main(int argc, char **argv)
 	if (argc == 2 && !strcmp(argv[1], "--help")) {
 		printf("snr-block-server --shard FILE ... [--blocks N [--context N [--protocol 4|5|6|7|8|9|10]]] [--backend cpu|cuda|auto] "
 		       "[--hc-dir ABSOLUTE] [--device N] [--threads N] [--memory-limit MIB] "
-		       "[--listen SOCKET [--max-sessions N] [--initial-context N] | --connect SOCKET]\n");
+		       "[--listen SOCKET [--max-sessions N] [--initial-context N] [--decode-batch 1|2|3] [--batch-wait-us N] | --connect SOCKET]\n");
 		return 0;
 	}
 

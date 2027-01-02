@@ -52,3 +52,24 @@ inspect token/logit parity; if the feature does not improve throughput,
 profile MoE, recurrent slot switching, host/device transfers and scheduler
 waits before extending its scope. Longer heterogeneous prefill/decode mixes
 are a later phase. Qualification does not imply activation in production.
+
+## First implementation and results
+
+The matrix-shaped V1 expert batch was rejected due to numerical divergence.
+V2/V3 group independent scalar GGML graphs in one submission, preserve
+causal state ownership and retain the original vectorized prefill path.
+V3 rotates the per-layer processing order to start with the current resident
+state when possible and synchronizes independent MoE transfers only once.
+
+The experimental CUDA listener accepts `--decode-batch 2|3`. The default
+is 1; the optional `--batch-wait-us` defaults to 0. The server-side
+synchronized results are positive and byte-exact. End-to-end asynchronous
+gathering with an 8 ms window was slower for the first requests. A zero
+window was roughly equal for two clients and modestly better for three,
+but formed few actual batches. See [results.md](results.md).
+
+Next: improve readiness and scheduling without artificial delay, assess
+mixed-length arrivals and long contexts; qualify admission failure handling;
+repeat matched experiments on independent client machines. True mixed
+prefill/decode batching and speculative multi-token exchanges are separate
+research opportunities, not implemented by this initial scheduler.

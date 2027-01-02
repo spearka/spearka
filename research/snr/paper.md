@@ -13,7 +13,7 @@ it entails a different trust boundary and can repeat expensive prompt
 processing. We study a stateful split-inference architecture in which
 tokenization, model input processing, final output projection and sampling
 remain on the client, while a resource-rich server executes the remaining
-model stages. SNR preserves full-attention caches and recurrent states
+model stages. The SPEARKA Neural Runtime (SNR) preserves full-attention caches and recurrent states
 over a hybrid Transformer, including across tool calls, and supports
 heterogeneous CPU/GPU execution. The shared-weight server separates
 immutable parameters from per-session state. A proposed session-aware

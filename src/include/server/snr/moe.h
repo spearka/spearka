@@ -11,6 +11,7 @@
 #include <ggml-backend.h>
 #include <gguf.h>
 
+#include <array>
 #include <cstdint>
 #include <string>
 #include <vector>
@@ -83,11 +84,15 @@ class Stage
 	/* Largest sum of the magnitudes in a router row, to bound the logits. */
 
 	double router_norm;
-	ggml_context *device_ctx = NULL;
-	ggml_backend_buffer_t device_buffer = NULL;
-	ggml_cgraph *device_graph = NULL;
-	ggml_tensor *device_input = NULL;
-	Tensors device_result = {};
+	struct DeviceGraph {
+		ggml_context *ctx = NULL;
+		ggml_backend_buffer_t buffer = NULL;
+		ggml_cgraph *graph = NULL;
+		std::array<ggml_tensor *, 3> input = {};
+		std::array<Tensors, 3> result = {};
+	};
+	/* Independently routed rows; no causal state belongs to this stage. */
+	std::array<DeviceGraph, 3> device_graphs = {};
 
 	int load(Loader *loader, const std::vector<std::string> &paths);
 	int read(const Loader &loader, int id);
@@ -147,11 +152,13 @@ public:
 
 	int run(const std::vector<float> &input, Result *out) const;
 
-	/** @brief Allocates the reusable one-token worker graph. */
-	int enable_device_graph(size_t *remaining);
+	/** @brief Allocates a reusable worker graph for one to three independent rows. */
+	int enable_device_graph(size_t *remaining, unsigned rows = 1);
 
 	/** @brief Runs only the inference output, not the diagnostic expert results. */
 	int run_output(const std::vector<float> &input, std::vector<float> *out) const;
+	/** @brief Executes independent scalar rows in one reusable graph. */
+	int run_independent(const std::vector<float> &input, std::vector<float> *out) const;
 };
 
 }

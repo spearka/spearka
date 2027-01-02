@@ -69,3 +69,44 @@ Isolated REDS artifacts: `snr-batching-v1-qualification` and
 `snr-batching-v2-qualification` under the SPEARKA server directory.
 Keep synthetic residual files and machine-specific logs out of Git;
 publish sanitized aggregates after repeated matched tests.
+
+### V3: owner-aware state switching and asynchronous independent graph I/O
+
+| Sessions | FIFO remote rows/s | Batched remote rows/s | Change |
+| --- | ---: | ---: | ---: |
+| 2 | 40.32 | 47.99 | +19.0% |
+| 3 | 75.63 | 83.91 | +10.9% |
+
+All 165 controlled output rows including checkpoint replay again matched
+FIFO byte-for-byte. The daemon recorded 33 dual and 33 triple batches.
+Graph allocations were 206,034,688 bytes versus 151,372,288 for FIFO
+(about 52.1 MiB additional, within the existing 256 MiB graph budget).
+
+A paired end-to-end experiment used the existing native SNR real-model
+transport with two/three CPU clients on the same laptop, CUDA on REDS,
+context 32768 and the same short prompts as the previous qualification.
+First requests: 182 prompt positions, 64 reused, 32 generated per client;
+follow-ups: 236 prompt positions, 213 reused, 12 generated per client.
+The aggregate rate is total generated tokens divided by the slowest
+matching request's wall time, including remaining prefill.
+
+| Mode | 2 clients first | 3 clients first | 2 clients follow-up | 3 clients follow-up |
+| --- | ---: | ---: | ---: | ---: |
+| FIFO | 16.35 | 17.74 | 19.01 | 19.00 |
+| 8 ms gather | 14.65 | 16.65 | 13.77 | 26.38 |
+| 0 ms opportunistic | 16.35 | 18.61 | 15.34 | 27.30 |
+
+Units: end-to-end aggregate generated tok/s, not server-only rows/s.
+Each run's ten request comparisons matched the historical token IDs and
+last FP32 logits exactly; FIFO also matched. The 8 ms run formed 31 dual
+batches and 148 singles; the 0 ms run formed 5 dual batches and 200 singles.
+No triple batch formed in these asynchronous clients. The non-repeated
+results and varying background GPU workload cannot establish sustained
+end-to-end acceleration, particularly for the short follow-ups. Additional
+clients on different workstations, more repetitions, long context and mixed
+arrival experiments are needed. Do not activate batching by default.
+
+Evidence: local `build/qualification-20270102-batching/v3-real-*`;
+server `snr-batching-v3-qualification`, `worker-batched.log`,
+`worker-real-batched.log`, `worker-real-opportunistic.log`, JSON and binary
+synthetic outputs. The production daemon was not replaced or stopped.

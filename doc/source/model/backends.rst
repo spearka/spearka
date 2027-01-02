@@ -452,9 +452,9 @@ The optional resident SNBK v11 worker serves several simultaneous SSH
 connections from one set of model weights and reusable GPU graphs. On the
 server, each connection owns its full-attention cache, recurrent state,
 positions and checkpoint slots. The recurrent GPU tensors are copied
-device-to-device between private slots and the shared graph; a FIFO ticket
-scheduler admits one compute frame at a time. Network I/O does not hold
-the compute ticket. No prompt, token ID or user identifier is added to the
+device-to-device between private slots and the shared graph; by default a
+FIFO scheduler admits one compute frame at a time. Network I/O does not
+hold the compute gate. No prompt, token ID or user identifier is added to the
 SNBK network protocol. The client still owns block 0, its tokenizer, PLE,
 head, sampling and local checkpoints.
 
@@ -501,6 +501,28 @@ to the corresponding single-client runs. Three complete 1M-position
 contexts cannot fit simultaneously on the current 96 GiB device; the
 actual admissible aggregate depends on allocated caches, device memory
 and the configured limit.
+
+Experimental continuous decode batching
+----------------------------------------
+
+A CUDA shared listener can opt into ``--decode-batch 2`` or
+``--decode-batch 3`` in its private ``worker.args``. The default is
+``--decode-batch 1`` (the qualified FIFO path). Each batch can coalesce
+ready one-row frames from distinct connections; prefill, admission,
+checkpoint, restore and release are FIFO barriers. Recurrent and full
+attention remain per-connection, and the MoE dispatch groups independent
+scalar graphs rather than changing their quantized matmul shapes. CPU
+placement automatically uses the serial path. No client settings or wire
+format change.
+
+By default the scheduler does not intentionally wait for future frames.
+``--batch-wait-us`` optionally sets a bounded gather window (0–10000
+microseconds); a larger window can worsen interactive latency. The
+experimental feature is not enabled by default because direct synchronized
+server tests show gains, but asynchronous end-to-end client tests have
+not established a consistent improvement. If one batch fails during
+computation, its participating streams close rather than continuing with
+partially advanced states. Other sessions retain their own state.
 
 Background prefill at chat startup
 ==================================

@@ -527,3 +527,19 @@ in 3.4685 s. The answer abbreviated the source title "Welcome to
 OpenCN Framework" as "OpenCN Framework"; this is an answer-level
 imprecision, not an exact title quotation. The session exited 0; the shared daemon remained resident. The affected legacy
 single-stream worker fixture also passed, and Sphinx built without warnings.
+
+### Experimental selective decode batching (2027-01-02)
+
+The real 40-block model, with block 0 local, ran on an isolated REDS CUDA
+worker. Two and three synchronized synthetic residual streams (32 rows
+per session and checkpoint replay) matched FIFO byte-for-byte with V3
+independent scalar graphs. Controlled remote service throughput was
+40.32 to 47.99 rows/s for two and 75.63 to 83.91 rows/s for three.
+The alternative vector MoE batch was not numerically equivalent and
+was rejected. Real native SNR clients (CPU on one laptop) also had
+exactly matching tokens and final logits for ten requests in each mode.
+The 8 ms gather window slowed the first requests; zero-wait coalescing
+did not establish a consistent end-to-end speedup. Default remains FIFO.
+CPU and CUDA compilation and the affected MoE and direct-worker tests
+passed. See `research/snr/results.md` for full preliminary measurements,
+method and limitations. Production configuration unchanged.

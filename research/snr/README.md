@@ -24,7 +24,7 @@ on heterogeneous CPU/GPU systems?
 - [Continuous batching design](continuous-batching.md): proposed research
   and engineering milestone, not an implemented feature.
 
-The reference implementation remains the native SNR runtime in SPEARKA.
+The reference implementation remains the native SPEARKA Neural Runtime (SNR).
 Research experiments should remain on develop and leave existing deployments,
 unrelated projects and users unaffected. Preserve the previously qualified
 40-block state semantics and CPU fallback. Keep raw captures containing

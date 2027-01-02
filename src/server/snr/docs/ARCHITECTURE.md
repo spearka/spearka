@@ -181,7 +181,7 @@ a connection state. The model's immutable weights, hyper-connections and
 reusable compute graphs exist once. Each connection has its own full-attention
 FP16 cache, host recurrent metadata, CUDA recurrent device slots and checkpoint
 slots. The client retains its private block 0, PLE, tokenization and head.
-A FIFO ticket covers one compute/control frame, not socket I/O. When switching
+The default FIFO gate covers one compute/control frame, not socket I/O. When switching
 connections, recurrent tensors are copied device-to-device into/out of their
 private slots, so the graph can retain its resident tensor addresses.
 Full-attention sequences are never shared and grow on demand, preserving
@@ -194,3 +194,23 @@ to the service account only. There is no public TCP listener, cross-user
 prefix cache, session ID in the activations, eviction of another connection,
 or fallback to an unshared worker. The same code automatically places the
 resident model on the CPU if CUDA initialization or preflight fails.
+
+
+### Experimental selective decode batching
+
+A CUDA listener with `--decode-batch 2|3` can combine consecutive queued
+one-row frames without crossing a control or prefill barrier. Each layer
+uses per-connection recurrent and full-attention state; only the dispatch
+of independent scalar expert graphs is grouped. This avoids the numerical
+changes observed with vector-shaped quantized matmuls. At a frame boundary
+all resident slots again belong to one active connection. The next batch
+starts with the current owner when possible. Independent graph inputs and
+outputs are transferred asynchronously and synchronized before returning.
+The additional graphs are allocated within the existing device graph budget.
+
+Default batching is disabled; the optional bounded gather window defaults
+to zero. CPU falls back to the existing serial path. There is no mixed
+prefill/decode batching yet. A failing grouped frame is fail-closed for
+the participating connections. See `research/snr/results.md` for the
+preliminary measured tradeoffs and `tests/shared_decode_batch.py` for the
+synthetic live benchmark.

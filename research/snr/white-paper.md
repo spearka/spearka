@@ -15,7 +15,7 @@ centralized inference service receives tokenizable text and returns generated
 text. Running a large model entirely on each workstation, however, creates
 substantial memory and compute requirements.
 
-SNR explores another deployment point: client-managed interaction and local
+The SPEARKA Neural Runtime (SNR) explores another deployment point: client-managed interaction and local
 text processing with distributed neural execution on heterogeneous hardware.
 The objective is to reduce redundant inference and communication, preserve
 continuity when an agent executes tools, and share expensive model weights

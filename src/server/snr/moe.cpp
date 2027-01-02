@@ -503,12 +503,13 @@ int Stage::create(Stage *self, ggml_backend_t backend, const std::vector<std::st
 
 void Stage::close(void)
 {
-	if (device_buffer)
-		ggml_backend_buffer_free(device_buffer);
-	if (device_ctx)
-		ggml_free(device_ctx);
-	device_buffer = NULL;
-	device_ctx = NULL;
+	for (DeviceGraph &device : device_graphs) {
+		if (device.buffer)
+			ggml_backend_buffer_free(device.buffer);
+		if (device.ctx)
+			ggml_free(device.ctx);
+		device = {};
+	}
 
 	if (buffer)
 		ggml_backend_buffer_free(buffer);
@@ -688,33 +689,45 @@ int Stage::check(const std::vector<float> &input) const
 	return 0;
 }
 
-int Stage::enable_device_graph(size_t *remaining)
+int Stage::enable_device_graph(size_t *remaining, unsigned rows)
 {
-	ggml_init_params params = {128 * ggml_tensor_overhead() + ggml_graph_overhead(), NULL, true};
-	device_ctx = ggml_init(params);
-	if (!device_ctx)
+	if (!rows || rows > device_graphs.size() || device_graphs[rows - 1].ctx)
+		return SP_RAISE_INT(&ValueError, "invalid reusable MoE graph size");
+	DeviceGraph &device = device_graphs[rows - 1];
+	ggml_init_params params = {rows * 128 * ggml_tensor_overhead() + ggml_graph_overhead(), NULL, true};
+	device.ctx = ggml_init(params);
+	if (!device.ctx)
 		return SP_RAISE_INT(&MemoryError, "cannot allocate the reusable MoE graph context");
-	device_input = ggml_new_tensor_2d(device_ctx, GGML_TYPE_F32, hidden, 1);
-	device_result = build(device_ctx, device_input);
-	device_graph = ggml_new_graph(device_ctx);
-	for (ggml_tensor *tensor : {device_result.weights, device_result.routed, device_result.shared, device_result.output})
-		ggml_build_forward_expand(device_graph, tensor);
-	for (int i = 0; i < ggml_graph_n_nodes(device_graph); i++)
-		if (!ggml_backend_supports_op(backend, ggml_graph_node(device_graph, i)))
-			return SP_RAISE_INT(&RuntimeError, "MoE device cannot compute %s", ggml_op_desc(ggml_graph_node(device_graph, i)));
-	const size_t bytes = ggml_backend_alloc_ctx_tensors_from_buft_size(device_ctx, ggml_backend_get_default_buffer_type(backend));
+	device.graph = ggml_new_graph(device.ctx);
+	/* Separate one-row matmuls deliberately preserve the scalar Q8 kernels.
+	 * A multi-row matmul can change quantization/accumulation and diverge. */
+	for (unsigned row = 0; row < rows; row++) {
+		device.input[row] = ggml_new_tensor_2d(device.ctx, GGML_TYPE_F32, hidden, 1);
+		device.result[row] = build(device.ctx, device.input[row]);
+		const Tensors &result = device.result[row];
+		for (ggml_tensor *tensor : {result.weights, result.routed, result.shared, result.output})
+			ggml_build_forward_expand(device.graph, tensor);
+	}
+	for (int i = 0; i < ggml_graph_n_nodes(device.graph); i++)
+		if (!ggml_backend_supports_op(backend, ggml_graph_node(device.graph, i)))
+			return SP_RAISE_INT(&RuntimeError, "MoE device cannot compute %s", ggml_op_desc(ggml_graph_node(device.graph, i)));
+	const size_t bytes = ggml_backend_alloc_ctx_tensors_from_buft_size(device.ctx, ggml_backend_get_default_buffer_type(backend));
 	if (!bytes || bytes > *remaining)
 		return SP_RAISE_INT(&MemoryError, "MoE device graph memory budget exceeded");
-	device_buffer = ggml_backend_alloc_ctx_tensors(device_ctx, backend);
-	if (!device_buffer)
+	device.buffer = ggml_backend_alloc_ctx_tensors(device.ctx, backend);
+	if (!device.buffer)
 		return SP_RAISE_INT(&MemoryError, "cannot allocate the reusable MoE graph");
 	*remaining -= bytes;
 	return 0;
 }
 
-int Stage::run_output(const std::vector<float> &input, std::vector<float> *out) const
+int Stage::run_independent(const std::vector<float> &input, std::vector<float> *out) const
 {
-	if (!device_buffer || input.size() != static_cast<size_t>(hidden)) {
+	const size_t rows = hidden > 0 && input.size() % hidden == 0 ? input.size() / hidden : 0;
+	const DeviceGraph *device = rows && rows <= device_graphs.size() ? &device_graphs[rows - 1] : nullptr;
+	if (!device || !device->buffer) {
+		if (rows != 1)
+			return SP_RAISE_INT(&ValueError, "independent expert graph not allocated");
 		Result result;
 		if (run(input, &result) < 0)
 			return -1;
@@ -723,12 +736,41 @@ int Stage::run_output(const std::vector<float> &input, std::vector<float> *out) 
 	}
 	if (check(input) < 0)
 		return -1;
-	if (input.size() != static_cast<size_t>(hidden))
-		return SP_RAISE_INT(&ValueError, "reusable MoE graph needs one token");
-	ggml_backend_tensor_set(device_input, input.data(), 0, ggml_nbytes(device_input));
-	if (ggml_backend_graph_compute(backend, device_graph) != GGML_STATUS_SUCCESS)
-		return SP_RAISE_INT(&RuntimeError, "MoE device graph failed");
-	return moe_output(device_result.output, out);
+	if (rows == 1) {
+		ggml_backend_tensor_set(device->input[0], input.data(), 0, ggml_nbytes(device->input[0]));
+		if (ggml_backend_graph_compute(backend, device->graph) != GGML_STATUS_SUCCESS)
+			return SP_RAISE_INT(&RuntimeError, "MoE device graph failed");
+		return moe_output(device->result[0].output, out);
+	}
+	/* Do not synchronize between independent transfers. The host output is
+	 * allocated before submitting work and stays alive until synchronization. */
+	out->resize(input.size());
+	for (size_t row = 0; row < rows; row++)
+		ggml_backend_tensor_set_async(backend, device->input[row], input.data() + row * hidden, 0,
+			ggml_nbytes(device->input[row]));
+	const auto status = ggml_backend_graph_compute_async(backend, device->graph);
+	if (status == GGML_STATUS_SUCCESS)
+		for (size_t row = 0; row < rows; row++)
+			ggml_backend_tensor_get_async(backend, device->result[row].output, out->data() + row * hidden,
+				0, ggml_nbytes(device->result[row].output));
+	ggml_backend_synchronize(backend);
+	if (status != GGML_STATUS_SUCCESS)
+		return SP_RAISE_INT(&RuntimeError, "MoE independent device graph failed");
+	for (float value : *out)
+		if (!std::isfinite(value))
+			return SP_RAISE_INT(&ValueError, "non-finite independent MoE result");
+	return 0;
+}
+
+int Stage::run_output(const std::vector<float> &input, std::vector<float> *out) const
+{
+	if (input.size() == static_cast<size_t>(hidden))
+		return run_independent(input, out);
+	Result result;
+	if (run(input, &result) < 0)
+		return -1;
+	out->swap(result.output);
+	return 0;
 }
 
 int Stage::run(const std::vector<float> &input, Result *out) const

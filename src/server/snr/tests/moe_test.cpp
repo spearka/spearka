@@ -533,6 +533,19 @@ static void test_model(ggml_backend_t backend, const std::vector<std::string> &p
 			check(!stage.run_output(row, &output), "reusable expert row");
 			check(output == reference.output, "reusable expert graph is exact");
 		}
+		for (unsigned rows = 2; rows <= 3 && rows <= T; rows++) {
+			const floats input(x.begin(), x.begin() + rows * H);
+			floats reference, output;
+			check(!stage.enable_device_graph(&budget, rows), "enable independent batched expert graph");
+			for (unsigned i = 0; i < rows; i++) {
+				floats scalar;
+				const floats row(input.begin() + i * H, input.begin() + (i + 1) * H);
+				check(!stage.run_output(row, &scalar), "scalar expert reference");
+				reference.insert(reference.end(), scalar.begin(), scalar.end());
+			}
+			check(!stage.run_independent(input, &output), "reusable independent expert batch");
+			check(output == reference, "independent graph equals separate scalar graphs");
+		}
 	} else {
 		check(false, "enable reusable expert graph");
 	}
